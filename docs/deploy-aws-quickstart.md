@@ -29,13 +29,14 @@ Copy `deploy/examples/` from `ascending-llc/jarvis-registry` into **your own pri
 When you copy `deploy/examples/quickstart/` (or `existing-cluster/`) into your private repository, replace the local relative module paths (`../../terraform/modules/...`) in `main.tf` with pinned Git module sources referencing a release tag:
 
 ```hcl
+# Replace <release-tag> with a GitHub Release tag (ascX.Y.Z) that includes deploy/terraform/modules/.
 module "eks_cluster" {
-  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/eks-cluster?ref=asc0.5.21"
+  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/eks-cluster?ref=<release-tag>"
   # ...
 }
 
 module "registry" {
-  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/registry-aws?ref=asc0.5.21"
+  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/registry-aws?ref=<release-tag>"
   # ...
 }
 ```
@@ -176,7 +177,8 @@ permissions:
 
 jobs:
   deploy:
-    uses: ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@asc0.5.21
+    # Replace <release-tag> with a GitHub Release tag (ascX.Y.Z) that includes terraform-deploy.yaml.
+    uses: ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@<release-tag>
     with:
       environment: production
       working_directory: quickstart
@@ -188,16 +190,26 @@ jobs:
       aws_region: us-east-1
       smoke_test_namespace: jarvis-registry
       smoke_test_base_url: https://registry.example.com
-    secrets:
-      aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-      # Only needed on first install when seed_secret = true (also works with `secrets: inherit`):
-      tf_var_app_secrets: ${{ secrets.TF_VAR_APP_SECRETS }}
+    # Inherit environment secrets (AWS_ROLE_ARN and optional TF_VAR_APP_SECRETS)
+    # resolved inside the called job's `environment: production` scope:
+    secrets: inherit
 ```
 
 ### GitHub Environment & AWS OIDC Deploy Role
 
-1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add the `AWS_DEPLOY_ROLE_ARN` environment secret (plus `TF_VAR_APP_SECRETS` only if `seed_secret = true`).
-2. Create an IAM Role in AWS whose trust policy restricts assumption to **your repository and environment** via **this reusable workflow at a released tag** (`sub` + `job_workflow_ref`):
+1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` as an **environment secret** (plus `TF_VAR_APP_SECRETS` only when `seed_secret = true`). Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
+2. Customize your private repository's OIDC `sub` claim so it includes `job_workflow_ref` (AWS IAM only evaluates `aud` and `sub` for GitHub OIDC—custom JWT claims like `job_workflow_ref` must be embedded in `sub`):
+
+```bash
+gh api --method PUT \
+  /repos/<your-org>/<your-private-repo>/actions/oidc/customization/sub \
+  -f use_default=false \
+  -f 'include_claim_keys[]=repo' \
+  -f 'include_claim_keys[]=environment' \
+  -f 'include_claim_keys[]=job_workflow_ref'
+```
+
+3. Create an IAM Role in AWS whose trust policy restricts assumption to **your repository and environment** via **this reusable workflow at a released tag**:
 
 ```json
 {
@@ -211,17 +223,18 @@ jobs:
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production"
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
         },
         "StringLike": {
-          "token.actions.githubusercontent.com:job_workflow_ref": "ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@refs/tags/*"
+          "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production:job_workflow_ref:ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@refs/tags/*"
         }
       }
     }
   ]
 }
 ```
+
+*(If you keep GitHub's default `sub` claim without customization, match `"StringEquals": { "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production" }` and rely on Environment required reviewers.)*
 
 ### Destroy Guard and Plan Summaries
 

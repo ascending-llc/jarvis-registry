@@ -65,7 +65,7 @@ CI enforces these in `.github/workflows/helm-chart.yml`, `.github/workflows/terr
 ### 1. Sandbox AWS Account Prerequisites
 
 1. **Dedicated sandbox AWS account** (isolated from DEMO/PROD/client accounts) with an **AWS Budget alarm** (e.g. $50–$100/month threshold alerting engineering) as a backstop against leaked resources.
-2. **GitHub OIDC identity provider** (`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`) and a deploy IAM role trusted only by this repository's `e2e-sandbox` environment and `e2e-quickstart.yml` workflow:
+2. **GitHub OIDC identity provider** (`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`) and a deploy IAM role trusted only by this repository's protected `e2e-sandbox` environment:
    ```json
    {
      "Version": "2012-10-17",
@@ -80,15 +80,13 @@ CI enforces these in `.github/workflows/helm-chart.yml`, `.github/workflows/terr
            "StringEquals": {
              "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
              "token.actions.githubusercontent.com:sub": "repo:ascending-llc/jarvis-registry:environment:e2e-sandbox"
-           },
-           "StringLike": {
-             "token.actions.githubusercontent.com:job_workflow_ref": "ascending-llc/jarvis-registry/.github/workflows/e2e-quickstart.yml@*"
            }
          }
        }
      ]
    }
    ```
+   *(AWS IAM only evaluates `aud` and `sub` for GitHub OIDC; enforce Environment protection rules on `e2e-sandbox`, or customize the repository's `sub` claim to embed `workflow_ref` if you also want IAM-level workflow scoping.)*
    Grant the role permissions to manage VPC, EKS, IAM, KMS, EC2, ELBv2, Secrets Manager, S3 state objects, and CloudWatch Logs in the sandbox account (in a dedicated isolated sandbox account, `AdministratorAccess` + an AWS Budget alarm is simplest).
 3. **S3 Terraform state bucket** in the target region (versioning + SSE-S3 enabled; you can create it with `deploy/examples/bootstrap-state/`).
 4. **ACM certificate** for `E2E_DOMAIN` in the target region. An imported self-signed certificate is sufficient because `smoke-test.sh --connect-to` passes `-k` to `curl`.
