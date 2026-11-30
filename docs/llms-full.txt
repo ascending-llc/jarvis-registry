@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-11-30T03:53:59Z
+Last updated: 2026-11-30T16:23:59Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -929,13 +929,14 @@ Copy `deploy/examples/` from `ascending-llc/jarvis-registry` into **your own pri
 When you copy `deploy/examples/quickstart/` (or `existing-cluster/`) into your private repository, replace the local relative module paths (`../../terraform/modules/...`) in `main.tf` with pinned Git module sources referencing a release tag:
 
 ```hcl
+# Replace <release-tag> with a GitHub Release tag (ascX.Y.Z) that includes deploy/terraform/modules/.
 module "eks_cluster" {
-  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/eks-cluster?ref=asc0.5.21"
+  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/eks-cluster?ref=<release-tag>"
   # ...
 }
 
 module "registry" {
-  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/registry-aws?ref=asc0.5.21"
+  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/registry-aws?ref=<release-tag>"
   # ...
 }
 ```
@@ -1076,7 +1077,8 @@ permissions:
 
 jobs:
   deploy:
-    uses: ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@asc0.5.21
+    # Replace <release-tag> with a GitHub Release tag (ascX.Y.Z) that includes terraform-deploy.yaml.
+    uses: ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@<release-tag>
     with:
       environment: production
       working_directory: quickstart
@@ -1088,16 +1090,26 @@ jobs:
       aws_region: us-east-1
       smoke_test_namespace: jarvis-registry
       smoke_test_base_url: https://registry.example.com
-    secrets:
-      aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-      # Only needed on first install when seed_secret = true (also works with `secrets: inherit`):
-      tf_var_app_secrets: ${{ secrets.TF_VAR_APP_SECRETS }}
+    # Inherit environment secrets (AWS_ROLE_ARN and optional TF_VAR_APP_SECRETS)
+    # resolved inside the called job's `environment: production` scope:
+    secrets: inherit
 ```
 
 ### GitHub Environment & AWS OIDC Deploy Role
 
-1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add the `AWS_DEPLOY_ROLE_ARN` environment secret (plus `TF_VAR_APP_SECRETS` only if `seed_secret = true`).
-2. Create an IAM Role in AWS whose trust policy restricts assumption to **your repository and environment** via **this reusable workflow at a released tag** (`sub` + `job_workflow_ref`):
+1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` as an **environment secret** (plus `TF_VAR_APP_SECRETS` only when `seed_secret = true`). Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
+2. Customize your private repository's OIDC `sub` claim so it includes `job_workflow_ref` (AWS IAM only evaluates `aud` and `sub` for GitHub OIDC—custom JWT claims like `job_workflow_ref` must be embedded in `sub`):
+
+```bash
+gh api --method PUT \
+  /repos/<your-org>/<your-private-repo>/actions/oidc/customization/sub \
+  -f use_default=false \
+  -f 'include_claim_keys[]=repo' \
+  -f 'include_claim_keys[]=environment' \
+  -f 'include_claim_keys[]=job_workflow_ref'
+```
+
+3. Create an IAM Role in AWS whose trust policy restricts assumption to **your repository and environment** via **this reusable workflow at a released tag**:
 
 ```json
 {
@@ -1111,17 +1123,18 @@ jobs:
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
-          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production"
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
         },
         "StringLike": {
-          "token.actions.githubusercontent.com:job_workflow_ref": "ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@refs/tags/*"
+          "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production:job_workflow_ref:ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@refs/tags/*"
         }
       }
     }
   ]
 }
 ```
+
+*(If you keep GitHub's default `sub` claim without customization, match `"StringEquals": { "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production" }` and rely on Environment required reviewers.)*
 
 ### Destroy Guard and Plan Summaries
 
@@ -1201,7 +1214,7 @@ The bundled MongoDB is a **single-member replica set (`rs0`) StatefulSet** with 
 
 ### Disable All Bundled Databases
 
-Set `create_databases = false` in your Terraform root module (`existing-cluster` or `quickstart`):
+Set `create_databases = false` in `deploy/examples/existing-cluster/terraform.tfvars` (the stock `quickstart` root does not expose this switch; if you start from `quickstart`, declare a boolean `create_databases` variable and pass `create_databases = var.create_databases` to `module.registry`):
 
 ```hcl
 create_databases = false
@@ -1229,7 +1242,7 @@ For every database you supply externally, add its connection keys to the Registr
 |---|---|---|
 | **MongoDB** | `MONGO_URI` | Must point to a **replica set** (see below). Example: `mongodb+srv://<user>:<password>@cluster.example.net/jarvis?retryWrites=true&w=majority` |
 | **Redis** | `REDIS_URI` | Example: `rediss://:<password>@redis.example.com:6379/0` |
-| **Weaviate** | `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_GRPC_PORT`, `WEAVIATE_API_KEY` | Defaults for HTTP/gRPC ports are `8080` and `50051` (or `443` for managed TLS endpoints). |
+| **Weaviate** | `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_API_KEY` | The current client uses plaintext HTTP on the configured port (default `8080`) and plaintext gRPC on fixed port `50051`. Use a privately reachable endpoint exposing both; TLS-only managed endpoints require additional client/configuration support. |
 
 > **MongoDB must be a replica set.** Jarvis Registry uses multi-document MongoDB transactions during coordinated OAuth token refreshes (`registry-pkgs/src/registry_pkgs/oauth/token_service.py`), which standalone `mongod` instances do not support. MongoDB Atlas, self-managed replica sets, and single-node replica sets initialized with `--replSet` all satisfy this requirement.
 
@@ -1497,7 +1510,7 @@ All secrets must be populated **before** application pods start.
 |---|---|---|
 | **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `REGISTRY_CLIENT_SECRET`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | Auto-generated on AWS when `seed_secret = true`; otherwise generate using the [Generate Secrets](generate-secrets.md) page |
 | **Identity Provider** | Entra ID: `AUTH_PROVIDER=entra`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, and the four `JARVIS_REGISTRY_*_GROUP_OBJECT_ID` UUIDs; or Google Workspace: `AUTH_PROVIDER=google`, `ENTRA_ENABLED=false`, `GOOGLE_ENABLED=true`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, etc. | See [Entra ID Setup](entra-id-setup.md) or [Google SSO Onboarding](runbooks/google-sso-onboarding.md) |
-| **Built-in / External Databases** | Built-in (`seed_secret = true`): `MONGODB_ADMIN_PASSWORD`, `MONGODB_KEYFILE`, `WEAVIATE_API_KEY` (auto-generated). External: `MONGO_URI`, `REDIS_URI`, `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_GRPC_PORT`, `WEAVIATE_API_KEY` | See [Bring Your Own Databases](deploy-databases.md) |
+| **Built-in / External Databases** | Built-in (`seed_secret = true`): `MONGODB_ADMIN_PASSWORD`, `MONGODB_KEYFILE`, `WEAVIATE_API_KEY` (auto-generated). External: `MONGO_URI`, `REDIS_URI`, `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_API_KEY` | See [Bring Your Own Databases](deploy-databases.md) |
 | **AgentCore / AI Foundry** *(optional)* | Foundry endpoint, project endpoint, model deployment names | Required if Azure AI Foundry or AgentCore is used as the LLM/agent backend |
 
 ---

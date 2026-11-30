@@ -16,7 +16,7 @@ The bundled MongoDB is a **single-member replica set (`rs0`) StatefulSet** with 
 
 ### Disable All Bundled Databases
 
-Set `create_databases = false` in your Terraform root module (`existing-cluster` or `quickstart`):
+Set `create_databases = false` in `deploy/examples/existing-cluster/terraform.tfvars` (the stock `quickstart` root does not expose this switch; if you start from `quickstart`, declare a boolean `create_databases` variable and pass `create_databases = var.create_databases` to `module.registry`):
 
 ```hcl
 create_databases = false
@@ -44,7 +44,7 @@ For every database you supply externally, add its connection keys to the Registr
 |---|---|---|
 | **MongoDB** | `MONGO_URI` | Must point to a **replica set** (see below). Example: `mongodb+srv://<user>:<password>@cluster.example.net/jarvis?retryWrites=true&w=majority` |
 | **Redis** | `REDIS_URI` | Example: `rediss://:<password>@redis.example.com:6379/0` |
-| **Weaviate** | `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_GRPC_PORT`, `WEAVIATE_API_KEY` | Defaults for HTTP/gRPC ports are `8080` and `50051` (or `443` for managed TLS endpoints). |
+| **Weaviate** | `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_API_KEY` | The current client uses plaintext HTTP on the configured port (default `8080`) and plaintext gRPC on fixed port `50051`. Use a privately reachable endpoint exposing both; TLS-only managed endpoints require additional client/configuration support. |
 
 > **MongoDB must be a replica set.** Jarvis Registry uses multi-document MongoDB transactions during coordinated OAuth token refreshes (`registry-pkgs/src/registry_pkgs/oauth/token_service.py`), which standalone `mongod` instances do not support. MongoDB Atlas, self-managed replica sets, and single-node replica sets initialized with `--replSet` all satisfy this requirement.
 
