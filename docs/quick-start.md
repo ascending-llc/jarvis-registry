@@ -2,6 +2,8 @@
 
 Run Jarvis Registry locally with Docker Compose and prebuilt images from GitHub Container Registry (GHCR).
 
+> Deploying to AWS? Follow the [AWS Quickstart (Terraform & EKS)](deploy-aws-quickstart.md) instead.
+
 ## What You'll Accomplish
 
 By the end of this guide, you'll have:

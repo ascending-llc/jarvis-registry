@@ -1,23 +1,23 @@
 # [Jarvis Registry](https://ascendingdc.com/jarvis-ai/jarvis-registry) Deployment Guide — Production (Component Reference)
 
-> This guide is cloud-platform-agnostic. It describes **what components are needed and why** for deploying [Jarvis Registry](https://ascendingdc.com/jarvis-ai/jarvis-registry) to an existing Kubernetes cluster on AWS (EKS) or Azure (AKS). Sections that differ between platforms are clearly marked.
+> **Looking to deploy on AWS?** Start with the [AWS Quickstart (Terraform & EKS)](deploy-aws-quickstart.md) and [Bring Your Own Databases](deploy-databases.md). On AWS, the Terraform modules under `deploy/terraform/modules/` are the supported entry point—this page serves as the cloud-platform-agnostic **component reference** explaining what each phase creates and why.
+>
+> **Azure (AKS):** Terraform modules cover AWS only; Azure installs configure the chart directly.
 
 ---
 
 ## Prerequisites
 
-Before starting this guide, the following must already be in place:
+Before starting a production deployment, ensure you have:
 
-- ✅ A **working Kubernetes cluster** with a dedicated application node pool available
+- ✅ A **target Kubernetes cluster** (or, on AWS, use the `eks-cluster` Terraform module to provision a new EKS Auto Mode cluster)
 - ✅ `kubectl` configured and connected to the cluster
 - ✅ **OIDC / Workload Identity** enabled on the cluster (required for pod-level cloud identity)
-- ✅ An **Identity Provider (IdP)** configured — Microsoft Entra ID (Azure AD) is the default supported provider
+- ✅ An **Identity Provider (IdP)** configured — Microsoft Entra ID or Google Workspace (see [Entra ID Setup](entra-id-setup.md) or [Google SSO Onboarding](runbooks/google-sso-onboarding.md))
 
-> **AWS (EKS):** Admin access to the client's AWS account. The cluster's OIDC provider must be enabled.
+> **AWS (EKS):** Admin access to the target AWS account and an ACM certificate in the target region for your Registry domain. On a new cluster, `deploy/terraform/modules/eks-cluster` provisions the VPC, EKS Auto Mode cluster, OIDC provider, default `gp3` StorageClass, `alb` IngressClass, and External Secrets Operator automatically.
 
-> **Azure (AKS):** Admin access to the client's Azure subscription and an existing Resource Group. Both OIDC Issuer and Workload Identity must be enabled on the cluster. The cluster must have a **System node pool** (for Kubernetes system components) and a **User node pool** (for application workloads).
-
-> 📌 **SSL/TLS Reminder:** A valid TLS certificate for the client domain must be in place before the Helm release is finalized. On **AWS**, provision this via AWS Certificate Manager (ACM) and note the certificate ARN. On **Azure**, cert-manager (installed in Phase 1) handles certificate issuance automatically.
+> **Azure (AKS):** Admin access to the Azure subscription and an existing Resource Group. Both OIDC Issuer and Workload Identity must be enabled on the cluster, with a **System node pool** (system components) and a **User node pool** (application workloads). `cert-manager` handles TLS certificate issuance automatically.
 
 ---
 
@@ -29,7 +29,7 @@ flowchart LR
     subgraph IdP["🔐 Identity Provider (IdP)"]
         direction TB
         Entra["Entra ID"]
-        Cognito["AWS Cognito"]
+        Google["Google Workspace"]
     end
 
     %% ===== Kubernetes Cluster =====
@@ -45,6 +45,7 @@ flowchart LR
             AuthServer["Auth Server"]
             Frontend["Registry Frontend"]
             Backend["Registry Backend"]
+            Workers["Workflow & Skill Scan Workers"]
         end
 
         subgraph DataCache["💾 Data & Cache"]
@@ -106,51 +107,49 @@ flowchart LR
     class Observability obsStyle
     class Remote remoteStyle
     class ExtObs extStyle
-    class Entra,Cognito,ALB,AuthServer,Frontend,Backend,Redis,MongoDB,Weaviate,Grafana,Prometheus,OTel,RMCP1,RMCP2,Datadog,Splunk,NewRelic nodeStyle
+    class Entra,Google,ALB,AuthServer,Frontend,Backend,Workers,Redis,MongoDB,Weaviate,Grafana,Prometheus,OTel,RMCP1,RMCP2,Datadog,Splunk,NewRelic nodeStyle
 ```
 
-| # | Phase | Description |
-|---|---|---|
-| 1 | Cluster Drivers & Add-ons | Load balancing, storage, and secrets sync |
-| 2 | Identity & Permissions | Fine-grained pod-level cloud access |
-| 3 | Application Cloud Resources | Secrets store and file storage |
-| 4 | Application Secrets | All runtime environment variables |
-| 5 | Registry Helm Chart Deployment | Registry workloads on Kubernetes |
-| 6 | DNS Finalization | Domain wiring and certificate validation |
+| # | Phase | Description | AWS Automation |
+|---|---|---|---|
+| 1 | Cluster Drivers & Add-ons | Load balancing, default storage, and External Secrets Operator | `deploy/terraform/modules/eks-cluster` |
+| 2 | Identity & Permissions | Fine-grained pod-level cloud access (IRSA / Workload Identity) | `deploy/terraform/modules/registry-aws` |
+| 3 | Application Cloud Resources | Cloud secrets store (Secrets Manager / Key Vault) | `deploy/terraform/modules/registry-aws` |
+| 4 | Application Secrets | Runtime environment variables and cryptographic keys | `deploy/terraform/modules/registry-aws` (`seed_secret`) |
+| 5 | Registry Helm Chart Deployment | Workloads, optional bundled DBs, chart-owned Ingress & SecretStore | `deploy/terraform/modules/registry-aws` (`helm_release`) |
+| 6 | DNS Finalization | Domain wiring and HTTPS verification | Manual DNS record (CNAME / Alias) |
 
 ---
 
 ## Phase 1 — Cluster Drivers & Add-ons
 
-The following drivers must be installed into the existing cluster to enable load balancing, storage, and secrets management for the Registry.
+> **AWS (`eks-cluster` module):** On AWS, `deploy/terraform/modules/eks-cluster` provisions this entire phase automatically using **EKS Auto Mode** (built-in ALB controller + EBS CSI), a local `cluster-defaults` Helm chart (`gp3` default `StorageClass`, `alb` `IngressClass` + `IngressClassParams`), and the External Secrets Operator. If deploying onto an existing EKS cluster (`deploy/examples/existing-cluster`), ensure these cluster-wide prerequisites are already installed.
 
 ### Shared (Both Platforms)
 
 | Driver / Add-on | Delivery | Purpose |
 |---|---|---|
 | **External Secrets Operator** | Helm Release | Watches `ExternalSecret` resources and syncs secrets from the cloud secrets store into Kubernetes `Secret` objects. Requires cloud identity. |
-| **MongoDB Community Operator** | Helm Release | Enables declarative MongoDB cluster management inside Kubernetes. Must be installed before the Jarvis-registry Helm release. |
+| **Databases (MongoDB, Redis, Weaviate)** | Built-in StatefulSet/Deployment or Bring-Your-Own | No database operator is required. By default the chart bundles a single-member MongoDB replica set (`rs0`) StatefulSet plus single-replica Redis and Weaviate for trials; production environments should bring their own managed or HA databases (see [Bring Your Own Databases](deploy-databases.md)). |
 
 ### AWS (EKS)
 
 | Driver / Add-on | Delivery | Purpose |
 |---|---|---|
-| **AWS Load Balancer Controller** | Helm Release | Provisions and manages AWS ALBs from Kubernetes Ingress resources. Requires IRSA. |
-| **AWS EBS CSI Driver** | EKS Managed Add-on | Enables dynamic EBS-backed Persistent Volume provisioning. Required for MongoDB and Weaviate. Requires IRSA. |
-| **Amazon CloudWatch Observability** | EKS Managed Add-on *(optional)* | Forwards container logs and metrics to CloudWatch. Requires IRSA. |
-
-> ⚠️ The EBS CSI Driver and CloudWatch add-ons must have their IRSA role configured **before** the add-on is activated. Verify IRSA is attached in the EKS Console → Add-ons tab.
+| **ALB Load Balancing** | EKS Auto Mode (`eks.amazonaws.com/alb`) or AWS Load Balancer Controller | Provisions and manages AWS ALBs from the chart-owned Kubernetes `Ingress`. Managed by `eks-cluster` via Auto Mode and the `alb` `IngressClass`. |
+| **EBS Storage (`gp3`)** | EKS Auto Mode (`ebs.csi.eks.amazonaws.com`) or EBS CSI Driver | Dynamic encrypted EBS volume provisioning when bundled databases (`create_databases = true`) are enabled. Managed by `eks-cluster` via the default `gp3` `StorageClass`. |
+| **Amazon CloudWatch Observability** | EKS Managed Add-on *(optional)* | Forwards container logs and metrics to CloudWatch when desired. |
 
 ### Azure (AKS)
+
+> Terraform modules cover AWS only; Azure installs configure the chart directly.
 
 | Driver / Add-on | Delivery | Purpose |
 |---|---|---|
 | **Azure ALB Controller** | Helm Release | Manages Azure Application Gateway for Containers from Kubernetes Ingress resources. Requires a Managed Identity with Workload Identity federation. |
 | **cert-manager** | Helm Release | Automates TLS certificate issuance and renewal for the Registry Ingress domain. |
 
-> ⚠️ Note: AKS has Azure Disk CSI built in — no separate storage driver installation is needed.
-
-> ⚠️ The ALB Controller and External Secrets Operator each require their Federated Identity Credentials to be configured before their Helm releases are installed (see Phase 2).
+> ⚠️ Note: AKS has Azure Disk CSI built in — no separate storage driver installation is needed. The ALB Controller and External Secrets Operator each require their Federated Identity Credentials to be configured before their Helm releases are installed (see Phase 2).
 
 ---
 
@@ -158,20 +157,20 @@ The following drivers must be installed into the existing cluster to enable load
 
 Pod-level cloud access is granted through each platform's workload identity mechanism. No static credentials or secrets are mounted into pods.
 
-### AWS (EKS) — IRSA (IAM Roles for Service Accounts)
+### AWS (EKS) — IRSA (managed by `registry-aws`)
 
-IAM roles are assumed by Kubernetes service accounts via OIDC federation with the EKS cluster.
+`deploy/terraform/modules/registry-aws` creates and binds the IAM roles below via the cluster's OIDC provider:
 
 | Role | Permissions | Used By |
 |---|---|---|
-| **Registry Role** | S3 list (all buckets), Secrets Manager read on registry secret, Bedrock full | Registry backend pod |
-| **External Secrets Role** | `secretsmanager:GetSecretValue`, `secretsmanager:DescribeSecret` — scoped to the registry secret ARN | External Secrets Operator |
-| **ALB Controller Role** | EC2, ELBv2, IAM — scoped to ALB management | AWS Load Balancer Controller |
-| **EBS CSI Driver Role** | EC2 EBS volume create / attach / delete / describe | EBS CSI Driver add-on |
-| **CloudWatch Agent Role** | CloudWatch Logs write, `PutMetricData` | CloudWatch Observability add-on *(if enabled)* |
-| **AgentCore Federation Role** | `bedrock-agentcore:ListAgentRuntimes`, `GetAgentRuntime`, `InvokeAgentRuntime` — assumed by the Registry role | AgentCore integration *(if enabled)* |
+| **Registry Role** (`aws_iam_role.registry`) | `s3:ListAllMyBuckets`, Secrets Manager read on the Registry secret ARN, Bedrock APIs | Registry workloads and the chart-owned ESO `SecretStore` (via `registry-service-account`) |
+| **AgentCore Federation Role** (`aws_iam_role.agentcore`, optional) | `bedrock-agentcore:ListAgentRuntimes`, `GetAgentRuntime`, `InvokeAgentRuntime` — assumed by the Registry role | AgentCore integration (`agentcore_federation_enabled = true`) |
 
-### Azure (AKS) — Workload Identity (User-Assigned Managed Identities + Federated Identity Credentials)
+*(Cluster-level ALB and EBS CSI roles are handled automatically by EKS Auto Mode in `eks-cluster`, or by your existing cluster tooling on self-managed EKS.)*
+
+### Azure (AKS) — Workload Identity
+
+> Terraform modules cover AWS only; Azure installs configure these resources directly.
 
 Kubernetes service accounts are federated to Azure Managed Identities through the AKS OIDC issuer.
 
@@ -197,98 +196,83 @@ Kubernetes service accounts are federated to Azure Managed Identities through th
 
 ## Phase 3 — Application Cloud Resources
 
-### AWS (EKS)
+### AWS (EKS) — managed by `registry-aws`
 
 | Resource | Purpose |
 |---|---|
-| **Secrets Manager — Registry Secret** | All Registry application environment variables stored as a single JSON blob. Synced into the cluster by External Secrets Operator. |
+| **Secrets Manager — Registry Secret** (`aws_secretsmanager_secret.registry`) | Stores all Registry application environment variables as a single JSON blob (default name `<name>/registry-env`). Synced into the cluster as `registry-env` by External Secrets Operator. |
 
 ### Azure (AKS)
 
 | Resource | Purpose |
 |---|---|
-| **Azure Key Vault** | Stores all Registry application secrets as individual Key Vault Secrets. Accessed by pods via External Secrets Operator using Workload Identity. RBAC-based authorization enabled. Soft-delete enabled (7-day retention). |
+| **Azure Key Vault** | Stores Registry application secrets as individual Key Vault Secrets. Accessed by pods via External Secrets Operator using Workload Identity. RBAC-based authorization enabled. Soft-delete enabled (7-day retention). |
 
 ---
 
 ## Phase 4 — Application Secrets
 
-All secrets must be populated **before** deploying the Helm chart.
+All secrets must be populated **before** application pods start.
 
-> **AWS (EKS):** Secrets are stored as a **single JSON blob** in AWS Secrets Manager.
+> **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
 
-> **Azure (AKS):** Secrets are stored as **individual secrets** in Azure Key Vault. Placeholder values are created automatically and must be updated with real values before deployment.
+> **Azure (AKS):** Secrets are stored as **individual secrets** in Azure Key Vault and synced via the chart's `SecretStore` and `ExternalSecret`.
 
 | Category | Keys | Notes |
 |---|---|---|
-| **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | Generate using the Registry's built-in Generate Secrets page |
-| **Identity Provider (Entra ID)** | `AUTH_PROVIDER`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET` | Obtained from Azure Portal → App Registrations. `ENTRA_CLIENT_SECRET` must be the **secret value**, not the secret ID. |
-| **Domain Config** | `DOMAIN_CLIENT`, `DOMAIN_SERVER` | Use the client's Registry domain |
+| **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `REGISTRY_CLIENT_SECRET`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | Auto-generated on AWS when `seed_secret = true`; otherwise generate using the [Generate Secrets](generate-secrets.md) page |
+| **Identity Provider** | Entra ID: `AUTH_PROVIDER=entra`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, and the four `JARVIS_REGISTRY_*_GROUP_OBJECT_ID` UUIDs; or Google Workspace: `AUTH_PROVIDER=google`, `ENTRA_ENABLED=false`, `GOOGLE_ENABLED=true`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, etc. | See [Entra ID Setup](entra-id-setup.md) or [Google SSO Onboarding](runbooks/google-sso-onboarding.md) |
+| **Built-in / External Databases** | Built-in (`seed_secret = true`): `MONGODB_ADMIN_PASSWORD`, `MONGODB_KEYFILE`, `WEAVIATE_API_KEY` (auto-generated). External: `MONGO_URI`, `REDIS_URI`, `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_GRPC_PORT`, `WEAVIATE_API_KEY` | See [Bring Your Own Databases](deploy-databases.md) |
 | **AgentCore / AI Foundry** *(optional)* | Foundry endpoint, project endpoint, model deployment names | Required if Azure AI Foundry or AgentCore is used as the LLM/agent backend |
 
 ---
 
 ## Phase 5 — Registry Helm Chart Deployment
 
-The Registry is deployed as a **single Helm release**  with the release name `jarvis-registry`.
-```
-helm install jarvis-registry oci://ghcr.io/ascending-llc/jarvis-chart/jarvis-registry -n jarvis-registry --create-namespace -f <my-values.yaml>
-```
+On **AWS**, the Helm release (`jarvis-registry` from `oci://ghcr.io/ascending-llc/jarvis-chart/jarvis-registry`) is managed by `deploy/terraform/modules/registry-aws` (`helm_release.registry`). See [AWS Quickstart](deploy-aws-quickstart.md) for the complete Terraform and CI workflow.
 
-### 5.1 Application Pods
+On **Azure**, Terraform modules cover AWS only; Azure installs configure the Helm chart (`deploy/helm/jarvis-registry` / `oci://ghcr.io/ascending-llc/jarvis-chart/jarvis-registry`) directly with your Azure Key Vault `SecretStore`, Workload Identity annotations, and Application Gateway Ingress settings.
 
-These pods are the same on both platforms:
+### 5.1 Application Workloads
 
-| Component | Role | Node Affinity |
+| Component | Role | Default Enabled |
 |---|---|---|
-| **Registry Backend** | Core backend — [MCP server registry](https://exploreagentic.ai/), [A2A agent registry](https://ascendingdc.com/jarvis-ai/agent-flow/), tool discovery | User / On-Demand |
-| **Registry Frontend** | Web UI — browse and manage [MCP servers and agents](https://exploreagentic.ai/) | User / On-Demand |
-| **[Auth Server](https://ascendingdc.com/jarvis-ai/governed-ai/)** | OAuth2/OIDC authentication proxy — handles Entra ID login flow (port 8888) | User / On-Demand |
-| **MongoDB** | Primary database — stores registry entries, users, and RBAC configuration | User / On-Demand |
-| **Weaviate** | Vector database — semantic search over registered tools and agents | User / On-Demand |
-| **Redis** | Session cache and task queue broker | Any |
-| **Prometheus** *(optional)* | Metrics collection from all Registry services. Optional — if you use your own observability tool, you can connect it to the OTEL Collector instead. | Any |
-| **Grafana** *(optional)* | Metrics dashboard for observability. Optional — if you use your own observability tool, you can connect it to the OTEL Collector instead. | Any |
-| **OpenTelemetry Collector** | Collects and forwards traces, metrics, and logs from all services | Any |
+| **Registry Backend** | Core API, [MCP server registry](https://exploreagentic.ai/), [A2A agent registry](https://ascendingdc.com/jarvis-ai/agent-flow/), tool discovery; runs DB migrations as an initContainer | Always |
+| **Registry Frontend** | Web UI & Nginx reverse proxy serving `/gateway/` and rewriting `/gateway/api/` and `/gateway/proxy/` to the backend | Always |
+| **[Auth Server](https://ascendingdc.com/jarvis-ai/governed-ai/)** | OAuth2/OIDC authorization server and IdP login proxy (`/.well-known/*`, `/auth/*`) | Always |
+| **Workflow Worker** | Executes scheduled and triggered agent workflows | Always |
+| **Skill Scan Worker** *(optional)* | Scans private skills in an isolated egress `NetworkPolicy` (`registry.skillScan.enabled`) | Off |
+| **Secret Reloader** | Watches `registry-env` and rolling-restarts Registry Deployments on secret updates | Always |
+| **MongoDB** *(optional)* | Single-member replica set (`rs0`) StatefulSet for trials (`registry.mongodb.enabled`) | On (set `create_databases = false` in prod) |
+| **Weaviate** *(optional)* | Vector database for semantic search (`registry.weaviate.enabled`) | On (set `create_databases = false` in prod) |
+| **Redis** *(optional)* | Session cache and lock/task broker (`registry.redis.enabled`) | On (set `create_databases = false` in prod) |
+| **Monitoring Stack** *(optional)* | OpenTelemetry Collector + optional Prometheus/Grafana (`registry.monitoring.enabled`) | Off |
 
 ### 5.2 Kubernetes Resources Created by the Helm Chart
 
-**Shared (Both Platforms):**
-
 | Resource | Purpose |
 |---|---|
-| **SecretStore** | Configures External Secrets Operator to connect to the platform secrets store (Secrets Manager or Key Vault) |
-| **ExternalSecret** | Pulls secrets from the cloud store and injects them as a Kubernetes `Secret` in the `jarvis` namespace |
-| **Service Account — Registry** | Annotated with the platform identity reference (IRSA role ARN or Workload Identity client ID + tenant ID) |
-| **Service Account — ESO SecretStore** | Annotated with the External Secrets platform identity reference |
+| **Ingress** (`registry.ingress.enabled: true`) | Chart-owned Ingress routing `/.well-known` and `/auth` (configurable via `authServerPathPrefix`) to `auth-server`, and `/gateway` to `registry-frontend`. Supports standalone ALBs and co-deployed ALB IngressGroups (`alb_join_existing = true`). |
+| **SecretStore** | Chart-owned ESO `SecretStore` connecting to AWS Secrets Manager (IRSA) or Azure Key Vault (Workload Identity) via `registry.secretStore.provider`. |
+| **ExternalSecret** | Pulls secrets from the cloud store into the `registry-env` Kubernetes `Secret` in the release namespace. |
+| **ServiceAccount** | Workload identity ServiceAccount annotated with the AWS IRSA role ARN or Azure Workload Identity client ID. |
+| **Reloader** | Namespace-scoped Stakater Reloader Deployment + RBAC scoped strictly to `jarvis-registry.reloader/auto` so it never restarts Jarvis Chat pods in shared namespaces. |
 
-**AWS (EKS) only:**
+### 5.3 Key Configuration Inputs
 
-| Resource | Purpose |
-|---|---|
-| **StorageClass (EBS)** | gp3 encrypted EBS-backed storage class used as Persistent Volumes by MongoDB and Weaviate |
+**AWS (Terraform `registry-aws` variables):**
+- `chart_version` (lockstep release version; optional `image_tag` override)
+- `domain`, `ingress_class_name`, `certificate_arn` (or `alb_group_name` + `alb_join_existing = true` when sharing an ALB with Jarvis Chat)
+- `create_databases` (`true` for trial built-in DBs; `false` for bring-your-own or shared Jarvis Chat DBs)
+- `seed_secret` (`true` on fresh installs with `app_secrets`; `false` when adopting an existing Secrets Manager secret)
+- `monitoring_enabled` and `agentcore_federation_enabled` (optional integrations)
 
-### 5.3 Key Helm Values to Configure Per Client
-
-**Shared:**
-- Image tags for Registry backend and frontend
-- Client domain name (for Ingress host rules)
-- Public subnet ID (for load balancer placement)
-- Helm chart version
-
-**AWS (EKS) specific:**
-- AWS Secrets Manager secret name (remote reference for ExternalSecret)
-- ACM certificate ARN (for ALB HTTPS listener)
-- AWS region (for SecretStore provider config)
-- Node selectors for stateful workloads (`eks.amazonaws.com/capacityType: ON_DEMAND`)
-- IRSA role ARNs for Registry and External Secrets service accounts
-
-**Azure (AKS) specific:**
-- Azure Key Vault URI (for SecretStore provider config)
-- Registry Managed Identity client ID and tenant ID
-- External Secrets Managed Identity client ID and tenant ID
-- ACR login server (for OCI Helm chart pull)
-- AI Foundry endpoint and model config *(if applicable)*
+**Azure (AKS Helm chart values):**
+- `registry.secretStore.provider.azurekv` (Key Vault URI, tenant ID, Workload Identity `serviceAccountRef`)
+- `registry.serviceAccount.annotations` (Workload Identity client ID)
+- `registry.ingress` (`enabled: true`, `host`, `className`, `annotations`, `tls`)
+- `registry.mongodb.enabled`, `registry.redis.enabled`, `registry.weaviate.enabled`
+- `registry.extraEnv` or Key Vault entries for service URLs and AI Foundry settings
 
 ---
 
@@ -296,28 +280,30 @@ These pods are the same on both platforms:
 
 ### AWS (EKS)
 
-After the Helm chart is deployed, the **ALB DNS name** is available in the AWS EC2 Console → Load Balancers.
+After Terraform finishes, fetch the ALB hostname from the chart-owned Ingress:
 
-1. Provide the client with the **ALB DNS name**
-2. Client creates a **CNAME record** pointing their domain → ALB DNS name
-3. Confirm the ACM certificate is in **Issued** status
-4. Verify HTTPS resolves correctly on the client's domain
+```bash
+kubectl get ingress -n jarvis-registry
+```
+
+1. Create a **CNAME** (or Route 53 Alias) record pointing your domain → the ALB `ADDRESS` hostname.
+2. Confirm the ACM certificate is in **Issued** status.
+3. Verify `https://<your-domain>/gateway/`, `https://<your-domain>/gateway/api/auth/config`, and `https://<your-domain>/.well-known/openid-configuration` return HTTP 200 (or run `deploy/scripts/smoke-test.sh https://<your-domain>`).
 
 ### Azure (AKS)
 
-After the Helm chart is deployed, the **Application Gateway for Containers** frontend hostname or IP is available in the Azure Portal.
+After the Helm release is deployed, read the **Application Gateway for Containers** frontend hostname or IP from the Azure Portal or Ingress status:
 
-1. Provide the client with the **Application Gateway frontend hostname or IP**
-2. Client creates a **CNAME** (or A record) pointing their domain → the Application Gateway address
-3. Confirm **cert-manager** has successfully issued the TLS certificate (check `Certificate` resource status in the `jarvis` namespace)
-4. Verify HTTPS resolves correctly on the client's domain
+1. Create a **CNAME** (or A record) pointing your domain → the Application Gateway address.
+2. Confirm **cert-manager** has issued the TLS certificate (`kubectl get certificate -n <namespace>`).
+3. Verify HTTPS resolves cleanly on your domain.
 
 ---
 
 ## Post-Deployment Checklist
 
-- [ ] All pods in the `jarvis` namespace are in **Running** state
-- [ ] Load balancer / Application Gateway is active and the domain resolves correctly
-- [ ] HTTPS is accessible on the client domain with a valid TLS certificate
-- [ ] Client can log in via Entra ID (or configured IdP) successfully
+- [ ] All `jarvis-registry-*` Deployments in the target namespace are **Available** (`kubectl rollout status`)
+- [ ] `deploy/scripts/smoke-test.sh https://<your-domain>` passes all three checks (`/gateway/`, `/gateway/api/auth/config`, `/.well-known/openid-configuration`)
+- [ ] HTTPS is accessible on the domain with a valid TLS certificate
+- [ ] Users can sign in via Entra ID or Google Workspace
 - [ ] [MCP servers and agents](https://exploreagentic.ai/) are visible and discoverable in the Registry UI

@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-11-18T03:07:54Z
+Last updated: 2026-11-27T07:50:23Z
 
 Use the guides below for deployment, developer clients, business chatbot integrations, identity, access control, and operations. Capabilities depend on deployment configuration and the connected platform. Private deployment does not itself confer compliance certification.
 
@@ -19,7 +19,9 @@ Use the guides below for deployment, developer clients, business chatbot integra
 
 - [Quick Start](https://jarvisregistry.com/quick-start/): Run Jarvis Registry locally with Docker Compose and prebuilt images from GitHub Container Registry (GHCR).
 - [Generate Secrets](https://jarvisregistry.com/generate-secrets/): All keys are generated locally in your browser using the Web Crypto API. Nothing is sent to any server.
-- [Production Deployment: Overview](https://jarvisregistry.com/deployment-guide/): This guide is cloud-platform-agnostic. It describes what components are needed and why for deploying Jarvis Registry to an existing Kubernetes cluster on AWS (EKS) or Azure (AKS). Sections that differ between platforms are clearly marked.
+- [Production Deployment: AWS Quickstart](https://jarvisregistry.com/deploy-aws-quickstart/): Deploy Jarvis Registry to Amazon EKS with Terraform in a single repeatable workflow.
+- [Production Deployment: Bring Your Own Databases](https://jarvisregistry.com/deploy-databases/): Jarvis Registry depends on three data stores: MongoDB (primary metadata, users, RBAC, OAuth tokens), Redis (sessions, locks, queues), and Weaviate (vector search for MCP servers, A2A agents, and skills).
+- [Production Deployment: Overview](https://jarvisregistry.com/deployment-guide/): Looking to deploy on AWS? Start with the AWS Quickstart (Terraform & EKS) and Bring Your Own Databases. On AWS, the Terraform modules under deploy/terraform/modules/ are the supported entry point—this page serves as the...
 - [Production Deployment: Configuration](https://jarvisregistry.com/production-configuration/): Choose the instructions for your role: developers connect local IDE to the centralized MCP gateway; organization administrators make it available in business chatbots such as Claude and ChatGPT; deployment operators configure the...
 
 ## Core Features
@@ -88,6 +90,9 @@ Use the guides below for deployment, developer clients, business chatbot integra
 ## Changelog
 
 - [Overview](https://jarvisregistry.com/changelog/): Release notes for every version of Jarvis Registry.
+- [asc0.5.21](https://jarvisregistry.com/changelog/asc0.5.21/): The asc0.5.21 release of Jarvis Registry
+- [asc0.5.20](https://jarvisregistry.com/changelog/asc0.5.20/): The asc0.5.20 release of Jarvis Registry
+- [asc0.5.19](https://jarvisregistry.com/changelog/asc0.5.19/): The asc0.5.19 release of Jarvis Registry
 - [asc0.5.18](https://jarvisregistry.com/changelog/asc0.5.18/): The asc0.5.18 release of Jarvis Registry
 - [asc0.5.17](https://jarvisregistry.com/changelog/asc0.5.17/): The asc0.5.17 release of Jarvis Registry
 - [asc0.5.16](https://jarvisregistry.com/changelog/asc0.5.16/): The asc0.5.16 release of Jarvis Registry
