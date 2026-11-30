@@ -21,8 +21,25 @@ permissions:
   contents: read
 
 jobs:
+  resolve-ref:
+    name: "Resolve E2E Ref SHA"
+    if: github.repository == 'ascending-llc/jarvis-registry' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      resolved_sha: ${{ steps.checkout.outputs.commit }}
+
+    steps:
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
   apply:
     name: "E2E Quickstart Apply & Smoke Test"
+    needs: resolve-ref
     if: github.repository == 'ascending-llc/jarvis-registry' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: e2e-sandbox
@@ -32,7 +49,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.resolve-ref.outputs.resolved_sha }}
           persist-credentials: false
 
       - name: Configure AWS credentials via OIDC
@@ -127,7 +144,7 @@ jobs:
 
   destroy:
     name: "E2E Quickstart Destroy & Verify Clean"
-    needs: apply
+    needs: [resolve-ref, apply]
     if: always() && github.repository == 'ascending-llc/jarvis-registry' && github.event_name == 'workflow_dispatch' && needs.apply.result != 'skipped'
     runs-on: ubuntu-latest
     environment: e2e-sandbox
@@ -137,7 +154,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.resolve-ref.outputs.resolved_sha }}
           persist-credentials: false
 
       - name: Configure AWS credentials via OIDC
@@ -250,37 +267,43 @@ jobs:
           check_lb_batch
 
           # Check active NAT Gateways tagged e2e-run=<run_id> (ignore state=deleted)
-          while IFS= read -r nat_id; do
-            [[ -n "$nat_id" ]] && leftovers+=("nat-gateway: ${nat_id}")
-          done < <(
+          nat_ids="$(
             aws ec2 describe-nat-gateways \
               --region "$AWS_REGION" \
               --filter "Name=tag:e2e-run,Values=${GITHUB_RUN_ID}" "Name=state,Values=available,pending" \
               --query 'NatGateways[].NatGatewayId' \
               --output text | tr '\t' '\n' | sed '/^$/d'
-          )
+          )"
+          while IFS= read -r nat_id; do
+            [[ -z "$nat_id" ]] && continue
+            leftovers+=("nat-gateway: ${nat_id}")
+          done <<< "$nat_ids"
 
           # Check non-deleted EBS volumes tagged e2e-run=<run_id>
-          while IFS= read -r vol_id; do
-            [[ -n "$vol_id" ]] && leftovers+=("ebs-volume: ${vol_id}")
-          done < <(
+          vol_ids="$(
             aws ec2 describe-volumes \
               --region "$AWS_REGION" \
               --filters "Name=tag:e2e-run,Values=${GITHUB_RUN_ID}" \
               --query 'Volumes[].VolumeId' \
               --output text | tr '\t' '\n' | sed '/^$/d'
-          )
+          )"
+          while IFS= read -r vol_id; do
+            [[ -z "$vol_id" ]] && continue
+            leftovers+=("ebs-volume: ${vol_id}")
+          done <<< "$vol_ids"
 
           # Check active Secrets Manager secrets directly
-          while IFS= read -r arn; do
-            [[ -n "$arn" ]] && leftovers+=("secret: ${arn}")
-          done < <(
+          secret_arns="$(
             aws secretsmanager list-secrets \
               --region "$AWS_REGION" \
               --filters "Key=tag-key,Values=e2e-run" "Key=tag-value,Values=${GITHUB_RUN_ID}" \
               --query 'SecretList[].ARN' \
               --output text | tr '\t' '\n' | sed '/^$/d'
-          )
+          )"
+          while IFS= read -r arn; do
+            [[ -z "$arn" ]] && continue
+            leftovers+=("secret: ${arn}")
+          done <<< "$secret_arns"
 
           if [[ "${#leftovers[@]}" -gt 0 ]]; then
             echo "::error::Active resources tagged e2e-run=${GITHUB_RUN_ID} still exist after destroy:"
@@ -330,6 +353,10 @@ jobs:
           }
 
           # 1. EKS clusters tagged jarvis-registry-e2e=true
+          cluster_names="$(
+            aws eks list-clusters --region "$AWS_REGION" --query 'clusters[]' --output text \
+              | tr '\t' '\n' | sed '/^$/d'
+          )"
           while IFS= read -r cluster; do
             [[ -z "$cluster" ]] && continue
             info="$(aws eks describe-cluster --name "$cluster" --region "$AWS_REGION" --output json)"
@@ -341,10 +368,7 @@ jobs:
                 stale+=("EKS cluster: ${cluster} (created ${created})")
               fi
             fi
-          done < <(
-            aws eks list-clusters --region "$AWS_REGION" --query 'clusters[]' --output text \
-              | tr '\t' '\n' | sed '/^$/d'
-          )
+          done <<< "$cluster_names"
 
           # 2. ELBv2 Load Balancers tagged jarvis-registry-e2e=true (batch describe-tags <= 20 ARNs)
           lbs_json="$(aws elbv2 describe-load-balancers --region "$AWS_REGION" --output json)"
@@ -405,6 +429,22 @@ jobs:
               stale+=("EBS volume: ${vol_id} (state=${state}, created ${created})")
             fi
           done < <(jq -r '.Volumes[] | "\(.VolumeId)\t\(.CreateTime)\t\(.State)"' <<< "$volumes_json")
+
+          # 5. Active NAT Gateways tagged jarvis-registry-e2e=true (ignore state=deleted)
+          nats_json="$(
+            aws ec2 describe-nat-gateways \
+              --region "$AWS_REGION" \
+              --filter "Name=tag:jarvis-registry-e2e,Values=true" "Name=state,Values=available,pending,deleting,failed" \
+              --output json
+          )"
+          nats_rows="$(jq -r '.NatGateways[] | "\(.NatGatewayId)\t\(.CreateTime)\t\(.State)"' <<< "$nats_json")"
+          while IFS=$'\t' read -r nat_id created state; do
+            [[ -z "$nat_id" ]] && continue
+            created_epoch="$(to_epoch "$created")"
+            if (( created_epoch < cutoff_epoch )); then
+              stale+=("NAT Gateway: ${nat_id} (state=${state}, created ${created})")
+            fi
+          done <<< "$nats_rows"
 
           if [[ "${#stale[@]}" -gt 0 ]]; then
             {
