@@ -104,6 +104,8 @@ nav:
     - Quick Start: quick-start.md
     - Generate Secrets: generate-secrets.md
     - Production Deployment:
+      - AWS Quickstart: deploy-aws-quickstart.md
+      - Bring Your Own Databases: deploy-databases.md
       - Overview: deployment-guide.md
       - Configuration: production-configuration.md
   - Core Features:
