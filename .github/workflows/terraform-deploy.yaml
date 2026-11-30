@@ -50,6 +50,15 @@ on:
         required: false
         type: string
         default: ""
+      smoke_test_connect_to:
+        description: >-
+          Optional host the smoke test connects to instead of resolving smoke_test_base_url's
+          hostname through DNS (passed to smoke-test.sh --connect-to, which also skips TLS
+          verification). Set to 'ingress' to use the ALB hostname of the Registry Ingress in
+          smoke_test_namespace, so the smoke test passes before DNS points at the ALB.
+        required: false
+        type: string
+        default: ""
       fail_on_changes:
         description: "Fail the job when the Terraform plan detects changes (used by scheduled drift checks)."
         required: false
@@ -85,6 +94,9 @@ jobs:
       - name: Validate workflow inputs
         env:
           TF_ACTION: ${{ inputs.action }}
+          SMOKE_TEST_BASE_URL: ${{ inputs.smoke_test_base_url }}
+          SMOKE_TEST_NAMESPACE: ${{ inputs.smoke_test_namespace }}
+          SMOKE_TEST_CONNECT_TO: ${{ inputs.smoke_test_connect_to }}
         run: |
           set -euo pipefail
           case "$TF_ACTION" in
@@ -94,6 +106,14 @@ jobs:
               exit 1
               ;;
           esac
+          if [[ -n "$SMOKE_TEST_CONNECT_TO" && -z "$SMOKE_TEST_BASE_URL" ]]; then
+            echo "::error::smoke_test_connect_to requires smoke_test_base_url."
+            exit 1
+          fi
+          if [[ "$SMOKE_TEST_CONNECT_TO" == "ingress" && -z "$SMOKE_TEST_NAMESPACE" ]]; then
+            echo "::error::smoke_test_connect_to 'ingress' requires smoke_test_namespace (the Ingress is read from that namespace)."
+            exit 1
+          fi
 
       - name: Checkout caller repository
         uses: actions/checkout@v6
@@ -307,9 +327,39 @@ jobs:
         if: ${{ inputs.action == 'apply' && inputs.smoke_test_base_url != '' }}
         env:
           SMOKE_TEST_BASE_URL: ${{ inputs.smoke_test_base_url }}
+          SMOKE_TEST_NAMESPACE: ${{ inputs.smoke_test_namespace }}
+          SMOKE_TEST_CONNECT_TO: ${{ inputs.smoke_test_connect_to }}
         run: |
           set -euo pipefail
-          "${GITHUB_WORKSPACE}/.jarvis-registry-workflow/deploy/scripts/smoke-test.sh" "$SMOKE_TEST_BASE_URL"
+          connect_to="$SMOKE_TEST_CONNECT_TO"
+
+          if [[ "$connect_to" == "ingress" ]]; then
+            # kubeconfig was configured by the rollout step (input validation requires
+            # smoke_test_namespace). The ALB address can lag the Ingress by a few minutes.
+            connect_to=""
+            deadline=$(( $(date +%s) + 300 ))
+            while [[ -z "$connect_to" ]]; do
+              connect_to="$(
+                kubectl get ingress -n "$SMOKE_TEST_NAMESPACE" -l app.kubernetes.io/name=jarvis-registry \
+                  -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true
+              )"
+              [[ -n "$connect_to" ]] && break
+              if (( $(date +%s) >= deadline )); then
+                echo "::error::Timed out waiting for the Registry Ingress ALB hostname in namespace '${SMOKE_TEST_NAMESPACE}'."
+                kubectl get ingress -n "$SMOKE_TEST_NAMESPACE" -o wide || true
+                exit 1
+              fi
+              echo "Waiting for the Registry Ingress ALB hostname..."
+              sleep 10
+            done
+            echo "Resolved Registry Ingress ALB hostname: ${connect_to}"
+          fi
+
+          smoke_args=("$SMOKE_TEST_BASE_URL")
+          if [[ -n "$connect_to" ]]; then
+            smoke_args+=(--connect-to "$connect_to")
+          fi
+          "${GITHUB_WORKSPACE}/.jarvis-registry-workflow/deploy/scripts/smoke-test.sh" "${smoke_args[@]}"
 
       - name: Clean up temporary plan files
         if: always()

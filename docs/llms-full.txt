@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-11-30T20:09:22Z
+Last updated: 2026-11-30T20:10:08Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -1090,6 +1090,9 @@ jobs:
       aws_region: us-east-1
       smoke_test_namespace: jarvis-registry
       smoke_test_base_url: https://registry.example.com
+      # Reach the ALB directly, so the smoke test also passes on the first apply,
+      # before your DNS record points at the ALB:
+      smoke_test_connect_to: ingress
     # Inherit environment secrets (AWS_ROLE_ARN and TF_VAR_APP_SECRETS)
     # resolved inside the called job's `environment: production` scope:
     secrets: inherit
@@ -1140,6 +1143,7 @@ gh api --method PUT \
 
 - The reusable workflow masks your AWS Account ID immediately after OIDC login and **never prints the full `terraform plan` text** to job logs. Instead, it writes only resource change counts and addresses to `$GITHUB_STEP_SUMMARY` and uploads a `plan-summary-<environment>` artifact.
 - Before applying, `deploy/scripts/plan-destroy-guard.sh` inspects `terraform show -json tfplan` and **fails the job** if any resource would be deleted or replaced (`"delete"` in `change.actions`) unless `allow_destroy: true` is explicitly passed. `import` and `forget` (`removed { lifecycle { destroy = false } }`) operations pass the guard.
+- After an `apply`, `smoke_test_namespace` waits for every `jarvis-registry-*` Deployment to roll out, and `smoke_test_base_url` runs `deploy/scripts/smoke-test.sh`. With `smoke_test_connect_to: ingress`, the smoke test connects to the Registry Ingress's ALB hostname instead of resolving your domain through DNS, and skips TLS verification. That keeps the first apply of a new install green before you create the DNS record in [Step 5](#5-point-dns-at-the-alb). Once DNS is in place, you can remove the input so the smoke test also checks DNS and the certificate.
 
 ## Cost
 
