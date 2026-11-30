@@ -1,0 +1,420 @@
+name: E2E Quickstart
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or SHA) to test. Empty uses the default branch."
+        required: false
+        type: string
+        default: ""
+      image_tag:
+        description: "Published container image tag (e.g. asc0.5.21) to deploy with the in-repo chart."
+        required: true
+        type: string
+  schedule:
+    # Daily leftover resource audit in the sandbox account (06:00 UTC).
+    - cron: "0 6 * * *"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  apply:
+    name: "E2E Quickstart Apply & Smoke Test"
+    if: github.repository == 'ascending-llc/jarvis-registry' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: e2e-quickstart-apply-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Mask AWS account ID
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::${account_id}"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.13.x"
+          terraform_wrapper: false
+
+      - name: Prepare quickstart working copy
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          E2E_DOMAIN: ${{ vars.E2E_DOMAIN }}
+          E2E_CERTIFICATE_ARN: ${{ vars.E2E_CERTIFICATE_ARN }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          cp -a deploy "${RUNNER_TEMP}/deploy"
+          workdir="${RUNNER_TEMP}/deploy/examples/quickstart"
+
+          cat > "${workdir}/backend.hcl" <<EOF
+          bucket  = "${TF_STATE_BUCKET}"
+          key     = "e2e/${GITHUB_RUN_ID}/tfstate"
+          region  = "${AWS_REGION}"
+          encrypt = true
+          EOF
+
+          cat > "${workdir}/e2e.auto.tfvars" <<EOF
+          region                         = "${AWS_REGION}"
+          name                           = "e2e-${GITHUB_RUN_ID}"
+          domain                         = "${E2E_DOMAIN}"
+          certificate_arn                = "${E2E_CERTIFICATE_ARN}"
+          chart_path                     = "../../helm/jarvis-registry"
+          image_tag                      = "${IMAGE_TAG}"
+          secret_recovery_window_in_days = 0
+          tags = {
+            "jarvis-registry-e2e" = "true"
+            "e2e-run"             = "${GITHUB_RUN_ID}"
+          }
+          EOF
+
+      - name: Apply quickstart
+        env:
+          TF_VAR_app_secrets: ${{ secrets.E2E_APP_SECRETS }}
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/deploy/examples/quickstart"
+          terraform -chdir="$workdir" init -input=false -no-color -backend-config=backend.hcl
+          terraform -chdir="$workdir" apply -auto-approve -input=false -no-color
+
+      - name: Wait for ALB hostname and run smoke test
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          E2E_DOMAIN: ${{ vars.E2E_DOMAIN }}
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/deploy/examples/quickstart"
+          cluster_name="$(terraform -chdir="$workdir" output -raw cluster_name)"
+          aws eks update-kubeconfig --name "$cluster_name" --region "$AWS_REGION"
+
+          alb_hostname=""
+          deadline=$(( $(date +%s) + 300 ))
+          while [[ -z "$alb_hostname" ]]; do
+            alb_hostname="$(kubectl get ingress -n jarvis-registry -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+            if [[ -n "$alb_hostname" ]]; then
+              break
+            fi
+            if (( $(date +%s) >= deadline )); then
+              echo "::error::Timed out waiting for Ingress ALB hostname in namespace jarvis-registry."
+              kubectl get ingress -n jarvis-registry -o wide || true
+              exit 1
+            fi
+            echo "Waiting for ALB hostname..."
+            sleep 10
+          done
+
+          echo "Resolved ALB hostname: ${alb_hostname}"
+          ./deploy/scripts/smoke-test.sh "https://${E2E_DOMAIN}" --connect-to "$alb_hostname"
+
+  destroy:
+    name: "E2E Quickstart Destroy & Verify Clean"
+    needs: apply
+    if: always() && github.repository == 'ascending-llc/jarvis-registry' && github.event_name == 'workflow_dispatch' && needs.apply.result != 'skipped'
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: e2e-quickstart-destroy-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Mask AWS account ID
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::${account_id}"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.13.x"
+          terraform_wrapper: false
+
+      - name: Prepare quickstart working copy
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          E2E_DOMAIN: ${{ vars.E2E_DOMAIN }}
+          E2E_CERTIFICATE_ARN: ${{ vars.E2E_CERTIFICATE_ARN }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          cp -a deploy "${RUNNER_TEMP}/deploy"
+          workdir="${RUNNER_TEMP}/deploy/examples/quickstart"
+
+          cat > "${workdir}/backend.hcl" <<EOF
+          bucket  = "${TF_STATE_BUCKET}"
+          key     = "e2e/${GITHUB_RUN_ID}/tfstate"
+          region  = "${AWS_REGION}"
+          encrypt = true
+          EOF
+
+          cat > "${workdir}/e2e.auto.tfvars" <<EOF
+          region                         = "${AWS_REGION}"
+          name                           = "e2e-${GITHUB_RUN_ID}"
+          domain                         = "${E2E_DOMAIN}"
+          certificate_arn                = "${E2E_CERTIFICATE_ARN}"
+          chart_path                     = "../../helm/jarvis-registry"
+          image_tag                      = "${IMAGE_TAG}"
+          secret_recovery_window_in_days = 0
+          tags = {
+            "jarvis-registry-e2e" = "true"
+            "e2e-run"             = "${GITHUB_RUN_ID}"
+          }
+          EOF
+
+      - name: Delete StatefulSet PVCs before cluster teardown
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          cluster_name="e2e-${GITHUB_RUN_ID}"
+          if aws eks describe-cluster --name "$cluster_name" --region "$AWS_REGION" >/dev/null 2>&1; then
+            aws eks update-kubeconfig --name "$cluster_name" --region "$AWS_REGION"
+            # StatefulSet volumeClaimTemplates survive `helm uninstall`; delete PVCs while
+            # EKS Auto Mode's EBS CSI controller is still running so EBS volumes are removed.
+            kubectl delete pvc --all -n jarvis-registry --ignore-not-found --wait=true --timeout=180s || true
+          fi
+
+      - name: Destroy quickstart resources
+        env:
+          TF_VAR_app_secrets: ${{ secrets.E2E_APP_SECRETS }}
+        run: |
+          set -euo pipefail
+          workdir="${RUNNER_TEMP}/deploy/examples/quickstart"
+          terraform -chdir="$workdir" init -input=false -no-color -backend-config=backend.hcl
+          terraform -chdir="$workdir" destroy -auto-approve -input=false -no-color
+
+      - name: Verify no active resources remain for this run
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          leftovers=()
+
+          # Check EKS cluster directly
+          if aws eks describe-cluster --name "e2e-${GITHUB_RUN_ID}" --region "$AWS_REGION" >/dev/null 2>&1; then
+            leftovers+=("eks-cluster: e2e-${GITHUB_RUN_ID}")
+          fi
+
+          # Check ELBv2 Load Balancers tagged e2e-run=<run_id>
+          lbs_json="$(aws elbv2 describe-load-balancers --region "$AWS_REGION" --output json)"
+          mapfile -t lb_arns < <(jq -r '.LoadBalancers[].LoadBalancerArn' <<< "$lbs_json")
+          batch=()
+          check_lb_batch() {
+            [[ "${#batch[@]}" -eq 0 ]] && return 0
+            tags_json="$(aws elbv2 describe-tags --region "$AWS_REGION" --resource-arns "${batch[@]}" --output json)"
+            while IFS= read -r arn; do
+              [[ -n "$arn" ]] && leftovers+=("load-balancer: ${arn}")
+            done < <(
+              jq -r --arg run_id "$GITHUB_RUN_ID" \
+                '.TagDescriptions[] | select((.Tags // []) | any(.Key == "e2e-run" and .Value == $run_id)) | .ResourceArn' \
+                <<< "$tags_json"
+            )
+            batch=()
+          }
+          for arn in "${lb_arns[@]}"; do
+            [[ -z "$arn" ]] && continue
+            batch+=("$arn")
+            [[ "${#batch[@]}" -eq 20 ]] && check_lb_batch
+          done
+          check_lb_batch
+
+          # Check active NAT Gateways tagged e2e-run=<run_id> (ignore state=deleted)
+          while IFS= read -r nat_id; do
+            [[ -n "$nat_id" ]] && leftovers+=("nat-gateway: ${nat_id}")
+          done < <(
+            aws ec2 describe-nat-gateways \
+              --region "$AWS_REGION" \
+              --filter "Name=tag:e2e-run,Values=${GITHUB_RUN_ID}" "Name=state,Values=available,pending" \
+              --query 'NatGateways[].NatGatewayId' \
+              --output text | tr '\t' '\n' | sed '/^$/d'
+          )
+
+          # Check non-deleted EBS volumes tagged e2e-run=<run_id>
+          while IFS= read -r vol_id; do
+            [[ -n "$vol_id" ]] && leftovers+=("ebs-volume: ${vol_id}")
+          done < <(
+            aws ec2 describe-volumes \
+              --region "$AWS_REGION" \
+              --filters "Name=tag:e2e-run,Values=${GITHUB_RUN_ID}" \
+              --query 'Volumes[].VolumeId' \
+              --output text | tr '\t' '\n' | sed '/^$/d'
+          )
+
+          # Check active Secrets Manager secrets directly
+          while IFS= read -r arn; do
+            [[ -n "$arn" ]] && leftovers+=("secret: ${arn}")
+          done < <(
+            aws secretsmanager list-secrets \
+              --region "$AWS_REGION" \
+              --filters "Key=tag-key,Values=e2e-run" "Key=tag-value,Values=${GITHUB_RUN_ID}" \
+              --query 'SecretList[].ARN' \
+              --output text | tr '\t' '\n' | sed '/^$/d'
+          )
+
+          if [[ "${#leftovers[@]}" -gt 0 ]]; then
+            echo "::error::Active resources tagged e2e-run=${GITHUB_RUN_ID} still exist after destroy:"
+            printf '  - %s\n' "${leftovers[@]}" >&2
+            exit 1
+          fi
+
+          echo "Verified clean teardown: no active resources remain for e2e-run=${GITHUB_RUN_ID}."
+
+  leftover-check:
+    name: "E2E Sandbox Leftover Resource Check"
+    if: github.repository == 'ascending-llc/jarvis-registry' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 15
+
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: e2e-quickstart-leftover-check
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Mask AWS account ID
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::${account_id}"
+
+      - name: Audit E2E resources older than 6 hours
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          now_epoch="$(date -u +%s)"
+          cutoff_epoch=$(( now_epoch - 21600 ))
+          stale=()
+
+          to_epoch() {
+            local ts="$1"
+            if [[ "$ts" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+              printf '%s\n' "${ts%%.*}"
+            else
+              date -u -d "$ts" +%s
+            fi
+          }
+
+          # 1. EKS clusters tagged jarvis-registry-e2e=true
+          while IFS= read -r cluster; do
+            [[ -z "$cluster" ]] && continue
+            info="$(aws eks describe-cluster --name "$cluster" --region "$AWS_REGION" --output json)"
+            is_e2e="$(jq -r '.cluster.tags["jarvis-registry-e2e"] // ""' <<< "$info")"
+            if [[ "$is_e2e" == "true" ]]; then
+              created="$(jq -r '.cluster.createdAt' <<< "$info")"
+              created_epoch="$(to_epoch "$created")"
+              if (( created_epoch < cutoff_epoch )); then
+                stale+=("EKS cluster: ${cluster} (created ${created})")
+              fi
+            fi
+          done < <(
+            aws eks list-clusters --region "$AWS_REGION" --query 'clusters[]' --output text \
+              | tr '\t' '\n' | sed '/^$/d'
+          )
+
+          # 2. ELBv2 Load Balancers tagged jarvis-registry-e2e=true (batch describe-tags <= 20 ARNs)
+          lbs_json="$(aws elbv2 describe-load-balancers --region "$AWS_REGION" --output json)"
+          mapfile -t lb_arns < <(jq -r '.LoadBalancers[].LoadBalancerArn' <<< "$lbs_json")
+
+          batch=()
+          check_lb_batch() {
+            [[ "${#batch[@]}" -eq 0 ]] && return 0
+            tags_json="$(aws elbv2 describe-tags --region "$AWS_REGION" --resource-arns "${batch[@]}" --output json)"
+            while IFS= read -r arn; do
+              [[ -z "$arn" ]] && continue
+              created="$(jq -r --arg arn "$arn" '.LoadBalancers[] | select(.LoadBalancerArn == $arn) | .CreatedTime' <<< "$lbs_json")"
+              created_epoch="$(to_epoch "$created")"
+              if (( created_epoch < cutoff_epoch )); then
+                stale+=("Load Balancer: ${arn} (created ${created})")
+              fi
+            done < <(
+              jq -r '.TagDescriptions[] | select((.Tags // []) | any(.Key == "jarvis-registry-e2e" and .Value == "true")) | .ResourceArn' <<< "$tags_json"
+            )
+            batch=()
+          }
+
+          for arn in "${lb_arns[@]}"; do
+            [[ -z "$arn" ]] && continue
+            batch+=("$arn")
+            if [[ "${#batch[@]}" -eq 20 ]]; then
+              check_lb_batch
+            fi
+          done
+          check_lb_batch
+
+          # 3. Secrets Manager secrets tagged jarvis-registry-e2e=true
+          secrets_json="$(
+            aws secretsmanager list-secrets \
+              --region "$AWS_REGION" \
+              --filters "Key=tag-key,Values=jarvis-registry-e2e" "Key=tag-value,Values=true" \
+              --output json
+          )"
+          while IFS=$'\t' read -r name created; do
+            [[ -z "$name" ]] && continue
+            created_epoch="$(to_epoch "$created")"
+            if (( created_epoch < cutoff_epoch )); then
+              stale+=("Secrets Manager secret: ${name} (created ${created})")
+            fi
+          done < <(jq -r '.SecretList[] | "\(.Name)\t\(.CreatedDate)"' <<< "$secrets_json")
+
+          # 4. EBS volumes tagged jarvis-registry-e2e=true
+          volumes_json="$(
+            aws ec2 describe-volumes \
+              --region "$AWS_REGION" \
+              --filters "Name=tag:jarvis-registry-e2e,Values=true" \
+              --output json
+          )"
+          while IFS=$'\t' read -r vol_id created state; do
+            [[ -z "$vol_id" ]] && continue
+            created_epoch="$(to_epoch "$created")"
+            if (( created_epoch < cutoff_epoch )); then
+              stale+=("EBS volume: ${vol_id} (state=${state}, created ${created})")
+            fi
+          done < <(jq -r '.Volumes[] | "\(.VolumeId)\t\(.CreateTime)\t\(.State)"' <<< "$volumes_json")
+
+          if [[ "${#stale[@]}" -gt 0 ]]; then
+            {
+              echo "## E2E Sandbox Leftover Resources (> 6 hours old)"
+              echo ""
+              printf -- '- %s\n' "${stale[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Found ${#stale[@]} stale E2E resource(s) older than 6 hours:"
+            printf '  - %s\n' "${stale[@]}" >&2
+            exit 1
+          fi
+
+          echo "No stale E2E resources older than 6 hours found in ${AWS_REGION}."

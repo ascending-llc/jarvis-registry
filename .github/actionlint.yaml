@@ -1,0 +1,8 @@
+# actionlint v1.7.x does not yet include GitHub Actions' reusable-workflow
+# job.workflow_repository / job.workflow_sha context properties in its static
+# expression schema. Scope the ignore strictly to terraform-deploy.yaml.
+paths:
+  .github/workflows/terraform-deploy.yaml:
+    ignore:
+      - 'property "workflow_repository" is not defined'
+      - 'property "workflow_sha" is not defined'

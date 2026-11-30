@@ -1,0 +1,317 @@
+name: Terraform Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment name in the caller repository."
+        required: true
+        type: string
+      working_directory:
+        description: "Terraform root module directory in the caller repository."
+        required: true
+        type: string
+      backend_config_file:
+        description: "Backend config file relative to working_directory (leave empty to omit -backend-config)."
+        required: false
+        type: string
+        default: "backend.hcl"
+      var_files:
+        description: "Optional newline-separated list of -var-file paths relative to working_directory."
+        required: false
+        type: string
+        default: ""
+      action:
+        description: "Terraform action to execute: 'plan' or 'apply'."
+        required: false
+        type: string
+        default: "plan"
+      allow_destroy:
+        description: "Permit plans that delete or replace managed resources."
+        required: false
+        type: boolean
+        default: false
+      terraform_version:
+        description: "Terraform version constraint to install."
+        required: false
+        type: string
+        default: "1.13.x"
+      aws_region:
+        description: "AWS region for OIDC authentication and EKS kubeconfig."
+        required: true
+        type: string
+      smoke_test_base_url:
+        description: "Optional base URL (e.g. https://registry.example.com) to smoke-test after apply."
+        required: false
+        type: string
+        default: ""
+      smoke_test_namespace:
+        description: "Optional Kubernetes namespace whose jarvis-registry-* Deployments must roll out after apply."
+        required: false
+        type: string
+        default: ""
+      fail_on_changes:
+        description: "Fail the job when the Terraform plan detects changes (used by scheduled drift checks)."
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      aws_role_arn:
+        description: "IAM Role ARN to assume via GitHub OIDC (may be an environment secret in the caller repo)."
+        required: true
+      tf_var_app_secrets:
+        description: "Optional JSON/HCL map exported as TF_VAR_app_secrets when non-empty (only needed when seed_secret = true). Named to work with secrets: inherit."
+        required: false
+    outputs:
+      has_changes:
+        description: "'true' when terraform plan detected changes, 'false' when the plan is a no-op."
+        value: ${{ jobs.deploy.outputs.has_changes }}
+
+jobs:
+  deploy:
+    name: "Terraform ${{ inputs.action }} (${{ inputs.environment }})"
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+
+    steps:
+      - name: Validate workflow inputs
+        env:
+          TF_ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          case "$TF_ACTION" in
+            plan|apply) ;;
+            *)
+              echo "::error::Invalid action '${TF_ACTION}'. Expected 'plan' or 'apply'."
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout caller repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout reusable workflow scripts at pinned commit
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .jarvis-registry-workflow
+          sparse-checkout: deploy/scripts
+          persist-credentials: false
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          role-session-name: terraform-deploy-${{ inputs.environment }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Mask AWS account ID
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::${account_id}"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Terraform init, fmt, and validate
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          BACKEND_CONFIG_FILE: ${{ inputs.backend_config_file }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$BACKEND_CONFIG_FILE" ]]; then
+            if [[ ! -f "$BACKEND_CONFIG_FILE" ]]; then
+              echo "::error::Backend config file not found: ${BACKEND_CONFIG_FILE}"
+              exit 1
+            fi
+            terraform init -input=false -no-color -backend-config="$BACKEND_CONFIG_FILE"
+          else
+            terraform init -input=false -no-color
+          fi
+          terraform fmt -check
+          terraform validate -no-color
+
+      - name: Terraform plan
+        id: plan
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          VAR_FILES: ${{ inputs.var_files }}
+          INPUT_APP_SECRETS: ${{ secrets.tf_var_app_secrets }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${INPUT_APP_SECRETS:-}" ]]; then
+            export TF_VAR_app_secrets="$INPUT_APP_SECRETS"
+          fi
+
+          var_file_args=()
+          if [[ -n "$VAR_FILES" ]]; then
+            while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+              file="$(printf '%s' "$raw_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              [[ -z "$file" ]] && continue
+              if [[ ! -f "$file" ]]; then
+                echo "::error::Var file not found: ${file}"
+                exit 1
+              fi
+              var_file_args+=("-var-file=${file}")
+            done <<< "$VAR_FILES"
+          fi
+
+          rc=0
+          terraform plan -out=tfplan -input=false -no-color -detailed-exitcode "${var_file_args[@]}" >plan.out 2>&1 || rc=$?
+
+          case "$rc" in
+            0)
+              echo "has_changes=false" >> "$GITHUB_OUTPUT"
+              echo "Terraform plan succeeded: no changes."
+              ;;
+            2)
+              echo "has_changes=true" >> "$GITHUB_OUTPUT"
+              echo "Terraform plan succeeded: changes detected (full plan text suppressed; see step summary and artifact)."
+              ;;
+            *)
+              echo "::error::Terraform plan failed with exit code ${rc}."
+              cat plan.out >&2
+              exit "$rc"
+              ;;
+          esac
+
+      - name: Write resource-change summary
+        id: summary
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          TF_ACTION: ${{ inputs.action }}
+          HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
+        run: |
+          set -euo pipefail
+          terraform show -json tfplan > plan.json
+
+          create_count="$(jq '[(.resource_changes // [])[] | select(.change.actions == ["create"])] | length' plan.json)"
+          update_count="$(jq '[(.resource_changes // [])[] | select(.change.actions == ["update"])] | length' plan.json)"
+          delete_count="$(jq '[(.resource_changes // [])[] | select(.change.actions == ["delete"])] | length' plan.json)"
+          replace_count="$(jq '[(.resource_changes // [])[] | select((.change.actions | length) == 2 and (.change.actions | any(. == "delete")) and (.change.actions | any(. == "create")))] | length' plan.json)"
+          import_count="$(jq '[(.resource_changes // [])[] | select(.change.importing != null)] | length' plan.json)"
+          forget_count="$(jq '[(.resource_changes // [])[] | select(.change.actions == ["forget"])] | length' plan.json)"
+
+          {
+            echo "## Terraform Plan Summary — \`${ENVIRONMENT}\` (\`${TF_ACTION}\`)"
+            echo ""
+            echo "- **Has changes**: \`${HAS_CHANGES}\`"
+            echo "- **Create**: ${create_count}"
+            echo "- **Update**: ${update_count}"
+            echo "- **Replace**: ${replace_count}"
+            echo "- **Delete**: ${delete_count}"
+            echo "- **Import**: ${import_count}"
+            echo "- **Forget**: ${forget_count}"
+            echo ""
+            changes="$(jq -r '
+              (.resource_changes // [])[]
+              | select((.change.actions != ["no-op"] and .change.actions != ["read"]) or .change.importing != null)
+              | "- `\(.address)`: \(.change.actions | join(", "))" + (if .change.importing != null then " (import)" else "" end)
+            ' plan.json)"
+            if [[ -n "$changes" ]]; then
+              echo "### Resource changes"
+              echo ""
+              echo "$changes"
+            else
+              echo "No resource changes."
+            fi
+          } > plan-summary.md
+
+          cat plan-summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "Plan summary: create=${create_count} update=${update_count} replace=${replace_count} delete=${delete_count} import=${import_count} forget=${forget_count}"
+
+      - name: Upload plan summary artifact
+        if: always() && steps.summary.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: plan-summary-${{ inputs.environment }}
+          path: ${{ inputs.working_directory }}/plan-summary.md
+          if-no-files-found: error
+
+      - name: Run destroy guard
+        if: ${{ !inputs.allow_destroy }}
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+          "${GITHUB_WORKSPACE}/.jarvis-registry-workflow/deploy/scripts/plan-destroy-guard.sh" plan.json
+
+      - name: Fail if drift detected
+        if: ${{ inputs.fail_on_changes && steps.plan.outputs.has_changes == 'true' }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          echo "::error::Terraform plan detected changes for '${ENVIRONMENT}' and fail_on_changes is enabled. Download artifact plan-summary-${ENVIRONMENT} for details."
+          exit 1
+
+      - name: Terraform apply
+        if: ${{ inputs.action == 'apply' }}
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          INPUT_APP_SECRETS: ${{ secrets.tf_var_app_secrets }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_APP_SECRETS:-}" ]]; then
+            export TF_VAR_app_secrets="$INPUT_APP_SECRETS"
+          fi
+          terraform apply -input=false -no-color tfplan
+
+      - name: Wait for Registry Deployments rollout
+        if: ${{ inputs.action == 'apply' && inputs.smoke_test_namespace != '' }}
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          AWS_REGION: ${{ inputs.aws_region }}
+          SMOKE_TEST_NAMESPACE: ${{ inputs.smoke_test_namespace }}
+        run: |
+          set -euo pipefail
+          cluster_name="$(terraform output -raw cluster_name)"
+          if [[ -z "$cluster_name" ]]; then
+            echo "::error::Root module did not produce a non-empty cluster_name output."
+            exit 1
+          fi
+          aws eks update-kubeconfig --name "$cluster_name" --region "$AWS_REGION"
+
+          mapfile -t deployments < <(
+            kubectl get deployments -n "$SMOKE_TEST_NAMESPACE" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+              | grep '^jarvis-registry-' || true
+          )
+
+          if [[ "${#deployments[@]}" -eq 0 ]]; then
+            echo "::error::No jarvis-registry-* Deployments found in namespace '${SMOKE_TEST_NAMESPACE}'."
+            exit 1
+          fi
+
+          for dep in "${deployments[@]}"; do
+            echo "Waiting for rollout: deployment/${dep} in namespace ${SMOKE_TEST_NAMESPACE}"
+            kubectl rollout status "deployment/${dep}" -n "$SMOKE_TEST_NAMESPACE" --timeout=5m
+          done
+
+      - name: Run Registry smoke test
+        if: ${{ inputs.action == 'apply' && inputs.smoke_test_base_url != '' }}
+        env:
+          SMOKE_TEST_BASE_URL: ${{ inputs.smoke_test_base_url }}
+        run: |
+          set -euo pipefail
+          "${GITHUB_WORKSPACE}/.jarvis-registry-workflow/deploy/scripts/smoke-test.sh" "$SMOKE_TEST_BASE_URL"
+
+      - name: Clean up temporary plan files
+        if: always()
+        working-directory: ${{ inputs.working_directory }}
+        run: rm -f tfplan plan.json plan.out
