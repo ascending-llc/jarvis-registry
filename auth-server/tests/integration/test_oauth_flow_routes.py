@@ -112,8 +112,8 @@ def _configure_identity_service(test_client: TestClient, user_id: str = "user-12
     return identity_service
 
 
-def _seed_legacy_client_without_device_grant() -> None:
-    test_oauth_state_store.save_client(
+async def _seed_legacy_client_without_device_grant() -> None:
+    await test_oauth_state_store.save_client(
         "legacy-client",
         {
             "client_id": "legacy-client",
@@ -521,14 +521,14 @@ class TestStaticPublicClientLogin:
         assert parse_qs(location.query)["client_id"] == ["entra-provider-client"]
         assert registered_clients == {}
 
-    def test_desktop_consent_approval_keeps_callback_secrets_out_of_logs(
+    async def test_desktop_consent_approval_keeps_callback_secrets_out_of_logs(
         self, test_client: TestClient, clear_device_storage: None, caplog: pytest.LogCaptureFixture
     ) -> None:
         registered_clients.clear()
         nonce = "desktop-approval-nonce"
         client_state = "private-desktop-client-state"
         token_data = {"access_token": "private-idp-access-token", "id_token": "private-idp-id-token"}
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "mapped_user": {"user_id": "user-123", "username": "test-user"},
@@ -576,7 +576,7 @@ class TestStaticPublicClientLogin:
             (REGISTRY_CLI_CLIENT_ID, CLAUDE_DESKTOP_REDIRECT_URI),
         ],
     )
-    def test_static_client_unregistered_redirect_is_rejected_and_logged_once(
+    async def test_static_client_unregistered_redirect_is_rejected_and_logged_once(
         self,
         test_client: TestClient,
         clear_device_storage: None,
@@ -596,7 +596,7 @@ class TestStaticPublicClientLogin:
         location = urlsplit(response.headers["location"])
         assert location.path == f"{API_PREFIX}/oauth2/redirect-error-consent"
         nonce = parse_qs(location.query)["nonce"][0]
-        pending = test_pending_consent_store.peek(nonce)
+        pending = await test_pending_consent_store.peek(nonce)
         assert pending is not None
         assert pending["error"] == "invalid_request"
         assert pending["error_description"] == "redirect_uri is not registered for this client"
@@ -671,7 +671,7 @@ class TestStaticPublicClientLogin:
 @pytest.mark.integration
 @pytest.mark.oauth_flow
 class TestLoginRedirectErrorConsent:
-    def test_client_without_authorization_code_uses_consent_detour(
+    async def test_client_without_authorization_code_uses_consent_detour(
         self,
         test_client: TestClient,
         clear_device_storage,
@@ -703,7 +703,7 @@ class TestLoginRedirectErrorConsent:
 
         assert response.status_code == 302
         nonce = response.headers["location"].split("nonce=", maxsplit=1)[1]
-        assert test_pending_consent_store.peek(nonce) == {
+        assert await test_pending_consent_store.peek(nonce) == {
             "flow_type": "redirect_error",
             "redirect_uri": redirect_uri,
             "error": "unauthorized_client",
@@ -755,7 +755,7 @@ class TestLoginRedirectErrorConsent:
             "http://localhost:8888/api/mcp/jarvis_registry/oauth/callback",
         ],
     )
-    def test_unknown_client_safe_redirect_uses_consent_detour(
+    async def test_unknown_client_safe_redirect_uses_consent_detour(
         self,
         test_client: TestClient,
         clear_device_storage,
@@ -779,7 +779,7 @@ class TestLoginRedirectErrorConsent:
         assert response.status_code == 302
         assert "/oauth2/redirect-error-consent?nonce=" in response.headers["location"]
         nonce = response.headers["location"].split("nonce=", maxsplit=1)[1]
-        assert test_pending_consent_store.peek(nonce) == {
+        assert await test_pending_consent_store.peek(nonce) == {
             "flow_type": "redirect_error",
             "redirect_uri": redirect_uri,
             "error": "invalid_client",
@@ -821,7 +821,7 @@ class TestLoginRedirectErrorConsent:
         }
         assert test_pending_consent_store.pending == {}
 
-    def test_known_client_unregistered_safe_redirect_uses_same_consent_detour(
+    async def test_known_client_unregistered_safe_redirect_uses_same_consent_detour(
         self,
         test_client: TestClient,
         clear_device_storage,
@@ -842,7 +842,7 @@ class TestLoginRedirectErrorConsent:
 
         assert response.status_code == 302
         nonce = response.headers["location"].split("nonce=", maxsplit=1)[1]
-        pending = test_pending_consent_store.peek(nonce)
+        pending = await test_pending_consent_store.peek(nonce)
         assert pending is not None
         assert pending["error"] == "invalid_request"
         assert pending["error_description"] == "redirect_uri is not registered for this client"
@@ -914,12 +914,12 @@ class TestDeviceFlowRoutes:
         assert stored["resolved_scope"] is None
         assert "token" not in stored
 
-    def test_device_authorization_rejects_client_without_device_grant(
+    async def test_device_authorization_rejects_client_without_device_grant(
         self,
         test_client: TestClient,
         clear_device_storage,
     ):
-        _seed_legacy_client_without_device_grant()
+        await _seed_legacy_client_without_device_grant()
 
         response = test_client.post(f"{API_PREFIX}/oauth2/device/code", data={"client_id": "legacy-client"})
 
@@ -944,7 +944,7 @@ class TestDeviceFlowRoutes:
         assert "device_code" in data
         assert "user_code" in data
 
-    def test_cli_device_flow_and_refresh_keep_skills_read_scope(
+    async def test_cli_device_flow_and_refresh_keep_skills_read_scope(
         self,
         test_client: TestClient,
         clear_device_storage,
@@ -956,7 +956,7 @@ class TestDeviceFlowRoutes:
             scope="skills-read",
         )
         nonce = "cli-device-consent-nonce"
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "flow_type": "device",
@@ -978,7 +978,7 @@ class TestDeviceFlowRoutes:
 
         assert approval.status_code == 200
         assert device_codes_storage[device_data["device_code"]]["status"] == "approved"
-        grant_id = test_consent_store.get_client_grant_id("user-123", "jarvis-registry-cli")
+        grant_id = await test_consent_store.get_client_grant_id("user-123", "jarvis-registry-cli")
         assert grant_id is not None
         assert device_codes_storage[device_data["device_code"]]["consent_grant_id"] == grant_id
 
@@ -1183,8 +1183,8 @@ class TestDeviceFlowRoutes:
         assert response.status_code == 400
         assert response.json()["error"] == "expired_token"
 
-    def test_device_token_client_mismatch(self, test_client: TestClient, clear_device_storage):
-        test_oauth_state_store.save_client(
+    async def test_device_token_client_mismatch(self, test_client: TestClient, clear_device_storage):
+        await test_oauth_state_store.save_client(
             "client-2",
             {
                 "client_id": "client-2",
@@ -1277,16 +1277,16 @@ class TestDeviceFlowRoutes:
                 },
             )
 
-        mock_consume.assert_called_once_with(data["device_code"])
+        mock_consume.assert_awaited_once_with(data["device_code"])
         assert response.status_code == 400
         assert response.json()["error"] == "invalid_grant"
         assert data["device_code"] in device_codes_storage
 
-    def test_device_token_rejects_invalid_client_secret(
+    async def test_device_token_rejects_invalid_client_secret(
         self, test_client: TestClient, clear_device_storage: None, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A client_secret_post-registered device client must present its registered secret."""
-        test_oauth_state_store.save_client(
+        await test_oauth_state_store.save_client(
             "mcp-client-confidential",
             {
                 "client_id": "mcp-client-confidential",
@@ -1320,7 +1320,7 @@ class TestDeviceFlowRoutes:
         assert "correct-secret" not in caplog.text
 
     @patch("auth_server.services.token_grant_service.mint_managed_agent_token_with_scope")
-    def test_device_token_accepts_valid_client_secret(
+    async def test_device_token_accepts_valid_client_secret(
         self,
         mock_mint_token,
         test_client: TestClient,
@@ -1328,7 +1328,7 @@ class TestDeviceFlowRoutes:
     ):
         """A client_secret_post-registered device client mints a token when its secret matches."""
         mock_mint_token.return_value = MintedManagedAgentToken("mock-access-token", "mcp-proxy-ops")
-        test_oauth_state_store.save_client(
+        await test_oauth_state_store.save_client(
             "mcp-client-confidential",
             {
                 "client_id": "mcp-client-confidential",
@@ -1525,7 +1525,7 @@ class TestDeviceFlowCallbackAndConsent:
         assert token_response.status_code == 400
         assert token_response.json()["error"] == "access_denied"
 
-    def test_device_callback_with_prior_consent_marks_device_approved(
+    async def test_device_callback_with_prior_consent_marks_device_approved(
         self,
         test_client: TestClient,
         clear_device_storage,
@@ -1540,7 +1540,7 @@ class TestDeviceFlowCallbackAndConsent:
         }
         test_client.app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
         _configure_identity_service(test_client)
-        grant_id = test_consent_store.grant_client_consent("user-123", "mcp-client-test")
+        grant_id = await test_consent_store.grant_client_consent("user-123", "mcp-client-test")
         data = _start_device_flow(test_client, scope="servers-read")
         verify_response = test_client.post(
             f"{API_PREFIX}/oauth2/device/verify",
@@ -1615,10 +1615,10 @@ class TestDeviceFlowCallbackAndConsent:
         assert device_codes_storage[data["device_code"]]["status"] == "pending"
         assert len(test_pending_consent_store.pending) == 1
 
-    def test_approve_device_consent_marks_device_approved(self, test_client: TestClient, clear_device_storage):
+    async def test_approve_device_consent_marks_device_approved(self, test_client: TestClient, clear_device_storage):
         data = _start_device_flow(test_client)
         nonce = "device-consent-nonce"
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "flow_type": "device",
@@ -1646,15 +1646,15 @@ class TestDeviceFlowCallbackAndConsent:
         assert "Your device is connected" in response.text
         assert device_codes_storage[data["device_code"]]["status"] == "approved"
         assert ("user-123", "mcp-client-test") in test_consent_store.client_consents
-        assert device_codes_storage[data["device_code"]]["consent_grant_id"] == test_consent_store.get_client_grant_id(
-            "user-123", "mcp-client-test"
-        )
+        assert device_codes_storage[data["device_code"]][
+            "consent_grant_id"
+        ] == await test_consent_store.get_client_grant_id("user-123", "mcp-client-test")
 
     @pytest.mark.usefixtures("clear_device_storage")
-    def test_approve_device_consent_when_code_expires_during_update(self, test_client: TestClient) -> None:
+    async def test_approve_device_consent_when_code_expires_during_update(self, test_client: TestClient) -> None:
         device_code = _start_device_flow(test_client)["device_code"]
         nonce = "expiring-device-nonce"
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "flow_type": "device",
@@ -1676,10 +1676,10 @@ class TestDeviceFlowCallbackAndConsent:
         assert "This code is invalid or has expired" in response.text
         assert device_code not in device_codes_storage
 
-    def test_deny_device_consent_marks_device_denied(self, test_client: TestClient, clear_device_storage):
+    async def test_deny_device_consent_marks_device_denied(self, test_client: TestClient, clear_device_storage):
         data = _start_device_flow(test_client)
         nonce = "device-deny-nonce"
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "flow_type": "device",
@@ -1700,10 +1700,10 @@ class TestDeviceFlowCallbackAndConsent:
         assert "You denied this request" in response.text
         assert device_codes_storage[data["device_code"]]["status"] == "denied"
 
-    def test_consent_page_shows_cli_name(self, test_client: TestClient, clear_device_storage):
+    async def test_consent_page_shows_cli_name(self, test_client: TestClient, clear_device_storage):
         """CLI consent page shows 'Jarvis Registry CLI' via static metadata."""
         nonce = "cli-consent-nonce"
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "flow_type": "device",
@@ -1723,13 +1723,13 @@ class TestDeviceFlowCallbackAndConsent:
         assert "<code>skills-read</code>" in response.text
         assert "View skills, their content and files, and their security scan results." in response.text
 
-    def test_consent_page_shows_only_mcp_client_ceiling_scope(
+    async def test_consent_page_shows_only_mcp_client_ceiling_scope(
         self,
         test_client: TestClient,
         clear_device_storage,
     ):
         nonce = "mcp-consent-nonce"
-        test_pending_consent_store.save(
+        await test_pending_consent_store.save(
             nonce,
             {
                 "flow_type": "device",

@@ -89,13 +89,6 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
 ) -> None:
     monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", True)
     monkeypatch.setattr(settings, "mcpgw_allowed_hosts", "localhost")
-    registration = {"client_name": "Consent integration client", "token_endpoint_auth_method": "none"}
-    container.oauth_client_store.save_client(CLIENT_ID, registration)
-    old_grant = container.consent_store.grant_client_consent(USER_ID, CLIENT_ID)
-    container.oauth_state_store.save_refresh_token(
-        "initial-refresh",
-        {"client_id": CLIENT_ID, "user_id": USER_ID, "server_path": "github", "consent_grant_id": old_grant},
-    )
     session = mint_crud_session_token(
         settings.jwt_token_config,
         subject=USER_ID,
@@ -110,6 +103,17 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
     app = _make_pod(container)
     app.state.container = container
     with TestClient(app, base_url="http://localhost") as client:
+        assert client.portal is not None
+        call = client.portal.call
+        registration = {"client_name": "Consent integration client", "token_endpoint_auth_method": "none"}
+        call(container.oauth_client_store.save_client, CLIENT_ID, registration)
+        old_grant = call(container.consent_store.grant_client_consent, USER_ID, CLIENT_ID)
+        call(
+            container.oauth_state_store.save_refresh_token,
+            "initial-refresh",
+            {"client_id": CLIENT_ID, "user_id": USER_ID, "server_path": "github", "consent_grant_id": old_grant},
+        )
+
         # Obtain a real access/refresh pair before revocation, proving the grant and registration work.
         issued = _refresh(client, "initial-refresh")
         assert issued.status_code == 200, issued.text
@@ -135,15 +139,15 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
         approve_nonce = _consent_nonce(_modern_post(client, gateway_call, headers))
         approved = client.post(APPROVE_URL, headers=browser, json={"nonce": approve_nonce})
         assert approved.status_code == 200, approved.text
-        assert container.consent_store.has_server_consent(USER_ID, CLIENT_ID, "/github")
+        assert call(container.consent_store.has_server_consent, USER_ID, CLIENT_ID, "/github")
 
         revoked = client.delete(f"/api/v1/consents/clients/{CLIENT_ID}", headers=browser)
         assert revoked.status_code == 204, revoked.text
-        assert container.oauth_client_store.get_client(CLIENT_ID) == registration
+        assert call(container.oauth_client_store.get_client, CLIENT_ID) == registration
         direct = client.post(DIRECT_URL, headers=direct_headers, json=direct_call)
         assert direct.status_code == 200
         for message in (_modern_post(client, gateway_call, headers), direct.json()):
-            pending_state = container.pending_consent_store.peek(_consent_nonce(message))
+            pending_state = call(container.pending_consent_store.peek, _consent_nonce(message))
             assert pending_state is not None
             assert pending_state["client_id"] == CLIENT_ID
             assert pending_state["server_path"] == "/github"
@@ -156,8 +160,8 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
         assert stale.json() == {
             "detail": "This app's access was revoked. Reconnect it from your AI app, then try again."
         }
-        assert container.pending_consent_store.peek(stale_nonce) is None
-        assert not container.consent_store.has_server_consent(USER_ID, CLIENT_ID, "/github")
-        new_grant = container.consent_store.grant_client_consent(USER_ID, CLIENT_ID)
+        assert call(container.pending_consent_store.peek, stale_nonce) is None
+        assert not call(container.consent_store.has_server_consent, USER_ID, CLIENT_ID, "/github")
+        new_grant = call(container.consent_store.grant_client_consent, USER_ID, CLIENT_ID)
         assert new_grant != old_grant
         _assert_revoked_refresh(client, refresh_token)

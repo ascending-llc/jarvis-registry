@@ -30,10 +30,10 @@ class _InMemoryConsentStore:
     def __init__(self) -> None:
         self.client_consents: dict[tuple[str, str], str] = {}
 
-    def get_client_grant_id(self, user_id: str, client_id: str) -> str | None:
+    async def get_client_grant_id(self, user_id: str, client_id: str) -> str | None:
         return self.client_consents.get((user_id, client_id))
 
-    def grant_client_consent(self, user_id: str, client_id: str) -> str:
+    async def grant_client_consent(self, user_id: str, client_id: str) -> str:
         return self.client_consents.setdefault((user_id, client_id), secrets.token_urlsafe(16))
 
 
@@ -41,13 +41,13 @@ class _InMemoryPendingConsentStore:
     def __init__(self) -> None:
         self.pending: dict[str, dict[str, Any]] = {}
 
-    def save(self, nonce: str, data: dict[str, Any], ttl_seconds: int = 600) -> None:
+    async def save(self, nonce: str, data: dict[str, Any], ttl_seconds: int = 600) -> None:
         self.pending[nonce] = dict(data)
 
-    def peek(self, nonce: str) -> dict[str, Any] | None:
+    async def peek(self, nonce: str) -> dict[str, Any] | None:
         return self.pending.get(nonce)
 
-    def consume(self, nonce: str) -> dict[str, Any] | None:
+    async def consume(self, nonce: str) -> dict[str, Any] | None:
         return self.pending.pop(nonce, None)
 
 
@@ -80,9 +80,9 @@ def _redirect_error_pending_payload() -> dict[str, Any]:
     }
 
 
-def _client() -> tuple[TestClient, InMemoryOAuthStateStore, _InMemoryConsentStore, _InMemoryPendingConsentStore]:
+async def _client() -> tuple[TestClient, InMemoryOAuthStateStore, _InMemoryConsentStore, _InMemoryPendingConsentStore]:
     oauth_store = InMemoryOAuthStateStore()
-    oauth_store.save_client(
+    await oauth_store.save_client(
         "external-client",
         {
             "client_id": "external-client",
@@ -126,9 +126,9 @@ def _identity_service() -> MagicMock:
     return service
 
 
-def test_consent_page_requires_query_and_cookie_nonce_match() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_consent_page_requires_query_and_cookie_nonce_match() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
     response = client.get(
@@ -140,9 +140,9 @@ def test_consent_page_requires_query_and_cookie_nonce_match() -> None:
     assert "This link has expired" in response.text
 
 
-def test_consent_page_renders_client_metadata_and_post_forms() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_consent_page_renders_client_metadata_and_post_forms() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.get(
@@ -159,9 +159,9 @@ def test_consent_page_renders_client_metadata_and_post_forms() -> None:
     assert '<table class="scopes">' not in response.text
 
 
-def test_consent_page_renders_only_ceiling_filtered_scopes() -> None:
-    client, oauth_store, _, pending_store = _client()
-    oauth_store.save_client(
+async def test_consent_page_renders_only_ceiling_filtered_scopes() -> None:
+    client, oauth_store, _, pending_store = await _client()
+    await oauth_store.save_client(
         "mcp-client-test",
         {
             "client_id": "mcp-client-test",
@@ -171,7 +171,7 @@ def test_consent_page_renders_only_ceiling_filtered_scopes() -> None:
     payload = _pending_payload()
     payload["session_data"]["client_id"] = "mcp-client-test"
     payload["resolved_scopes"] = ["servers-read", "mcp-proxy-ops"]
-    pending_store.save("nonce-mcp", payload)
+    await pending_store.save("nonce-mcp", payload)
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-mcp")
     response = client.get(
@@ -186,9 +186,9 @@ def test_consent_page_renders_only_ceiling_filtered_scopes() -> None:
     assert "servers-read" not in response.text
 
 
-def test_consent_page_omits_redirect_uri_for_device_flow() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save(
+async def test_consent_page_omits_redirect_uri_for_device_flow() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save(
         "nonce-device",
         {
             "flow_type": "device",
@@ -214,9 +214,9 @@ def test_consent_page_omits_redirect_uri_for_device_flow() -> None:
     assert "Redirects to" not in response.text
 
 
-def test_approve_consent_rejects_form_cookie_nonce_mismatch() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_approve_consent_rejects_form_cookie_nonce_mismatch() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
     response = client.post(
@@ -226,12 +226,12 @@ def test_approve_consent_rejects_form_cookie_nonce_mismatch() -> None:
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid or expired consent request"
-    assert pending_store.peek("nonce-1") is not None
+    assert await pending_store.peek("nonce-1") is not None
 
 
-def test_approve_consent_grants_and_finishes_oauth_callback() -> None:
-    client, oauth_store, consent_store, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_approve_consent_grants_and_finishes_oauth_callback() -> None:
+    client, oauth_store, consent_store, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(
@@ -246,15 +246,15 @@ def test_approve_consent_grants_and_finishes_oauth_callback() -> None:
     query = parse_qs(urlparse(location).query)
     assert query["state"] == ["client-state"]
     auth_code = query["code"][0]
-    grant_id = consent_store.get_client_grant_id("507f1f77bcf86cd799439011", "external-client")
+    grant_id = await consent_store.get_client_grant_id("507f1f77bcf86cd799439011", "external-client")
     assert grant_id is not None
-    assert oauth_store.get_authcode(auth_code)["consent_grant_id"] == grant_id
-    assert pending_store.peek("nonce-1") is None
+    assert (await oauth_store.get_authcode(auth_code))["consent_grant_id"] == grant_id
+    assert await pending_store.peek("nonce-1") is None
 
 
-def test_deny_consent_is_post_and_consumes_pending_nonce() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_deny_consent_is_post_and_consumes_pending_nonce() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(
@@ -265,12 +265,12 @@ def test_deny_consent_is_post_and_consumes_pending_nonce() -> None:
 
     assert response.status_code == 302
     assert "error=access_denied" in response.headers["location"]
-    assert pending_store.peek("nonce-1") is None
+    assert await pending_store.peek("nonce-1") is None
 
 
-def test_deny_consent_rejects_form_cookie_nonce_mismatch() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_deny_consent_rejects_form_cookie_nonce_mismatch() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
     response = client.post(
@@ -280,12 +280,12 @@ def test_deny_consent_rejects_form_cookie_nonce_mismatch() -> None:
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Invalid or expired consent request"
-    assert pending_store.peek("nonce-1") is not None
+    assert await pending_store.peek("nonce-1") is not None
 
 
-def test_redirect_error_consent_page_requires_query_and_cookie_nonce_match() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_redirect_error_consent_page_requires_query_and_cookie_nonce_match() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
     response = client.get(
@@ -297,9 +297,9 @@ def test_redirect_error_consent_page_requires_query_and_cookie_nonce_match() -> 
     assert "This link has expired" in response.text
 
 
-def test_redirect_error_consent_page_rejects_other_consent_payload_type() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_redirect_error_consent_page_rejects_other_consent_payload_type() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.get(
@@ -309,12 +309,12 @@ def test_redirect_error_consent_page_rejects_other_consent_payload_type() -> Non
 
     assert response.status_code == 400
     assert "This link has expired" in response.text
-    assert pending_store.peek("nonce-1") == _pending_payload()
+    assert await pending_store.peek("nonce-1") == _pending_payload()
 
 
-def test_redirect_error_consent_page_renders_error_and_post_forms() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_redirect_error_consent_page_renders_error_and_post_forms() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.get(
@@ -331,9 +331,9 @@ def test_redirect_error_consent_page_renders_error_and_post_forms() -> None:
     assert '<a href="http://localhost:43123' not in response.text
 
 
-def test_approve_redirect_error_consent_redirects_to_client_once() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_approve_redirect_error_consent_redirects_to_client_once() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(
@@ -351,7 +351,7 @@ def test_approve_redirect_error_consent_redirects_to_client_once() -> None:
         "error_description": ["Unknown client_id"],
         "state": ["client-state"],
     }
-    assert pending_store.peek("nonce-1") is None
+    assert await pending_store.peek("nonce-1") is None
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     replay = client.post(
@@ -362,9 +362,9 @@ def test_approve_redirect_error_consent_redirects_to_client_once() -> None:
     assert "expired" in replay.json()["detail"]
 
 
-def test_approve_redirect_error_consent_rejects_cookie_nonce_mismatch_without_consuming() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_approve_redirect_error_consent_rejects_cookie_nonce_mismatch_without_consuming() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
     response = client.post(
@@ -373,12 +373,12 @@ def test_approve_redirect_error_consent_rejects_cookie_nonce_mismatch_without_co
     )
 
     assert response.status_code == 400
-    assert pending_store.peek("nonce-1") is not None
+    assert await pending_store.peek("nonce-1") is not None
 
 
-def test_deny_redirect_error_consent_never_redirects_to_client_and_is_one_shot() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_deny_redirect_error_consent_never_redirects_to_client_and_is_one_shot() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(
@@ -390,7 +390,7 @@ def test_deny_redirect_error_consent_never_redirects_to_client_and_is_one_shot()
     assert response.status_code == 302
     assert response.headers["location"].startswith(settings.registry_error_redirect)
     assert "localhost:43123" not in response.headers["location"]
-    assert pending_store.peek("nonce-1") is None
+    assert await pending_store.peek("nonce-1") is None
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     replay = client.post(
@@ -401,9 +401,9 @@ def test_deny_redirect_error_consent_never_redirects_to_client_and_is_one_shot()
     assert "expired" in replay.json()["detail"]
 
 
-def test_deny_redirect_error_consent_rejects_cookie_nonce_mismatch_without_consuming() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_deny_redirect_error_consent_rejects_cookie_nonce_mismatch_without_consuming() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
     response = client.post(
@@ -412,7 +412,7 @@ def test_deny_redirect_error_consent_rejects_cookie_nonce_mismatch_without_consu
     )
 
     assert response.status_code == 400
-    assert pending_store.peek("nonce-1") is not None
+    assert await pending_store.peek("nonce-1") is not None
 
 
 @pytest.mark.parametrize(
@@ -422,21 +422,21 @@ def test_deny_redirect_error_consent_rejects_cookie_nonce_mismatch_without_consu
         "/auth/oauth2/redirect-error-consent/deny",
     ],
 )
-def test_redirect_error_actions_reject_other_consent_payload_without_consuming(path: str) -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _pending_payload())
+async def test_redirect_error_actions_reject_other_consent_payload_without_consuming(path: str) -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(path, data={"nonce": "nonce-1"})
 
     assert response.status_code == 400
     assert "expired" in response.json()["detail"]
-    assert pending_store.peek("nonce-1") == _pending_payload()
+    assert await pending_store.peek("nonce-1") == _pending_payload()
 
 
-def test_consent_page_rejects_redirect_error_payload_without_consuming() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_consent_page_rejects_redirect_error_payload_without_consuming() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.get(
@@ -446,12 +446,12 @@ def test_consent_page_rejects_redirect_error_payload_without_consuming() -> None
 
     assert response.status_code == 400
     assert "This link has expired" in response.text
-    assert pending_store.peek("nonce-1") == _redirect_error_pending_payload()
+    assert await pending_store.peek("nonce-1") == _redirect_error_pending_payload()
 
 
-def test_approve_consent_rejects_redirect_error_payload_without_consuming() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_approve_consent_rejects_redirect_error_payload_without_consuming() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(
@@ -461,12 +461,12 @@ def test_approve_consent_rejects_redirect_error_payload_without_consuming() -> N
 
     assert response.status_code == 400
     assert "expired" in response.json()["detail"]
-    assert pending_store.peek("nonce-1") == _redirect_error_pending_payload()
+    assert await pending_store.peek("nonce-1") == _redirect_error_pending_payload()
 
 
-def test_deny_consent_rejects_redirect_error_payload_without_consuming() -> None:
-    client, _, _, pending_store = _client()
-    pending_store.save("nonce-1", _redirect_error_pending_payload())
+async def test_deny_consent_rejects_redirect_error_payload_without_consuming() -> None:
+    client, _, _, pending_store = await _client()
+    await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
     client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
     response = client.post(
@@ -477,14 +477,14 @@ def test_deny_consent_rejects_redirect_error_payload_without_consuming() -> None
 
     assert response.status_code == 302
     assert response.headers["location"].startswith(settings.registry_error_redirect)
-    assert pending_store.peek("nonce-1") == _redirect_error_pending_payload()
+    assert await pending_store.peek("nonce-1") == _redirect_error_pending_payload()
 
 
 @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
-def test_oauth_callback_without_client_consent_redirects_to_consent(
+async def test_oauth_callback_without_client_consent_redirects_to_consent(
     mock_exchange_code_for_token,
 ) -> None:
-    client, oauth_store, _, pending_store = _client()
+    client, oauth_store, _, pending_store = await _client()
     signer = URLSafeTimedSerializer("test-secret-key")
     mock_exchange_code_for_token.return_value = {"access_token": "provider-token", "id_token": "provider-id-token"}
     user_info = {
@@ -522,17 +522,17 @@ def test_oauth_callback_without_client_consent_redirects_to_consent(
     location = response.headers["location"]
     assert location.startswith("http://localhost:8888/auth/oauth2/consent?nonce=")
     nonce = parse_qs(urlparse(location).query)["nonce"][0]
-    assert pending_store.peek(nonce) is not None
+    assert await pending_store.peek(nonce) is not None
     assert oauth_store.authorization_codes_storage == {}
 
 
 @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
-def test_oauth_callback_with_cached_client_consent_skips_consent(
+async def test_oauth_callback_with_cached_client_consent_skips_consent(
     mock_exchange_code_for_token,
 ) -> None:
-    client, oauth_store, consent_store, pending_store = _client()
+    client, oauth_store, consent_store, pending_store = await _client()
     signer = URLSafeTimedSerializer("test-secret-key")
-    grant_id = consent_store.grant_client_consent("507f1f77bcf86cd799439011", "external-client")
+    grant_id = await consent_store.grant_client_consent("507f1f77bcf86cd799439011", "external-client")
     mock_exchange_code_for_token.return_value = {"access_token": "provider-token", "id_token": "provider-id-token"}
     user_info = {
         "username": "alice",
@@ -569,15 +569,15 @@ def test_oauth_callback_with_cached_client_consent_skips_consent(
     location = response.headers["location"]
     assert location.startswith("https://client.example.com/callback")
     auth_code = parse_qs(urlparse(location).query)["code"][0]
-    assert oauth_store.get_authcode(auth_code)["consent_grant_id"] == grant_id
+    assert (await oauth_store.get_authcode(auth_code))["consent_grant_id"] == grant_id
     assert pending_store.pending == {}
 
 
 @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
-def test_oauth_callback_registry_client_skips_consent(
+async def test_oauth_callback_registry_client_skips_consent(
     mock_exchange_code_for_token,
 ) -> None:
-    client, oauth_store, _, pending_store = _client()
+    client, oauth_store, _, pending_store = await _client()
     signer = URLSafeTimedSerializer("test-secret-key")
     mock_exchange_code_for_token.return_value = {"access_token": "provider-token", "id_token": "provider-id-token"}
     user_info = {
@@ -615,5 +615,5 @@ def test_oauth_callback_registry_client_skips_consent(
     location = response.headers["location"]
     assert location.startswith("https://registry.example.com/callback")
     auth_code = parse_qs(urlparse(location).query)["code"][0]
-    assert "consent_grant_id" not in oauth_store.get_authcode(auth_code)
+    assert "consent_grant_id" not in await oauth_store.get_authcode(auth_code)
     assert pending_store.pending == {}

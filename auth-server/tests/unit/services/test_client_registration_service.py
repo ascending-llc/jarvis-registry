@@ -23,11 +23,11 @@ def service(store: InMemoryOAuthStateStore) -> ClientRegistrationService:
     return ClientRegistrationService(store)
 
 
-def test_register_preserves_requested_scope(
+async def test_register_preserves_requested_scope(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
-    response = service.register(
+    response = await service.register(
         ClientRegistrationRequest(
             redirect_uris=["https://example.com/callback"],
             scope="  mcp-proxy-ops   mcp-proxy-ops  ",
@@ -41,11 +41,11 @@ def test_register_preserves_requested_scope(
     assert store.registered_clients[response.client_id]["scope"] == response.scope
 
 
-def test_register_preserves_whitespace_only_scope(
+async def test_register_preserves_whitespace_only_scope(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
-    response = service.register(
+    response = await service.register(
         ClientRegistrationRequest(
             redirect_uris=["https://example.com/callback"],
             scope="   ",
@@ -59,11 +59,11 @@ def test_register_preserves_whitespace_only_scope(
     assert store.registered_clients[response.client_id]["scope"] == "   "
 
 
-def test_register_persists_requested_grant_types(
+async def test_register_persists_requested_grant_types(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
-    response = service.register(
+    response = await service.register(
         ClientRegistrationRequest(
             redirect_uris=["https://example.com/callback"],
             grant_types=[AUTHORIZATION_CODE_GRANT_TYPE],
@@ -77,11 +77,11 @@ def test_register_persists_requested_grant_types(
     assert store.registered_clients[response.client_id]["grant_types"] == [AUTHORIZATION_CODE_GRANT_TYPE]
 
 
-def test_register_defaults_to_policy_grant_types_when_omitted(
+async def test_register_defaults_to_policy_grant_types_when_omitted(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
-    response = service.register(
+    response = await service.register(
         ClientRegistrationRequest(redirect_uris=["https://example.com/callback"]),
         category=ClientCategory.MCP_DCR,
         default_client_name="MCP Client",
@@ -93,11 +93,11 @@ def test_register_defaults_to_policy_grant_types_when_omitted(
     assert store.registered_clients[response.client_id]["grant_types"] == expected
 
 
-def test_register_orders_and_deduplicates_supported_grant_types(
+async def test_register_orders_and_deduplicates_supported_grant_types(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
-    response = service.register(
+    response = await service.register(
         ClientRegistrationRequest(
             redirect_uris=["https://example.com/callback"],
             grant_types=[
@@ -118,13 +118,13 @@ def test_register_orders_and_deduplicates_supported_grant_types(
 
 
 @pytest.mark.parametrize("grant_types", [[], ["client_credentials"]])
-def test_register_rejects_empty_grant_type_intersection_before_persisting(
+async def test_register_rejects_empty_grant_type_intersection_before_persisting(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
     grant_types: list[str],
 ) -> None:
     with pytest.raises(ClientRegistrationError) as exc_info:
-        service.register(
+        await service.register(
             ClientRegistrationRequest(
                 redirect_uris=["https://example.com/callback"],
                 grant_types=grant_types,
@@ -139,12 +139,12 @@ def test_register_rejects_empty_grant_type_intersection_before_persisting(
     assert store.registered_clients == {}
 
 
-def test_register_rejects_unsafe_redirect_before_persisting(
+async def test_register_rejects_unsafe_redirect_before_persisting(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
     with pytest.raises(ClientRegistrationError) as exc_info:
-        service.register(
+        await service.register(
             ClientRegistrationRequest(redirect_uris=["javascript:alert(1)"]),
             category=ClientCategory.MCP_DCR,
             default_client_name="MCP Client",
@@ -155,19 +155,19 @@ def test_register_rejects_unsafe_redirect_before_persisting(
     assert store.registered_clients == {}
 
 
-def test_register_propagates_store_failure(
+async def test_register_propagates_store_failure(
     service: ClientRegistrationService,
     store: InMemoryOAuthStateStore,
 ) -> None:
     original_error = RuntimeError("store unavailable")
 
-    def fail_save(client_id: str, metadata: dict) -> None:
+    async def fail_save(client_id: str, metadata: dict) -> None:
         raise original_error
 
     store.save_client = fail_save
 
     with pytest.raises(RuntimeError) as exc_info:
-        service.register(
+        await service.register(
             ClientRegistrationRequest(redirect_uris=["https://example.com/callback"]),
             category=ClientCategory.MCP_DCR,
             default_client_name="MCP Client",

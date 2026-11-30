@@ -9,7 +9,7 @@ from time import perf_counter
 from typing import Any, Self
 
 from bson import ObjectId
-from redis import Redis
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from .oauth_state_store import CLIENT_TTL_SECONDS
@@ -101,7 +101,7 @@ class ConsentStore:
     ) -> str:
         return f"{self._key_prefix}:mcp:consent:{user_id}:{client_id}"
 
-    def list_client_ids(self, user_id: str) -> list[str]:
+    async def list_client_ids(self, user_id: str) -> list[str]:
         """Scan this user's consent hashes, counting every cursor reply, including empty pages."""
         if not ObjectId.is_valid(user_id):
             raise ValueError("Invalid user ID")
@@ -110,7 +110,7 @@ class ConsentStore:
         client_ids: set[str] = set()
         cursor = rounds = 0
         while True:
-            cursor, keys = self._redis.scan(cursor=cursor, match=f"{prefix}*", count=_SCAN_COUNT)
+            cursor, keys = await self._redis.scan(cursor=cursor, match=f"{prefix}*", count=_SCAN_COUNT)
             rounds += 1
             client_ids.update(key.removeprefix(prefix) for key in keys)
             if cursor == 0:
@@ -124,54 +124,56 @@ class ConsentStore:
         )
         return sorted(client_ids)
 
-    def get_entries(self, user_id: str, client_ids: list[str]) -> dict[str, list[ConsentEntry]]:
+    async def get_entries(self, user_id: str, client_ids: list[str]) -> dict[str, list[ConsentEntry]]:
         """Read surviving consent hashes without renewing them or returning grant IDs."""
         if not client_ids:
             return {}
-        with self._redis.pipeline(transaction=False) as pipe:
+        async with self._redis.pipeline(transaction=False) as pipe:
             for client_id in client_ids:
                 pipe.hgetall(self._key(user_id, client_id))
-            hashes = pipe.execute()
+            hashes = await pipe.execute()
         return {
             client_id: [ConsentEntry.from_field(field) for field in fields]
             for client_id, fields in zip(client_ids, hashes, strict=True)
             if fields
         }
 
-    def delete_clients(self, user_id: str, client_ids: list[str]) -> dict[str, bool]:
+    async def delete_clients(self, user_id: str, client_ids: list[str]) -> dict[str, bool]:
         """Delete the user's consent hashes and report which clients had stored consent."""
         if not ObjectId.is_valid(user_id):
             raise ValueError("Invalid user ID")
         unique_ids = dict.fromkeys(client_ids)
-        with self._redis.pipeline(transaction=False) as pipe:
+        async with self._redis.pipeline(transaction=False) as pipe:
             for client_id in unique_ids:
                 pipe.delete(self._key(user_id, client_id))
-            return dict(zip(unique_ids, map(bool, pipe.execute()), strict=True))
+            return dict(zip(unique_ids, map(bool, await pipe.execute()), strict=True))
 
-    def delete_entries(self, user_id: str, client_id: str, entries: list[ConsentEntry]) -> dict[ConsentEntry, bool]:
+    async def delete_entries(
+        self, user_id: str, client_id: str, entries: list[ConsentEntry]
+    ) -> dict[ConsentEntry, bool]:
         """Delete individual resource approvals without renewing the remaining consent."""
         if any(entry.kind == ConsentEntryKind.APP for entry in entries):
             raise ValueError("Use whole-app revocation to remove app consent")
         fields = {entry: entry.to_field() for entry in entries}
         key = self._key(user_id, client_id)
-        with self._redis.pipeline(transaction=False) as pipe:
+        async with self._redis.pipeline(transaction=False) as pipe:
             for field in fields.values():
                 pipe.hdel(key, field)
-            return dict(zip(fields, map(bool, pipe.execute()), strict=True))
+            return dict(zip(fields, map(bool, await pipe.execute()), strict=True))
 
-    def get_client_grant_id(
+    async def get_client_grant_id(
         self,
         user_id: str,
         client_id: str,
     ) -> str | None:
         key = self._key(user_id, client_id)
         try:
-            return self._redis.eval(_GET_CLIENT_GRANT_SCRIPT, 1, key, CLIENT_CONSENT_FIELD, CLIENT_TTL_SECONDS)
+            return await self._redis.eval(_GET_CLIENT_GRANT_SCRIPT, 1, key, CLIENT_CONSENT_FIELD, CLIENT_TTL_SECONDS)
         except RedisError:
             logger.exception("Failed to get consent grant user_id=%s client_id=%s", user_id, client_id)
             raise
 
-    def grant_client_consent(
+    async def grant_client_consent(
         self,
         user_id: str,
         client_id: str,
@@ -179,23 +181,23 @@ class ConsentStore:
         """Return the existing grant, or create one without replacing a concurrent approval."""
         key = self._key(user_id, client_id)
         try:
-            with self._redis.pipeline(transaction=True) as pipe:
+            async with self._redis.pipeline(transaction=True) as pipe:
                 pipe.hsetnx(key, CLIENT_CONSENT_FIELD, secrets.token_urlsafe(_GRANT_ID_BYTES))
                 pipe.hget(key, CLIENT_CONSENT_FIELD)
                 pipe.expire(key, CLIENT_TTL_SECONDS)
-                return pipe.execute()[1]
+                return (await pipe.execute())[1]
         except RedisError:
             logger.exception("Failed to grant client consent user_id=%s client_id=%s", user_id, client_id)
             raise
 
-    def has_server_consent(
+    async def has_server_consent(
         self,
         user_id: str,
         client_id: str,
         server_path: str,
     ) -> bool:
         key = self._key(user_id, client_id)
-        return self._has_consent_field(
+        return await self._has_consent_field(
             key,
             ConsentEntry(ConsentEntryKind.MCP_SERVER, server_path).to_field(),
             user_id=user_id,
@@ -203,7 +205,7 @@ class ConsentStore:
             server_path=server_path,
         )
 
-    def grant_server_consent(
+    async def grant_server_consent(
         self,
         user_id: str,
         client_id: str,
@@ -212,7 +214,7 @@ class ConsentStore:
         require_app_consent: bool,
     ) -> bool:
         key = self._key(user_id, client_id)
-        return self._grant_consent_field(
+        return await self._grant_consent_field(
             key,
             ConsentEntry(ConsentEntryKind.MCP_SERVER, server_path).to_field(),
             require_app_consent=require_app_consent,
@@ -221,14 +223,14 @@ class ConsentStore:
             server_path=server_path,
         )
 
-    def has_agent_consent(
+    async def has_agent_consent(
         self,
         user_id: str,
         client_id: str,
         agent_path: str,
     ) -> bool:
         key = self._key(user_id, client_id)
-        return self._has_consent_field(
+        return await self._has_consent_field(
             key,
             ConsentEntry(ConsentEntryKind.A2A_AGENT, agent_path).to_field(),
             user_id=user_id,
@@ -236,7 +238,7 @@ class ConsentStore:
             server_path=agent_path,
         )
 
-    def grant_agent_consent(
+    async def grant_agent_consent(
         self,
         user_id: str,
         client_id: str,
@@ -245,7 +247,7 @@ class ConsentStore:
         require_app_consent: bool,
     ) -> bool:
         key = self._key(user_id, client_id)
-        return self._grant_consent_field(
+        return await self._grant_consent_field(
             key,
             ConsentEntry(ConsentEntryKind.A2A_AGENT, agent_path).to_field(),
             require_app_consent=require_app_consent,
@@ -254,7 +256,7 @@ class ConsentStore:
             server_path=agent_path,
         )
 
-    def _has_consent_field(
+    async def _has_consent_field(
         self,
         key: str,
         field: str,
@@ -264,7 +266,7 @@ class ConsentStore:
         server_path: str | None = None,
     ) -> bool:
         try:
-            return bool(self._redis.eval(_HAS_CONSENT_FIELD_SCRIPT, 1, key, field, CLIENT_TTL_SECONDS))
+            return bool(await self._redis.eval(_HAS_CONSENT_FIELD_SCRIPT, 1, key, field, CLIENT_TTL_SECONDS))
         except RedisError:
             logger.exception(
                 "Failed to check consent user_id=%s client_id=%s server_path=%s",
@@ -274,7 +276,7 @@ class ConsentStore:
             )
             raise
 
-    def _grant_consent_field(
+    async def _grant_consent_field(
         self,
         key: str,
         field: str,
@@ -286,7 +288,7 @@ class ConsentStore:
     ) -> bool:
         try:
             return bool(
-                self._redis.eval(
+                await self._redis.eval(
                     _GRANT_CONSENT_FIELD_SCRIPT,
                     1,
                     key,
@@ -316,21 +318,21 @@ class PendingConsentStore:
     def _key(self, nonce: str) -> str:
         return f"{self._key_prefix}:mcp:consent-pending:{nonce}"
 
-    def save(
+    async def save(
         self,
         nonce: str,
         data: dict[str, Any],
         ttl_seconds: int = PENDING_CONSENT_TTL_SECONDS,
     ) -> None:
         try:
-            self._redis.set(self._key(nonce), json.dumps(data, separators=(",", ":")), ex=ttl_seconds)
+            await self._redis.set(self._key(nonce), json.dumps(data, separators=(",", ":")), ex=ttl_seconds)
         except RedisError:
             logger.exception("Failed to save pending consent context nonce=%s", nonce)
             raise
 
-    def peek(self, nonce: str) -> dict[str, Any] | None:
+    async def peek(self, nonce: str) -> dict[str, Any] | None:
         try:
-            raw = self._redis.get(self._key(nonce))
+            raw = await self._redis.get(self._key(nonce))
         except RedisError:
             logger.exception("Failed to read pending consent context nonce=%s", nonce)
             raise
@@ -338,9 +340,9 @@ class PendingConsentStore:
             return None
         return json.loads(raw)
 
-    def consume(self, nonce: str) -> dict[str, Any] | None:
+    async def consume(self, nonce: str) -> dict[str, Any] | None:
         try:
-            raw = self._redis.getdel(self._key(nonce))
+            raw = await self._redis.getdel(self._key(nonce))
         except RedisError:
             logger.exception("Failed to consume pending consent context nonce=%s", nonce)
             raise

@@ -26,9 +26,11 @@ from registry.constants import UrlElicitationInputKey
 from registry.core.config import settings
 from registry.core.mcp_config import MCPTransport
 from registry.core.mcp_downstream import DownstreamOperation, PromptGet, ResourceRead, ToolCall
+from registry.mcpgw.core.client_info_store import ClientInfoStore
 from registry.mcpgw.tools import server, utils
 from registry.mcpgw.tools.server import execute_tool_impl
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
+from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.exceptions import (
     DownstreamAuthRejectedException,
     DownstreamHttpFailureException,
@@ -133,9 +135,9 @@ def _make_ctx(
         downstream_response_cache=MagicMock(),
         downstream_era_cache=MagicMock(),
         oauth_service=MagicMock(),
-        client_info_store=MagicMock(),
-        consent_store=MagicMock(),
-        pending_consent_store=MagicMock(),
+        client_info_store=MagicMock(spec=ClientInfoStore),
+        consent_store=MagicMock(spec=ConsentStore),
+        pending_consent_store=MagicMock(spec=PendingConsentStore),
     )
     lifespan_context.consent_store.has_server_consent.return_value = True
     request_state = SimpleNamespace()
@@ -362,7 +364,7 @@ async def test_execute_tool_impl_acl_denied_returns_error(monkeypatch, operation
 
     assert result.is_error is True
     assert "Access denied" in result.content[0].text
-    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_not_called()
+    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_not_awaited()
     downstream_call.assert_not_awaited()
 
 
@@ -428,22 +430,22 @@ def _modern_ctx(*, url_capability: bool, session_client_params: InitializeReques
 
 @pytest.mark.parametrize("client_name", ["claude-code", "claude-ai/1.0", "Claude"])
 @pytest.mark.parametrize("supports_url_elicitation", [True, False])
-def test_support_url_elicitation_claude_clients_follow_declared_capability(client_name, supports_url_elicitation):
+async def test_support_url_elicitation_claude_clients_follow_declared_capability(client_name, supports_url_elicitation):
     """Claude Code CLI and Claude Desktop both identify as "claude-code", and only Claude Desktop hangs on
     a -32042 response, so no Claude client name gets an override: each follows what it declares."""
     ctx = _legacy_ctx(_make_client_params(client_name, supports_url_elicitation=supports_url_elicitation))
 
-    assert utils._support_url_elicitation(ctx) is supports_url_elicitation
+    assert await utils._support_url_elicitation(ctx) is supports_url_elicitation
 
 
-def test_support_url_elicitation_non_claude_client_follows_declared_capability():
+async def test_support_url_elicitation_non_claude_client_follows_declared_capability():
     ctx = _legacy_ctx(_make_client_params("some-other-client", supports_url_elicitation=False))
 
-    assert utils._support_url_elicitation(ctx) is False
+    assert await utils._support_url_elicitation(ctx) is False
 
 
-def test_support_url_elicitation_returns_false_for_missing_client_params():
-    assert utils._support_url_elicitation(_legacy_ctx(None)) is False
+async def test_support_url_elicitation_returns_false_for_missing_client_params():
+    assert await utils._support_url_elicitation(_legacy_ctx(None)) is False
 
 
 @pytest.mark.parametrize(
@@ -458,25 +460,25 @@ def test_support_url_elicitation_returns_false_for_missing_client_params():
         ("2026-07-28", True),
     ],
 )
-def test_support_url_elicitation_requires_negotiated_version_defining_url_mode(protocol_version, expected):
+async def test_support_url_elicitation_requires_negotiated_version_defining_url_mode(protocol_version, expected):
     client_params = _make_client_params("some-client", supports_url_elicitation=True, protocol_version=protocol_version)
 
-    assert utils._support_url_elicitation(_legacy_ctx(client_params)) is expected
+    assert await utils._support_url_elicitation(_legacy_ctx(client_params)) is expected
 
 
-def test_support_url_elicitation_modern_reads_capabilities_without_client_info():
+async def test_support_url_elicitation_modern_reads_capabilities_without_client_info():
     """On 2026-07-28 the capability arrives via `_meta` even when the client omits `clientInfo`, so support
     is decided by `ctx.client_capabilities` alone — `get_client_params` can be None."""
-    assert utils._support_url_elicitation(_modern_ctx(url_capability=True)) is True
+    assert await utils._support_url_elicitation(_modern_ctx(url_capability=True)) is True
 
 
-def test_support_url_elicitation_modern_false_when_url_capability_absent():
-    assert utils._support_url_elicitation(_modern_ctx(url_capability=False)) is False
+async def test_support_url_elicitation_modern_false_when_url_capability_absent():
+    assert await utils._support_url_elicitation(_modern_ctx(url_capability=False)) is False
 
 
-def test_support_url_elicitation_modern_false_when_no_capabilities():
+async def test_support_url_elicitation_modern_false_when_no_capabilities():
     ctx = _make_ctx(protocol_version="2026-07-28", client_capabilities=None, client_params=None)
-    assert utils._support_url_elicitation(ctx) is False
+    assert await utils._support_url_elicitation(ctx) is False
 
 
 @pytest.mark.parametrize(
@@ -497,15 +499,15 @@ _ELICITATION_TEMPLATE = "Show the user this {} so they can open it."
 _KEY = UrlElicitationInputKey.CONSENT
 
 
-def test_build_url_elicitation_result_message_matches_fallback_text():
+async def test_build_url_elicitation_result_message_matches_fallback_text():
     capable_ctx = _make_ctx(client_params=_make_client_params("vscode", supports_url_elicitation=True))
     fallback_ctx = _make_ctx(client_params=_make_client_params("claude-ai", supports_url_elicitation=False))
 
     with pytest.raises(utils.UrlElicitationRequiredError) as exc_info:
-        utils._build_url_elicitation_result(
+        await utils._build_url_elicitation_result(
             capable_ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
         )
-    fallback = utils._build_url_elicitation_result(
+    fallback = await utils._build_url_elicitation_result(
         fallback_ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
     )
 
@@ -513,7 +515,7 @@ def test_build_url_elicitation_result_message_matches_fallback_text():
     assert f"URL `{_ELICITATION_URL}`" in fallback.content[0].text
 
 
-def test_build_url_elicitation_result_logs_why_url_mode_was_not_used(caplog):
+async def test_build_url_elicitation_result_logs_why_url_mode_was_not_used(caplog):
     ctx = _make_ctx(
         client_params=_make_client_params(
             "codex-mcp-client", supports_url_elicitation=True, protocol_version="2025-06-18"
@@ -521,7 +523,7 @@ def test_build_url_elicitation_result_logs_why_url_mode_was_not_used(caplog):
     )
 
     with caplog.at_level("INFO", logger=utils.logger.name):
-        utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY)
+        await utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY)
 
     message = caplog.records[-1].getMessage()
     assert "'codex-mcp-client'" in message
@@ -531,11 +533,11 @@ def test_build_url_elicitation_result_logs_why_url_mode_was_not_used(caplog):
     assert "elicitation ID found: False" in message
 
 
-def test_build_url_elicitation_result_logs_missing_client_params(caplog):
+async def test_build_url_elicitation_result_logs_missing_client_params(caplog):
     ctx = _make_ctx(client_params=None)
 
     with caplog.at_level("INFO", logger=utils.logger.name):
-        result = utils._build_url_elicitation_result(
+        result = await utils._build_url_elicitation_result(
             ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
         )
 
@@ -545,10 +547,10 @@ def test_build_url_elicitation_result_logs_missing_client_params(caplog):
     assert "elicitation ID found: True" in message
 
 
-def test_build_url_elicitation_result_modern_first_round_returns_input_required():
+async def test_build_url_elicitation_result_modern_first_round_returns_input_required():
     ctx = _modern_ctx(url_capability=True)
 
-    result = utils._build_url_elicitation_result(
+    result = await utils._build_url_elicitation_result(
         ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "please authorize", input_key=_KEY, elicitation_id="eid"
     )
 
@@ -564,7 +566,7 @@ def test_build_url_elicitation_result_modern_first_round_returns_input_required(
 
 
 @pytest.mark.parametrize("action", ["decline", "cancel"])
-def test_build_url_elicitation_result_modern_retry_declined_returns_text(action):
+async def test_build_url_elicitation_result_modern_retry_declined_returns_text(action):
     ctx = _make_ctx(
         protocol_version="2026-07-28",
         client_capabilities=ClientCapabilities(elicitation=ElicitationCapability(url=UrlElicitationCapability())),
@@ -572,14 +574,16 @@ def test_build_url_elicitation_result_modern_retry_declined_returns_text(action)
         client_params=None,
     )
 
-    result = utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY)
+    result = await utils._build_url_elicitation_result(
+        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY
+    )
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
     assert "declined or cancelled" in result.content[0].text
 
 
-def test_build_url_elicitation_result_modern_retry_accepted_returns_url_text_not_prompt():
+async def test_build_url_elicitation_result_modern_retry_accepted_returns_url_text_not_prompt():
     """A retry only reaches here because the check failed again. Even on `accept`, never prompt again —
     return the URL text so the user can finish in the browser and ask for a retry (decision 2A)."""
     ctx = _make_ctx(
@@ -589,14 +593,16 @@ def test_build_url_elicitation_result_modern_retry_accepted_returns_url_text_not
         client_params=None,
     )
 
-    result = utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY)
+    result = await utils._build_url_elicitation_result(
+        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY
+    )
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
     assert f"URL `{_ELICITATION_URL}`" in result.content[0].text
 
 
-def test_build_url_elicitation_result_modern_retry_unknown_key_reprompts():
+async def test_build_url_elicitation_result_modern_retry_unknown_key_reprompts():
     """A retry whose input_responses answer a different input request (not ours) is not our retry: fall
     through to the first-round branch and prompt, rather than mistaking it for a declined/accepted answer."""
     ctx = _make_ctx(
@@ -606,7 +612,7 @@ def test_build_url_elicitation_result_modern_retry_unknown_key_reprompts():
         client_params=None,
     )
 
-    result = utils._build_url_elicitation_result(
+    result = await utils._build_url_elicitation_result(
         ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "please authorize", input_key=_KEY, elicitation_id="eid"
     )
 
@@ -621,7 +627,7 @@ def test_build_url_elicitation_result_modern_retry_unknown_key_reprompts():
         (UrlElicitationInputKey.AUTHORIZATION, UrlElicitationInputKey.CONSENT),
     ],
 )
-def test_build_url_elicitation_result_modern_retry_prompts_for_next_check(answered, failing):
+async def test_build_url_elicitation_result_modern_retry_prompts_for_next_check(answered, failing):
     """A retry that answered one check and now fails a different one (first use: consent, then downstream
     OAuth) prompts for the new check under its own key instead of falling back to text."""
     ctx = _make_ctx(
@@ -631,7 +637,7 @@ def test_build_url_elicitation_result_modern_retry_prompts_for_next_check(answer
         client_params=None,
     )
 
-    result = utils._build_url_elicitation_result(
+    result = await utils._build_url_elicitation_result(
         ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "please authorize", input_key=failing
     )
 
@@ -641,7 +647,7 @@ def test_build_url_elicitation_result_modern_retry_prompts_for_next_check(answer
 
 
 @pytest.mark.parametrize("key", list(UrlElicitationInputKey))
-def test_build_url_elicitation_result_modern_retry_same_check_returns_text_for_each_key(key):
+async def test_build_url_elicitation_result_modern_retry_same_check_returns_text_for_each_key(key):
     """Decision 2A holds per key: a check that fails again after its own prompt never prompts again."""
     ctx = _make_ctx(
         protocol_version="2026-07-28",
@@ -650,27 +656,29 @@ def test_build_url_elicitation_result_modern_retry_same_check_returns_text_for_e
         client_params=None,
     )
 
-    result = utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=key)
+    result = await utils._build_url_elicitation_result(
+        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=key
+    )
 
     assert isinstance(result, CallToolResult)
     assert result.is_error is True
     assert f"URL `{_ELICITATION_URL}`" in result.content[0].text
 
 
-def test_build_url_elicitation_result_legacy_capable_raises():
+async def test_build_url_elicitation_result_legacy_capable_raises():
     ctx = _legacy_ctx(_make_client_params("vscode", supports_url_elicitation=True))
 
     with pytest.raises(utils.UrlElicitationRequiredError):
-        utils._build_url_elicitation_result(
+        await utils._build_url_elicitation_result(
             ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
         )
 
 
 @pytest.mark.parametrize("protocol_version", ["2025-11-25", "2026-07-28"])
-def test_build_url_elicitation_result_incapable_returns_fallback(protocol_version):
+async def test_build_url_elicitation_result_incapable_returns_fallback(protocol_version):
     ctx = _make_ctx(protocol_version=protocol_version, client_capabilities=None, client_params=None)
 
-    result = utils._build_url_elicitation_result(
+    result = await utils._build_url_elicitation_result(
         ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
     )
 
@@ -679,24 +687,28 @@ def test_build_url_elicitation_result_incapable_returns_fallback(protocol_versio
     assert f"URL `{_ELICITATION_URL}`" in result.content[0].text
 
 
-def test_get_client_params_modern_reads_session_without_redis():
+async def test_get_client_params_modern_reads_session_without_redis():
     session_params = _make_client_params("modern-client", supports_url_elicitation=True, protocol_version="2026-07-28")
     ctx = _make_ctx(protocol_version="2026-07-28", session_client_params=session_params, seed_client_params=False)
 
-    assert utils.get_client_params(ctx) is session_params
+    assert await utils.get_client_params(ctx) is session_params
     ctx.request_context.lifespan_context.client_info_store.key_for.assert_not_called()
-    ctx.request_context.lifespan_context.client_info_store.load.assert_not_called()
+    ctx.request_context.lifespan_context.client_info_store.load.assert_not_awaited()
 
 
-def test_get_client_params_legacy_reads_redis_store():
-    cached = _make_client_params("legacy-client", supports_url_elicitation=True)
+@pytest.mark.parametrize("cache_hit", [True, False])
+async def test_get_client_params_legacy_reads_redis_once_per_request(cache_hit: bool) -> None:
+    cached = _make_client_params("legacy-client", supports_url_elicitation=True) if cache_hit else None
     ctx = _make_ctx(protocol_version="2025-11-25", seed_client_params=False)
     store = ctx.request_context.lifespan_context.client_info_store
     store.key_for.return_value = "cache-key"
     store.load.return_value = cached
 
-    assert utils.get_client_params(ctx) is cached
-    store.load.assert_called_once_with("cache-key")
+    first = await utils.get_client_params(ctx)
+    second = await utils.get_client_params(ctx)
+
+    assert first is cached and second is cached
+    store.load.assert_awaited_once_with("cache-key")
 
 
 @pytest.mark.parametrize("token", ["tok", "", 0, None, True, 1.5, {}])
@@ -778,14 +790,14 @@ async def test_execute_tool_impl_without_server_consent_returns_elicitation_fall
     assert result.is_error is True
     assert "explicit consent" in result.content[0].text
     assert "/consent/server?nonce=" in result.content[0].text
-    ctx.request_context.lifespan_context.pending_consent_store.save.assert_called_once()
-    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.call_args.args
+    ctx.request_context.lifespan_context.pending_consent_store.save.assert_awaited_once()
+    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.await_args.args
     assert pending["user_id"] == "507f1f77bcf86cd799439011"
     assert pending["client_id"] == INTERACTIVE_CLIENT_ID
     assert pending["consent_flow"] == "server"
     assert pending["server_path"] == "/github"
     assert pending["elicitation_id"]
-    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_called_once_with(
+    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_awaited_once_with(
         "507f1f77bcf86cd799439011",
         INTERACTIVE_CLIENT_ID,
         "/github",
@@ -802,13 +814,13 @@ async def test_execute_tool_impl_without_server_consent_raises_url_elicitation(m
     ctx.request_context.lifespan_context.consent_store.has_server_consent.return_value = False
     downstream_call = AsyncMock()
     monkeypatch.setattr(server, "call_downstream", downstream_call)
-    monkeypatch.setattr(utils, "_support_url_elicitation", lambda _client_params: True)
+    monkeypatch.setattr(utils, "_support_url_elicitation", AsyncMock(return_value=True))
 
     with pytest.raises(utils.UrlElicitationRequiredError) as exc_info:
         await _invoke_operation(ctx, operation, server_id)
 
-    ctx.request_context.lifespan_context.pending_consent_store.save.assert_called_once()
-    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_called_once_with(
+    ctx.request_context.lifespan_context.pending_consent_store.save.assert_awaited_once()
+    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_awaited_once_with(
         "507f1f77bcf86cd799439011",
         INTERACTIVE_CLIENT_ID,
         "/github",
@@ -818,7 +830,7 @@ async def test_execute_tool_impl_without_server_consent_raises_url_elicitation(m
     # the consent callback can later recover the client branding for the deep-link back.
     raised_elicitation_id = exc_info.value.elicitations[0].elicitation_id
     assert raised_elicitation_id
-    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.call_args.args
+    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.await_args.args
     assert pending["elicitation_id"] == raised_elicitation_id
     # Clients that stringify -32042 only show the model the message, so it must carry the URL itself.
     consent_url = exc_info.value.elicitations[0].url
@@ -940,7 +952,7 @@ async def test_execute_tool_impl_headless_agent_bypasses_server_consent(monkeypa
 
     result = await _invoke_operation(ctx, operation, server_id)
 
-    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_not_called()
+    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_not_awaited()
     downstream_call.assert_awaited_once()
     assert not result.is_error
 
@@ -1014,7 +1026,7 @@ async def test_execute_tool_impl_disabled_tool_returns_error(monkeypatch):
     assert "another matching discovered candidate" in result.content[0].text
     assert "tell the user it is unavailable" in result.content[0].text
     # No consent check and no downstream network call for a disabled tool.
-    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_not_called()
+    ctx.request_context.lifespan_context.consent_store.has_server_consent.assert_not_awaited()
     downstream_call.assert_not_awaited()
 
 
@@ -1105,13 +1117,13 @@ async def test_tool_401_then_failed_refresh_returns_url_elicitation(monkeypatch,
     downstream = AsyncMock(side_effect=[_unauthorized()])
     monkeypatch.setattr(server, "call_downstream", downstream)
     elicitation_result = CallToolResult(content=[TextContent(type="text", text="open the URL")], isError=True)
-    elicitation = MagicMock(return_value=elicitation_result)
+    elicitation = AsyncMock(return_value=elicitation_result)
     monkeypatch.setattr(server, "_build_url_elicitation_result", elicitation)
 
     result = await _run_operation(ctx, operation, server_id)
 
     assert result is elicitation_result
-    assert elicitation.call_args.args[1] == "https://login"
+    assert elicitation.await_args.args[1] == "https://login"
     assert downstream.await_count == 1
 
 
@@ -1211,10 +1223,10 @@ async def test_mcp_lifespan_caches_context_and_reuses_proxy_client():
         a2a_agent_repo=MagicMock(),
         search_service=MagicMock(),
         oauth_service=MagicMock(),
-        client_info_store=MagicMock(),
+        client_info_store=MagicMock(spec=ClientInfoStore),
         acl_service=MagicMock(),
-        consent_store=MagicMock(),
-        pending_consent_store=MagicMock(),
+        consent_store=MagicMock(spec=ConsentStore),
+        pending_consent_store=MagicMock(spec=PendingConsentStore),
     )
     calls = {"n": 0}
 
@@ -1601,15 +1613,15 @@ async def test_shared_authorization_order_and_short_circuits(
         count.assert_not_called()
         if stop == "consent":
             assert isinstance(result, InputRequiredResult)
-            lifespan.pending_consent_store.save.assert_called_once()
+            lifespan.pending_consent_store.save.assert_awaited_once()
         else:
             assert result.is_error
-            lifespan.pending_consent_store.save.assert_not_called()
+            lifespan.pending_consent_store.save.assert_not_awaited()
     else:
         assert result is _OK
         downstream.assert_awaited_once()
         count.assert_called_once_with(srv.serverName, "gateway")
-        lifespan.pending_consent_store.save.assert_not_called()
+        lifespan.pending_consent_store.save.assert_not_awaited()
     if not isinstance(operation, ToolCall):
         srv.is_tool_disabled.assert_not_called()
 

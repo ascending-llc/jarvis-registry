@@ -47,7 +47,7 @@ async def test_registry_caches_read_values_written_by_sync_clients() -> None:
                 settings, db_client=MagicMock(), redis_client=async_client, sync_redis_client=sync_client
             )
             container.mcp_proxy_client = AsyncMock()
-            assert get_redis_client(container) is sync_client
+            assert get_redis_client(container) is async_client
             sync_client.set("registry:mcp_era:server", "legacy")
             assert await container.downstream_era_cache.get("server") == "legacy"
 
