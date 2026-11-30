@@ -1,0 +1,15 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.13.0",
+  "resource_changes": [
+    {
+      "address": "module.registry.aws_iam_role.registry",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "registry",
+      "change": {
+        "actions": ["no-op"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.13.0",
+  "resource_changes": [
+    {
+      "address": "module.legacy.aws_iam_role.old_role",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "old_role",
+      "change": {
+        "actions": ["forget"]
+      }
+    }
+  ]
+}

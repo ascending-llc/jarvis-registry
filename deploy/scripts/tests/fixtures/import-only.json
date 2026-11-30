@@ -1,0 +1,30 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.13.0",
+  "resource_changes": [
+    {
+      "address": "module.registry.aws_iam_role.registry",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "registry",
+      "change": {
+        "actions": ["no-op"],
+        "importing": {
+          "id": "jarvis-registry-role"
+        }
+      }
+    },
+    {
+      "address": "module.registry.helm_release.registry",
+      "mode": "managed",
+      "type": "helm_release",
+      "name": "registry",
+      "change": {
+        "actions": ["update"],
+        "importing": {
+          "id": "jarvis-registry/jarvis-registry"
+        }
+      }
+    }
+  ]
+}

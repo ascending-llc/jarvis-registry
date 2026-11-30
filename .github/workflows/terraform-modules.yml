@@ -6,6 +6,7 @@ on:
     paths:
       - 'deploy/terraform/**'
       - 'deploy/examples/**'
+      - 'deploy/scripts/**'
       - 'deploy/.tflint.hcl'
       - '.github/workflows/terraform-modules.yml'
   pull_request:
@@ -13,6 +14,7 @@ on:
     paths:
       - 'deploy/terraform/**'
       - 'deploy/examples/**'
+      - 'deploy/scripts/**'
       - 'deploy/.tflint.hcl'
       - '.github/workflows/terraform-modules.yml'
   workflow_dispatch:
@@ -91,3 +93,12 @@ jobs:
             terraform -chdir="${dir}" test
             echo "::endgroup::"
           done
+
+      - name: Run deploy script tests
+        run: |
+          echo "::group::plan-destroy-guard fixture tests"
+          ./deploy/scripts/tests/test-plan-destroy-guard.sh
+          echo "::endgroup::"
+          echo "::group::smoke-test mock tests"
+          ./deploy/scripts/tests/test-smoke-test.sh
+          echo "::endgroup::"
