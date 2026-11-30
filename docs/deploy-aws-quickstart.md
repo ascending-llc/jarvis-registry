@@ -41,6 +41,26 @@ module "registry" {
 }
 ```
 
+### Customizing Beyond the Module Inputs
+
+Most changes need no code changes: set module inputs, and pass extra Helm chart settings through the `registry-aws` module's `values` input. Upgrading is then a change of release tag. If you need something the inputs can't express, open an issue or pull request upstream asking for a new input.
+
+If you must change the modules, chart, or workflows themselves, don't fork. Make a **private duplicate** instead, and keep this repository as an upstream remote so you can merge new releases:
+
+```bash
+git clone --bare https://github.com/ascending-llc/jarvis-registry.git
+cd jarvis-registry.git
+git push --mirror https://github.com/<your-org>/<your-private-repo>.git
+```
+
+In the duplicate:
+
+- Point `chart_path` at your modified chart (container images still come from the public `ghcr.io/ascending-llc/jarvis/*`).
+- Call your copy of `terraform-deploy.yaml`, and name your repository in the deploy role's `job_workflow_ref` condition.
+- Disable workflows that only make sense for ASCENDING, such as `deploy.yaml` and the image and chart publishing workflows.
+
+Every upstream release then means merging into your changes, so keep them small.
+
 ## Steps
 
 ### 1. Bootstrap Remote State
