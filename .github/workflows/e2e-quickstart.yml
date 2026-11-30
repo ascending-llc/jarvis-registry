@@ -219,7 +219,13 @@ jobs:
             aws eks update-kubeconfig --name "$cluster_name" --region "$AWS_REGION"
             # StatefulSet volumeClaimTemplates survive `helm uninstall`; delete PVCs while
             # EKS Auto Mode's EBS CSI controller is still running so EBS volumes are removed.
-            kubectl delete pvc --all -n jarvis-registry --ignore-not-found --wait=true --timeout=180s || true
+            # Delete the StatefulSets first (foreground cascade waits for their pods), because
+            # the pvc-protection finalizer holds each PVC until no pod mounts it.
+            kubectl delete statefulset --all -n jarvis-registry --ignore-not-found \
+              --cascade=foreground --wait=true --timeout=300s \
+              || echo "::warning::Timed out deleting StatefulSets; PVC deletion may not finish before teardown."
+            kubectl delete pvc --all -n jarvis-registry --ignore-not-found --wait=true --timeout=180s \
+              || echo "::warning::Timed out deleting PVCs; the post-destroy check will report any leftover EBS volumes."
           fi
 
       - name: Destroy quickstart resources

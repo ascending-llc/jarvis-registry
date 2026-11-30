@@ -267,9 +267,10 @@ Jarvis Registry uses **lockstep versioning**:
 
 ## Teardown
 
-1. If you used the built-in databases (`create_databases = true`), delete the `StatefulSet` PVCs first while the EKS cluster is still running. Kubernetes retains `StatefulSet` PVCs after `helm uninstall`, so deleting them upfront ensures the EBS CSI driver removes the underlying EBS volumes instead of leaving orphaned volumes behind:
+1. If you used the built-in databases (`create_databases = true`), delete the database `StatefulSet`s and their PVCs first while the EKS cluster is still running. Kubernetes retains `StatefulSet` PVCs after `helm uninstall`, so deleting them upfront ensures the EBS CSI driver removes the underlying EBS volumes instead of leaving orphaned volumes behind. Delete the `StatefulSet`s first: a PVC isn't removed while a pod still mounts it, and `--cascade=foreground` waits until those pods are gone:
 
 ```bash
+kubectl delete statefulset --all -n jarvis-registry --cascade=foreground --wait=true --timeout=300s
 kubectl delete pvc --all -n jarvis-registry --wait=true --timeout=180s
 ```
 
