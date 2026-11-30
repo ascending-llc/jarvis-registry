@@ -42,8 +42,8 @@ class TestIsRegisteredRedirectUri:
 
 
 class TestValidateKnownClientForRedirect:
-    def test_unknown_client_returns_typed_invalid_client_error(self) -> None:
-        error = _validate_known_client_for_redirect(
+    async def test_unknown_client_returns_typed_invalid_client_error(self) -> None:
+        error = await _validate_known_client_for_redirect(
             "unknown-client",
             "http://localhost/callback",
             InMemoryOAuthStateStore(),
@@ -53,14 +53,14 @@ class TestValidateKnownClientForRedirect:
         assert error.error == "invalid_client"
         assert error.error_description == "Unknown client_id"
 
-    def test_unregistered_redirect_returns_typed_invalid_request_error(self) -> None:
+    async def test_unregistered_redirect_returns_typed_invalid_request_error(self) -> None:
         store = InMemoryOAuthStateStore()
-        store.save_client(
+        await store.save_client(
             "known-client",
             {"redirect_uris": ["https://client.example/callback"]},
         )
 
-        error = _validate_known_client_for_redirect(
+        error = await _validate_known_client_for_redirect(
             "known-client",
             "http://localhost/callback",
             store,
@@ -70,9 +70,9 @@ class TestValidateKnownClientForRedirect:
         assert error.error == "invalid_request"
         assert error.error_description == "redirect_uri is not registered for this client"
 
-    def test_registered_redirect_returns_none(self) -> None:
+    async def test_registered_redirect_returns_none(self) -> None:
         store = InMemoryOAuthStateStore()
-        store.save_client(
+        await store.save_client(
             "known-client",
             {
                 "redirect_uris": ["http://localhost/callback"],
@@ -81,7 +81,7 @@ class TestValidateKnownClientForRedirect:
         )
 
         assert (
-            _validate_known_client_for_redirect(
+            await _validate_known_client_for_redirect(
                 "known-client",
                 "http://localhost/callback",
                 store,
@@ -89,9 +89,9 @@ class TestValidateKnownClientForRedirect:
             is None
         )
 
-    def test_registered_redirect_without_authorization_code_returns_unauthorized_client(self) -> None:
+    async def test_registered_redirect_without_authorization_code_returns_unauthorized_client(self) -> None:
         store = InMemoryOAuthStateStore()
-        store.save_client(
+        await store.save_client(
             "known-client",
             {
                 "redirect_uris": ["http://localhost/callback"],
@@ -99,7 +99,7 @@ class TestValidateKnownClientForRedirect:
             },
         )
 
-        error = _validate_known_client_for_redirect(
+        error = await _validate_known_client_for_redirect(
             "known-client",
             "http://localhost/callback",
             store,

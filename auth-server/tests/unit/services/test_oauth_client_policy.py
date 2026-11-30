@@ -46,35 +46,35 @@ class TestResolveClientMetadata:
             ),
         ],
     )
-    def test_static_metadata_takes_priority_without_reading_store(
+    async def test_static_metadata_takes_priority_without_reading_store(
         self, client_id: str, expected: dict[str, object]
     ) -> None:
         backing_store = InMemoryOAuthStateStore()
-        backing_store.save_client(client_id, {"client_name": "From Redis"})
+        await backing_store.save_client(client_id, {"client_name": "From Redis"})
         store = Mock(spec=InMemoryOAuthStateStore, wraps=backing_store)
 
-        assert resolve_client_metadata(client_id, store) == expected
+        assert await resolve_client_metadata(client_id, store) == expected
         assert store.mock_calls == []
 
-    def test_dcr_and_unknown_clients_delegate_to_store(self) -> None:
+    async def test_dcr_and_unknown_clients_delegate_to_store(self) -> None:
         store = InMemoryOAuthStateStore()
-        store.save_client("mcp-client-abc", {"client_id": "mcp-client-abc"})
+        await store.save_client("mcp-client-abc", {"client_id": "mcp-client-abc"})
 
-        assert resolve_client_metadata("mcp-client-abc", store) == {"client_id": "mcp-client-abc"}
-        assert resolve_client_metadata("unknown-client", store) is None
+        assert await resolve_client_metadata("mcp-client-abc", store) == {"client_id": "mcp-client-abc"}
+        assert await resolve_client_metadata("unknown-client", store) is None
 
 
 class TestResolveAuthorizedClientMetadata:
-    def test_registry_app_uses_configured_secret(self) -> None:
+    async def test_registry_app_uses_configured_secret(self) -> None:
         store = InMemoryOAuthStateStore()
         with patch("auth_server.services.oauth_client_policy.settings") as mocked_settings:
             mocked_settings.registry_app_name = "jarvis-registry"
             mocked_settings.registry_client_secret = "correct-secret"
 
-            valid = resolve_authorized_client_metadata(
+            valid = await resolve_authorized_client_metadata(
                 "jarvis-registry", "correct-secret", "authorization_code", store, settings.jwt_token_config
             )
-            invalid = resolve_authorized_client_metadata(
+            invalid = await resolve_authorized_client_metadata(
                 "jarvis-registry", "wrong-secret", "authorization_code", store, settings.jwt_token_config
             )
 
@@ -83,9 +83,9 @@ class TestResolveAuthorizedClientMetadata:
         assert invalid.credentials_valid is False
         assert invalid.grant_authorized is False
 
-    def test_cli_is_public_and_dcr_clients_delegate_to_store(self) -> None:
+    async def test_cli_is_public_and_dcr_clients_delegate_to_store(self) -> None:
         store = InMemoryOAuthStateStore()
-        store.save_client(
+        await store.save_client(
             "mcp-client-x",
             {
                 "client_secret": "s",
@@ -94,16 +94,16 @@ class TestResolveAuthorizedClientMetadata:
             },
         )
 
-        cli = resolve_authorized_client_metadata(
+        cli = await resolve_authorized_client_metadata(
             REGISTRY_CLI_CLIENT_ID, None, DEVICE_CODE_GRANT_TYPE, store, settings.jwt_token_config
         )
-        valid = resolve_authorized_client_metadata(
+        valid = await resolve_authorized_client_metadata(
             "mcp-client-x", "s", "authorization_code", store, settings.jwt_token_config
         )
-        invalid = resolve_authorized_client_metadata(
+        invalid = await resolve_authorized_client_metadata(
             "mcp-client-x", "wrong", "authorization_code", store, settings.jwt_token_config
         )
-        unknown = resolve_authorized_client_metadata(
+        unknown = await resolve_authorized_client_metadata(
             "unknown", None, "authorization_code", store, settings.jwt_token_config
         )
 
@@ -125,28 +125,28 @@ class TestResolveAuthorizedClientMetadata:
             (CLAUDE_DESKTOP_CLIENT_ID, "authorization_code", True),
         ],
     )
-    def test_static_client_grants_without_secret_or_store_access(
+    async def test_static_client_grants_without_secret_or_store_access(
         self, client_id: str, grant_type: str, expected_authorized: bool
     ) -> None:
         store = Mock(spec=InMemoryOAuthStateStore)
 
-        result = resolve_authorized_client_metadata(client_id, None, grant_type, store, settings.jwt_token_config)
+        result = await resolve_authorized_client_metadata(client_id, None, grant_type, store, settings.jwt_token_config)
 
         assert result.credentials_valid is True
         assert result.grant_authorized is expected_authorized
         assert store.mock_calls == []
 
-    def test_dcr_grant_requires_category_policy_and_registered_metadata(self) -> None:
+    async def test_dcr_grant_requires_category_policy_and_registered_metadata(self) -> None:
         store = InMemoryOAuthStateStore()
-        store.save_client("mcp-client-y", {"grant_types": ["authorization_code"]})
+        await store.save_client("mcp-client-y", {"grant_types": ["authorization_code"]})
 
-        authorized = resolve_authorized_client_metadata(
+        authorized = await resolve_authorized_client_metadata(
             "mcp-client-y", None, "authorization_code", store, settings.jwt_token_config
         )
-        unauthorized = resolve_authorized_client_metadata(
+        unauthorized = await resolve_authorized_client_metadata(
             "mcp-client-y", None, DEVICE_CODE_GRANT_TYPE, store, settings.jwt_token_config
         )
-        unknown = resolve_authorized_client_metadata(
+        unknown = await resolve_authorized_client_metadata(
             "unknown", None, "authorization_code", store, settings.jwt_token_config
         )
 

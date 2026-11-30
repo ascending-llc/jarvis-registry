@@ -21,25 +21,25 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
         self.device_codes_storage.clear()
         self.user_codes_storage.clear()
 
-    def save_client(self, client_id: str, metadata: dict[str, Any]) -> None:
+    async def save_client(self, client_id: str, metadata: dict[str, Any]) -> None:
         self.registered_clients[client_id] = dict(metadata)
 
-    def get_client(self, client_id: str) -> dict[str, Any] | None:
+    async def get_client(self, client_id: str) -> dict[str, Any] | None:
         return self.registered_clients.get(client_id)
 
-    def validate_client_credentials(
+    async def validate_client_credentials(
         self,
         client_id: str,
         client_secret: str | None = None,
     ) -> bool:
-        client_metadata = self.get_client(client_id)
+        client_metadata = await self.get_client(client_id)
         if client_metadata is None:
             return False
         if client_metadata.get("token_endpoint_auth_method") == "client_secret_post":
             return client_metadata.get("client_secret") == client_secret
         return True
 
-    def list_clients(self) -> list[dict[str, Any]]:
+    async def list_clients(self) -> list[dict[str, Any]]:
         return [
             {
                 "client_id": client_id,
@@ -51,21 +51,21 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
             for client_id, metadata in self.registered_clients.items()
         ]
 
-    def save_authcode(self, code: str, data: dict[str, Any]) -> None:
+    async def save_authcode(self, code: str, data: dict[str, Any]) -> None:
         self.authorization_codes_storage[code] = dict(data)
 
-    def get_authcode(self, code: str) -> dict[str, Any] | None:
+    async def get_authcode(self, code: str) -> dict[str, Any] | None:
         return self.authorization_codes_storage.get(code)
 
-    def consume_authcode(self, code: str) -> dict[str, Any] | None:
+    async def consume_authcode(self, code: str) -> dict[str, Any] | None:
         return self.authorization_codes_storage.pop(code, None)
 
-    def save_refresh_token(self, token: str, data: dict[str, Any]) -> None:
+    async def save_refresh_token(self, token: str, data: dict[str, Any]) -> None:
         stored_data = dict(data)
         stored_data.setdefault("expires_at", int(time.time()) + REFRESH_TOKEN_TTL_SECONDS)
         self.refresh_tokens_storage[token] = stored_data
 
-    def get_refresh_token(self, token: str) -> dict[str, Any] | None:
+    async def get_refresh_token(self, token: str) -> dict[str, Any] | None:
         token_data = self.refresh_tokens_storage.get(token)
         if token_data is None:
             return None
@@ -75,7 +75,7 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
             return None
         return token_data
 
-    def rotate_refresh_token(
+    async def rotate_refresh_token(
         self,
         old_token: str,
         new_token: str,
@@ -87,17 +87,17 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
         self.refresh_tokens_storage[new_token] = dict(new_data)
         return old_data
 
-    def save_device_authorization(
+    async def save_device_authorization(
         self,
         device_code: str,
         user_code: str,
         data: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
-        self.save_device_code(device_code, data, ttl_seconds)
-        self.save_user_code(user_code, device_code, ttl_seconds)
+        await self.save_device_code(device_code, data, ttl_seconds)
+        await self.save_user_code(user_code, device_code, ttl_seconds)
 
-    def save_device_code(
+    async def save_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
@@ -105,10 +105,10 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
     ) -> None:
         self.device_codes_storage[device_code] = dict(data)
 
-    def get_device_code(self, device_code: str) -> dict[str, Any] | None:
+    async def get_device_code(self, device_code: str) -> dict[str, Any] | None:
         return self.device_codes_storage.get(device_code)
 
-    def update_device_code(
+    async def update_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
@@ -118,7 +118,7 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
         self.device_codes_storage[device_code] = dict(data)
         return True
 
-    def save_user_code(
+    async def save_user_code(
         self,
         user_code: str,
         device_code: str,
@@ -126,14 +126,36 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
     ) -> None:
         self.user_codes_storage[user_code] = device_code
 
-    def get_user_code(self, user_code: str) -> str | None:
+    async def get_user_code(self, user_code: str) -> str | None:
         return self.user_codes_storage.get(user_code)
 
-    def delete_user_code(self, user_code: str) -> None:
+    async def delete_user_code(self, user_code: str) -> None:
         self.user_codes_storage.pop(user_code, None)
 
-    def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
+    async def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
         return self.device_codes_storage.pop(device_code, None)
+
+    async def consume_device_code_and_save_refresh_token(
+        self,
+        device_code: str,
+        refresh_token: str,
+        refresh_data: dict[str, Any],
+        *,
+        expected_client_id: str,
+        expected_user_id: str,
+        expected_server_path: str,
+    ) -> dict[str, Any] | None:
+        device = self.device_codes_storage.get(device_code)
+        if (
+            not device
+            or device.get("status") != "approved"
+            or device.get("client_id") != expected_client_id
+            or device.get("user_id") != expected_user_id
+            or device.get("server_path") != expected_server_path
+        ):
+            return None
+        await self.save_refresh_token(refresh_token, refresh_data)
+        return self.device_codes_storage.pop(device_code)
 
 
 test_oauth_state_store = InMemoryOAuthStateStore()

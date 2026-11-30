@@ -14,7 +14,7 @@ from collections.abc import Callable
 
 from bson import ObjectId
 from mcp.types import InitializeRequestParams
-from redis import Redis
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -78,47 +78,47 @@ class ClientInfoStore:
     def key_for(self, user_context: UserContextDict) -> str | None:
         return client_info_key(self._key_prefix, user_context, self._jwt_config)
 
-    def save(self, key: str, params: InitializeRequestParams) -> None:
-        self._redis.set(
+    async def save(self, key: str, params: InitializeRequestParams) -> None:
+        await self._redis.set(
             key,
             params.model_dump_json(include=_PERSISTED_FIELDS, by_alias=True),
             ex=_CLIENT_INFO_TTL_SECONDS,
         )
 
-    def load(self, key: str) -> InitializeRequestParams | None:
+    async def load(self, key: str) -> InitializeRequestParams | None:
         """Return the cached params, or ``None`` on a miss, a parse error, or a Redis error.
 
         A Redis error is treated as a miss so the caller degrades to the plain-text URL and
         ``UNRECOGNIZED`` branding instead of failing the tool call.
         """
         try:
-            raw = self._redis.get(key)
+            raw = await self._redis.get(key)
         except RedisError:
             logger.warning("Failed to read cached client-info at key %s; treating as a miss.", key, exc_info=True)
             return None
         return self._parse(key, raw)
 
-    def load_many_for_dcr(self, user_id: str, client_ids: list[str]) -> dict[str, InitializeRequestParams | None]:
+    async def load_many_for_dcr(self, user_id: str, client_ids: list[str]) -> dict[str, InitializeRequestParams | None]:
         """Read the user's MCP DCR cache entries in one round trip."""
         if not client_ids:
             return {}
         keys = [_client_key(self._key_prefix, user_id, client_id) for client_id in client_ids]
-        values = self._redis.mget(keys)
+        values = await self._redis.mget(keys)
         return {client_id: self._parse(key, raw) for client_id, key, raw in zip(client_ids, keys, values, strict=True)}
 
-    def delete_for_clients(self, user_id: str, client_ids: set[str]) -> int:
+    async def delete_for_clients(self, user_id: str, client_ids: set[str]) -> int:
         """Remove matching clients' cache entries across all of the user's token IDs."""
         if not ObjectId.is_valid(user_id):
             raise ValueError("Invalid user ID")
         if not client_ids:
             return 0
         prefix = _client_key(self._key_prefix, user_id, "")
-        with self._redis.pipeline(transaction=False) as pipe:
-            for key in self._redis.scan_iter(match=f"{prefix}*", count=_SCAN_COUNT):
+        async with self._redis.pipeline(transaction=False) as pipe:
+            async for key in self._redis.scan_iter(match=f"{prefix}*", count=_SCAN_COUNT):
                 client_id = key.removeprefix(prefix).partition(":")[0]
                 if client_id in client_ids:
                     pipe.delete(key)
-            return sum(pipe.execute())
+            return sum(await pipe.execute())
 
     @staticmethod
     def _parse(key: str, raw: str | bytes | None) -> InitializeRequestParams | None:
@@ -157,13 +157,13 @@ class ClientInfoCaptureMiddleware:
             return
 
         try:
-            self._maybe_capture(scope, body)
+            await self._maybe_capture(scope, body)
         except Exception:
             logger.warning("Failed to capture client-info from initialize request; proceeding.", exc_info=True)
 
         await self._app(scope, _replay(body, receive), send)
 
-    def _maybe_capture(self, scope: Scope, body: bytes) -> None:
+    async def _maybe_capture(self, scope: Scope, body: bytes) -> None:
         # Cheap pre-filter: only `initialize` bodies matter, so skip the JSON parse for the far more
         # frequent tool-call POSTs on the hot path. A rare false positive just falls through to parse.
         if b'"initialize"' not in body:
@@ -191,7 +191,7 @@ class ClientInfoCaptureMiddleware:
 
         params = InitializeRequestParams.model_validate(data.get("params") or {})
         try:
-            store.save(key, params)
+            await store.save(key, params)
         except RedisError:
             logger.warning("Failed to persist client-info to Redis; proceeding.", exc_info=True)
 

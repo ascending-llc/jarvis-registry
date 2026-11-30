@@ -23,7 +23,6 @@ from mcp.types import (
     TextResourceContents,
 )
 from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool
 
 from registry_pkgs.models import ResourceType
 from registry_pkgs.models.a2a_agent import A2AAgent
@@ -255,17 +254,12 @@ async def execute_agent_impl(
 
     # 5. Per-agent user consent
     client_id = user_context["client_id"]
-    if not is_consent_exempt(client_id, settings.headless_agent_client_id) and not await run_in_threadpool(
-        lifespan.consent_store.has_agent_consent,
-        user_id,
-        client_id,
-        agent.path,
-    ):
+    requires_agent_consent = not is_consent_exempt(client_id, settings.headless_agent_client_id)
+    if requires_agent_consent and not await lifespan.consent_store.has_agent_consent(user_id, client_id, agent.path):
         nonce = secrets.token_urlsafe(32)
         elicitation_id = str(uuid.uuid4())
-        state_metadata = _get_state_metadata(get_client_params(ctx))
-        await run_in_threadpool(
-            lifespan.pending_consent_store.save,
+        state_metadata = _get_state_metadata(await get_client_params(ctx))
+        await lifespan.pending_consent_store.save(
             nonce,
             {
                 PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.AGENT,
@@ -287,7 +281,7 @@ async def execute_agent_impl(
             f"Jarvis Registry needs your explicit consent before this application can call the '{agent_name}' "
             "A2A agent on your behalf. Please follow the URL to review and approve."
         )
-        return _build_url_elicitation_result(
+        return await _build_url_elicitation_result(
             ctx,
             auth_url,
             template,

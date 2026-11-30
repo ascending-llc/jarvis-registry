@@ -582,7 +582,7 @@ class TestAccessTokenScoping:
 
     @patch("auth_server.routes.oauth_flow.map_groups_to_scopes")
     @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
-    def test_device_scope_negotiation_failure_is_terminal(
+    async def test_device_scope_negotiation_failure_is_terminal(
         self,
         mock_exchange,
         mock_map_groups,
@@ -594,7 +594,7 @@ class TestAccessTokenScoping:
 
         requested_scopes = "skills-proxy-ops"
         device_code = "scope-denied-device-code"
-        test_oauth_state_store.save_device_code(
+        await test_oauth_state_store.save_device_code(
             device_code,
             {
                 "client_id": "mcp-client-test",
@@ -856,7 +856,7 @@ class TestRefreshTokenRotation:
         mock_identity_service.resolve_or_provision.assert_not_awaited()
 
     @pytest.mark.parametrize("client_id", ["mcp-client-user-gen", CLAUDE_DESKTOP_CLIENT_ID])
-    def test_refresh_token_with_client_consent_rotates(
+    async def test_refresh_token_with_client_consent_rotates(
         self,
         test_client_with_identity_service: TestClient,
         clear_device_storage,
@@ -878,7 +878,7 @@ class TestRefreshTokenRotation:
             "expires_at": current_time + REFRESH_TOKEN_EXPIRY_SECONDS,
         }
         test_consent_store.default_client_consent = False
-        grant_id = test_consent_store.grant_client_consent("user-id-123", client_id)
+        grant_id = await test_consent_store.grant_client_consent("user-id-123", client_id)
         refresh_tokens_storage[old_refresh_token]["consent_grant_id"] = grant_id
         try:
             response = test_client_with_identity_service.post(
@@ -899,7 +899,7 @@ class TestRefreshTokenRotation:
         assert refresh_tokens_storage[new_refresh_token]["consent_grant_id"] == grant_id
 
     @pytest.mark.parametrize("client_id", ["mcp-client-user-gen", CLAUDE_DESKTOP_CLIENT_ID])
-    def test_old_refresh_token_cannot_be_reused(
+    async def test_old_refresh_token_cannot_be_reused(
         self,
         test_client_with_identity_service: TestClient,
         clear_device_storage: None,
@@ -910,7 +910,7 @@ class TestRefreshTokenRotation:
 
         # Setup initial refresh token
         monkeypatch.setattr(test_consent_store, "default_client_consent", False)
-        grant_id = test_consent_store.grant_client_consent("user-id-123", client_id)
+        grant_id = await test_consent_store.grant_client_consent("user-id-123", client_id)
         old_refresh_token = secrets.token_urlsafe(32)
         current_time = int(time.time())
 
@@ -1192,7 +1192,7 @@ class TestRefreshTokenRotation:
         # Verify token not removed (not expired, just wrong client)
         assert old_refresh_token in refresh_tokens_storage
 
-    def test_refresh_token_invalid_client_secret(
+    async def test_refresh_token_invalid_client_secret(
         self, test_client_with_identity_service: TestClient, clear_device_storage
     ):
         """Test client_secret_post clients must provide the registered secret for refresh_token grant."""
@@ -1200,7 +1200,7 @@ class TestRefreshTokenRotation:
         old_refresh_token = secrets.token_urlsafe(32)
         current_time = int(time.time())
 
-        test_oauth_state_store.save_client(
+        await test_oauth_state_store.save_client(
             client_id,
             {
                 "client_id": client_id,

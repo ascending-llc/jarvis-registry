@@ -1,7 +1,6 @@
 """Execution intent and nonblocking consent storage shared by gateway entry points."""
 
 import asyncio
-import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -71,8 +70,8 @@ async def test_cancel_stops_before_consent_and_execution(
     assert isinstance(result, CallToolResult) and result.is_error
     assert isinstance(result.content[0], TextContent)
     assert "declined or cancelled" in result.content[0].text
-    entry.store.assert_not_called()
-    entry.pending.assert_not_called()
+    entry.store.assert_not_awaited()
+    entry.pending.assert_not_awaited()
     entry.execute.assert_not_awaited()
 
 
@@ -86,7 +85,7 @@ async def test_accept_or_other_input_rechecks_consent(
     entry.ctx.input_responses = {key: ElicitResult(action=action)}
     result = await entry.invoke()
     assert not result.is_error
-    entry.store.assert_called_once()
+    entry.store.assert_awaited_once()
     entry.execute.assert_awaited_once()
 
 
@@ -98,15 +97,14 @@ async def test_consent_io_keeps_event_loop_responsive(
     entry = _entry(monkeypatch, kind)
     entry.store.return_value = False
     entered = asyncio.Event()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
+    release = asyncio.Event()
 
-    def blocking(*args: object) -> bool:
-        loop.call_soon_threadsafe(entered.set)
-        assert release.wait(5), "storage operation was not released"
+    async def wait_for_release(*args: object) -> bool:
+        entered.set()
+        await release.wait()
         return False
 
-    (entry.store if operation == "check" else entry.pending).side_effect = blocking
+    (entry.store if operation == "check" else entry.pending).side_effect = wait_for_release
     task = asyncio.create_task(entry.invoke())
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
@@ -136,7 +134,7 @@ async def test_cancel_still_checks_acl(monkeypatch: pytest.MonkeyPatch, kind: st
     result = await entry.invoke()
     assert result.is_error
     assert "Access denied" in result.content[0].text
-    entry.store.assert_not_called()
+    entry.store.assert_not_awaited()
     entry.execute.assert_not_awaited()
 
 

@@ -50,6 +50,7 @@ from registry.core.mcp_downstream import DownstreamEraCache
 from registry.mcpgw import create_gateway_mcp_app
 from registry.mcpgw.core.client_info_store import ClientInfoStore
 from registry.mcpgw.tools import server as server_tools
+from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.exceptions import UrlElicitationRequiredException
 from registry_pkgs.core.jwt_tokens import mint_managed_agent_token
 from tests.mcp_downstream_support import sdk_endpoint
@@ -104,26 +105,23 @@ def _container_stub(
     server_service.get_server_by_id = AsyncMock(return_value=_server_doc())
     acl_service = MagicMock()
     acl_service.get_accessible_resource_ids = AsyncMock(return_value={SERVER_ID})
-    consent_store = MagicMock()
+    redis_client = FakeAsyncRedis(server=redis, decode_responses=True)
+    consent_store = MagicMock(spec=ConsentStore)
     consent_store.has_server_consent.return_value = has_consent
     return SimpleNamespace(
         mcpgw_downstream_transport=downstream_transport or MagicMock(),
         mcpgw_downstream_response_cache=InMemoryResponseCacheStore(),
-        downstream_era_cache=DownstreamEraCache(
-            FakeAsyncRedis(server=redis, decode_responses=True), settings.redis_key_prefix
-        ),
+        downstream_era_cache=DownstreamEraCache(redis_client, settings.redis_key_prefix),
         a2a_client_registry=MagicMock(),
         server_service=server_service,
         mcp_server_repo=MagicMock(),
         a2a_agent_repo=MagicMock(),
         search_service=MagicMock(),
         oauth_service=MagicMock(),
-        client_info_store=ClientInfoStore(
-            FakeRedis(server=redis, decode_responses=True), settings.redis_key_prefix, settings.jwt_token_config
-        ),
+        client_info_store=ClientInfoStore(redis_client, settings.redis_key_prefix, settings.jwt_token_config),
         acl_service=acl_service,
         consent_store=consent_store,
-        pending_consent_store=MagicMock(),
+        pending_consent_store=MagicMock(spec=PendingConsentStore),
     )
 
 
@@ -725,7 +723,7 @@ async def test_agent_sdk_authorization_rounds(
     assert len(prompts) == int(action is not None)
     calls = [message for message in outgoing if message["method"] == "tools/call"]
     assert len(calls) == (2 if action else 1)
-    assert container.pending_consent_store.save.call_count == (2 if action == "accept" and not grant else 1)
+    assert container.pending_consent_store.save.await_count == (2 if action == "accept" and not grant else 1)
     assert isinstance(result.content[0], TextContent)
     if action in {"decline", "cancel"}:
         assert "declined or cancelled" in result.content[0].text
@@ -833,7 +831,7 @@ async def test_sdk_auto_with_gate_off_negotiates_legacy_and_elicits(
             await client.call_tool("execute_tool", {"server_id": SERVER_ID, "tool_name": "search", "arguments": {}})
         assert error.value.code == -32042
     assert [call["method"] for call in outgoing][:2] == ["server/discover", "initialize"]
-    container.consent_store.has_server_consent.assert_called_once()
+    container.consent_store.has_server_consent.assert_awaited_once()
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", _MODERN_VERSION])

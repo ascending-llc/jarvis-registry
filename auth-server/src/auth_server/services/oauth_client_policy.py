@@ -26,22 +26,22 @@ def is_registry_client(client_id: str) -> bool:
     return client_id == settings.registry_app_name
 
 
-def resolve_client_metadata(client_id: str, store: OAuthStateStoreProtocol) -> dict[str, Any] | None:
+async def resolve_client_metadata(client_id: str, store: OAuthStateStoreProtocol) -> dict[str, Any] | None:
     """Resolve static single-instance clients before consulting the persistent client store."""
     static = STATIC_CLIENT_METADATA.get(client_id)
     if static is not None:
         return static
-    return store.get_client(client_id)
+    return await store.get_client(client_id)
 
 
-def resolve_authorized_client_metadata(
+async def resolve_authorized_client_metadata(
     client_id: str,
     client_secret: str | None,
     grant_type: str,
     store: OAuthStateStoreProtocol,
     config: JwtTokenConfig,
 ) -> ClientAuthorizationResult:
-    """Authenticate a client and authorize its grant with at most one store read."""
+    """Authenticate a client and check its grant against its category and registration."""
     if is_registry_client(client_id):
         credentials_valid = client_secret == settings.registry_client_secret
         return ClientAuthorizationResult(credentials_valid, credentials_valid)
@@ -51,8 +51,8 @@ def resolve_authorized_client_metadata(
         credentials_valid = static.get("token_endpoint_auth_method") == "none"
         metadata = static if credentials_valid else None
     else:
-        credentials_valid = store.validate_client_credentials(client_id, client_secret)
-        metadata = resolve_client_metadata(client_id, store) if credentials_valid else None
+        credentials_valid = await store.validate_client_credentials(client_id, client_secret)
+        metadata = await resolve_client_metadata(client_id, store) if credentials_valid else None
 
     if metadata is None:
         return ClientAuthorizationResult(False, False)

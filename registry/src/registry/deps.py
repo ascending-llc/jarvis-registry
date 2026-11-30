@@ -1,6 +1,6 @@
 import httpx2
 from fastapi import Depends, Request
-from redis import Redis
+from redis.asyncio import Redis
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
@@ -159,8 +159,8 @@ def get_a2a_client_registry(container: RegistryContainer = Depends(get_container
 
 
 def get_redis_client(container: RegistryContainer = Depends(get_container)) -> Redis:
-    """Synchronous Redis for the downstream OAuth routes."""
-    return container.sync_redis_client
+    """Return the async Redis client used by the downstream OAuth routes."""
+    return container.redis_client
 
 
 def get_oauth_state_store(container: RegistryContainer = Depends(get_container)) -> DownstreamOAuthStoreProtocol:

@@ -8,10 +8,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
-from fakeredis import FakeRedis
+from fakeredis import FakeAsyncRedis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx2 import Response
+from httpx2 import ASGITransport, AsyncClient, Response
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from registry.api.v1.mcp.consent_routes import router as consent_router
@@ -31,6 +32,7 @@ from registry.deps import (
 from registry_pkgs.core.consent_store import ConsentStore
 from registry_pkgs.core.downstream_oauth import DEVICE_CODE_GRANT_TYPE, downstream_mcp_code_key
 from registry_pkgs.core.jwt_tokens import verify_managed_agent_token
+from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 
 REGISTERED_REDIRECT_URIS = ["http://localhost:33418/cb", "https://app.example.com/cb"]
 
@@ -53,28 +55,14 @@ def _session_user(user_id: str = USER_A) -> dict:
     }
 
 
-class _InMemoryPendingConsentStore:
-    def __init__(self) -> None:
-        self.pending: dict[str, dict] = {}
-
-    def save(self, nonce: str, data: dict, ttl_seconds: int = 600) -> None:
-        self.pending[nonce] = dict(data)
-
-    def peek(self, nonce: str) -> dict | None:
-        return self.pending.get(nonce)
-
-    def consume(self, nonce: str) -> dict | None:
-        return self.pending.pop(nonce, None)
-
-
 @pytest.fixture
 def redis_mock() -> Mock:
-    return Mock()
+    return Mock(spec=Redis, getdel=AsyncMock())
 
 
 @pytest.fixture
 def store_mock() -> Mock:
-    store = Mock()
+    store = Mock(spec=DownstreamOAuthStoreProtocol)
     device_codes: dict[str, dict] = {}
     user_codes: dict[str, str] = {}
     refresh_tokens: dict[str, dict] = {}
@@ -112,38 +100,32 @@ def store_mock() -> Mock:
         return data
 
     # The direct-connect client registered (via DCR against auth-server) these redirect_uris.
-    store.get_client = Mock(return_value={"redirect_uris": list(REGISTERED_REDIRECT_URIS)})
-    store.validate_client_credentials = Mock(return_value=True)
-    store.save_refresh_token = Mock()
-    store.get_refresh_token = Mock(return_value=None)
-    store.rotate_refresh_token = Mock(return_value=None)
+    store.get_client.return_value = {"redirect_uris": list(REGISTERED_REDIRECT_URIS)}
+    store.validate_client_credentials.return_value = True
+    store.get_refresh_token.return_value = None
+    store.rotate_refresh_token.return_value = None
     store.device_codes = device_codes
     store.user_codes = user_codes
     store.refresh_tokens = refresh_tokens
-    store.save_device_authorization = Mock(side_effect=save_device_authorization)
-    store.get_device_code = Mock(side_effect=lambda device_code: device_codes.get(device_code))
-    store.update_device_code = Mock(side_effect=update_device_code)
-    store.get_user_code = Mock(side_effect=lambda user_code: user_codes.get(user_code))
-    store.consume_device_code = Mock(side_effect=lambda device_code: device_codes.pop(device_code, None))
-    store.consume_device_code_and_save_refresh_token = Mock(side_effect=consume_device_code_and_save_refresh_token)
+    store.save_device_authorization.side_effect = save_device_authorization
+    store.get_device_code.side_effect = lambda device_code: device_codes.get(device_code)
+    store.update_device_code.side_effect = update_device_code
+    store.get_user_code.side_effect = lambda user_code: user_codes.get(user_code)
+    store.consume_device_code.side_effect = lambda device_code: device_codes.pop(device_code, None)
+    store.consume_device_code_and_save_refresh_token.side_effect = consume_device_code_and_save_refresh_token
     return store
 
 
 @pytest.fixture
 def consent_store_mock() -> Mock:
-    store = Mock()
-    store.get_client_grant_id = Mock(return_value="1")
-    store.grant_client_consent = Mock(return_value="1")
-    store.has_server_consent = Mock(return_value=True)
-    store.grant_server_consent = Mock(return_value=True)
-    store.has_agent_consent = Mock(return_value=True)
-    store.grant_agent_consent = Mock(return_value=True)
+    store = Mock(spec=ConsentStore)
+    store.get_client_grant_id.return_value = "1"
+    store.grant_client_consent.return_value = "1"
+    store.has_server_consent.return_value = True
+    store.grant_server_consent.return_value = True
+    store.has_agent_consent.return_value = True
+    store.grant_agent_consent.return_value = True
     return store
-
-
-@pytest.fixture
-def pending_consent_store() -> _InMemoryPendingConsentStore:
-    return _InMemoryPendingConsentStore()
 
 
 @pytest.fixture
@@ -327,7 +309,7 @@ def test_authorize_preserves_current_consent_grant_in_context(
     assert response.status_code == 307
     ctx = mcp_service_mock.oauth_service.initiate_oauth_flow.await_args.kwargs["mcp_client_context"]
     assert ctx["consent_grant_id"] == "grant-1"
-    consent_store_mock.get_client_grant_id.assert_called_once_with(USER_A, "claude")
+    consent_store_mock.get_client_grant_id.assert_awaited_once_with(USER_A, "claude")
 
 
 def test_authorize_invalid_user_id_returns_400(client):
@@ -545,23 +527,20 @@ def test_regular_downstream_approval_rejects_error_payload_without_consuming(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "error-nonce",
-        {
-            "flow_type": "downstream_error",
-            "user_id": USER_A,
-            "server_path": "github",
-            "redirect_uri": "http://localhost:33418/callback",
-            "error": "invalid_client",
-            "error_description": "unknown client_id",
-            "client_state": "state-1",
-        },
-    )
+    pending_consent_store.pending["error-nonce"] = {
+        "flow_type": "downstream_error",
+        "user_id": USER_A,
+        "server_path": "github",
+        "redirect_uri": "http://localhost:33418/callback",
+        "error": "invalid_client",
+        "error_description": "unknown client_id",
+        "client_state": "state-1",
+    }
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "error-nonce"})
 
     assert response.status_code == 404
-    assert pending_consent_store.peek("error-nonce") is not None
+    assert pending_consent_store.pending.get("error-nonce") is not None
     consent_store_mock.grant_client_consent.assert_not_called()
 
 
@@ -600,14 +579,14 @@ def test_regular_downstream_approval_rejects_error_payload_without_consuming(
 )
 def test_pending_consent_is_visible_only_to_its_own_flow(
     client: TestClient,
-    pending_consent_store: _InMemoryPendingConsentStore,
+    pending_consent_store: Mock,
     consent_store_mock: Mock,
     store_mock: Mock,
     owner: str | None,
     record: dict[str, str],
 ) -> None:
     record = {"user_id": USER_A, "client_id": "claude", **record}
-    pending_consent_store.save("test-link", record)
+    pending_consent_store.pending["test-link"] = record
     if record.get("flow_type") == "device":
         store_mock.device_codes["device-1"] = _device_state()
     nonce = {"nonce": "test-link"}
@@ -624,13 +603,13 @@ def test_pending_consent_is_visible_only_to_its_own_flow(
     consent_store_mock.grant_client_consent.assert_not_called()
     consent_store_mock.grant_server_consent.assert_not_called()
     consent_store_mock.grant_agent_consent.assert_not_called()
-    assert pending_consent_store.peek("test-link") == record
+    assert pending_consent_store.pending.get("test-link") == record
     if owner is not None:
         context = client.get(f"/mcp/consent/{owner}", params=nonce)
         assert context.status_code == 200
         denied = client.post(f"/mcp/consent/{owner}/deny", json=nonce)
         assert denied.status_code == 200
-        assert pending_consent_store.peek("test-link") is None
+        assert pending_consent_store.pending.get("test-link") is None
 
 
 def test_authorize_session_user_mismatch_returns_403(client, mcp_service_mock):
@@ -666,7 +645,7 @@ def test_get_downstream_consent_context_returns_client_metadata(
     pending_consent_store,
     store_mock,
 ):
-    pending_consent_store.save("nonce-1", _downstream_consent())
+    pending_consent_store.pending["nonce-1"] = _downstream_consent()
     store_mock.get_client.return_value = {
         "client_name": "Claude",
         "client_uri": "https://claude.ai",
@@ -695,7 +674,7 @@ def test_get_downstream_consent_context_returns_client_metadata(
 
 
 def test_get_downstream_consent_context_rejects_other_user(client, pending_consent_store):
-    pending_consent_store.save("nonce-1", _downstream_consent(USER_B))
+    pending_consent_store.pending["nonce-1"] = _downstream_consent(USER_B)
 
     resp = client.get("/mcp/consent/downstream", params={"nonce": "nonce-1"})
 
@@ -708,14 +687,14 @@ def test_approve_downstream_consent_grants_and_returns_redirect(
     consent_store_mock,
     mcp_service_mock,
 ):
-    pending_consent_store.save("nonce-1", _downstream_consent())
+    pending_consent_store.pending["nonce-1"] = _downstream_consent()
 
     resp = client.post("/mcp/consent/downstream", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"redirect_url": "https://github.com/login/oauth/authorize?x=1"}
-    consent_store_mock.grant_client_consent.assert_called_once_with(USER_A, "claude")
-    assert pending_consent_store.peek("nonce-1") is None
+    consent_store_mock.grant_client_consent.assert_awaited_once_with(USER_A, "claude")
+    assert pending_consent_store.pending.get("nonce-1") is None
     mcp_service_mock.oauth_service.initiate_oauth_flow.assert_called_once()
 
 
@@ -731,13 +710,13 @@ def test_approve_downstream_consent_rejects_other_user_without_consuming_nonce(
     consent_store_mock,
 ):
     """A wrong-user approval attempt must not destroy the nonce for its rightful owner."""
-    pending_consent_store.save("nonce-1", _downstream_consent())
+    pending_consent_store.pending["nonce-1"] = _downstream_consent()
     client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_B)
 
     resp = client.post("/mcp/consent/downstream", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 404
-    assert pending_consent_store.peek("nonce-1") is not None
+    assert pending_consent_store.pending.get("nonce-1") is not None
     consent_store_mock.grant_client_consent.assert_not_called()
 
 
@@ -746,23 +725,23 @@ def test_deny_downstream_consent_removes_pending_without_granting(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save("nonce-1", _downstream_consent())
+    pending_consent_store.pending["nonce-1"] = _downstream_consent()
 
     resp = client.post("/mcp/consent/downstream/deny", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"status": "denied", "client_branding": None}
     consent_store_mock.grant_client_consent.assert_not_called()
-    assert pending_consent_store.peek("nonce-1") is None
+    assert pending_consent_store.pending.get("nonce-1") is None
 
 
 def test_deny_downstream_consent_rejects_other_user(client, pending_consent_store):
-    pending_consent_store.save("nonce-1", _downstream_consent(USER_B))
+    pending_consent_store.pending["nonce-1"] = _downstream_consent(USER_B)
 
     resp = client.post("/mcp/consent/downstream/deny", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 404
-    assert pending_consent_store.peek("nonce-1") is not None
+    assert pending_consent_store.pending.get("nonce-1") is not None
 
 
 def test_deny_downstream_consent_rejects_reused_nonce(client):
@@ -776,14 +755,11 @@ def test_get_server_consent_context_returns_client_and_server_metadata(
     pending_consent_store,
     store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {
-            "user_id": USER_A,
-            "server_path": "/github",
-            "client_id": "claude",
-        },
-    )
+    pending_consent_store.pending["nonce-1"] = {
+        "user_id": USER_A,
+        "server_path": "/github",
+        "client_id": "claude",
+    }
     store_mock.get_client.return_value = {
         "client_name": "Claude",
         "client_uri": "https://claude.ai",
@@ -805,7 +781,7 @@ def test_get_server_consent_context_returns_client_and_server_metadata(
 
 
 def test_get_server_consent_context_rejects_other_user(client, pending_consent_store):
-    pending_consent_store.save("nonce-1", {"user_id": USER_B, "server_path": "/github", "client_id": "claude"})
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_B, "server_path": "/github", "client_id": "claude"}
 
     resp = client.get("/mcp/consent/server", params={"nonce": "nonce-1"})
 
@@ -817,48 +793,47 @@ def test_approve_server_consent_grants_and_consumes_nonce(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {
-            "user_id": USER_A,
-            "server_path": "/github",
-            "client_id": "claude",
-        },
-    )
+    pending_consent_store.pending["nonce-1"] = {
+        "user_id": USER_A,
+        "server_path": "/github",
+        "client_id": "claude",
+    }
 
     resp = client.post("/mcp/consent/server", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "client_branding": None}
-    consent_store_mock.grant_server_consent.assert_called_once_with(
+    consent_store_mock.grant_server_consent.assert_awaited_once_with(
         USER_A, "claude", "/github", require_app_consent=True
     )
-    assert pending_consent_store.peek("nonce-1") is None
+    assert pending_consent_store.pending.get("nonce-1") is None
 
 
 @pytest.mark.parametrize("resource", ["server", "agent"])
 @pytest.mark.parametrize("client_id", ["mcp-client-revoked", "user-generated"])
-def test_resource_approval_after_app_revocation(
-    client: TestClient, pending_consent_store: _InMemoryPendingConsentStore, resource: str, client_id: str
+async def test_resource_approval_after_app_revocation(
+    client: TestClient, pending_consent_store: Mock, resource: str, client_id: str
 ) -> None:
-    store = ConsentStore(FakeRedis(decode_responses=True), "test")
+    store = ConsentStore(FakeAsyncRedis(decode_responses=True), "test")
     client.app.dependency_overrides[get_consent_store] = lambda: store
-    store.grant_client_consent(USER_A, client_id)
-    pending_consent_store.save("old", {"user_id": USER_A, "client_id": client_id, f"{resource}_path": "/search"})
-    store.delete_clients(USER_A, [client_id])
-    response = client.post(f"/mcp/consent/{resource}", json={"nonce": "old"})
+    await store.grant_client_consent(USER_A, client_id)
+    pending_consent_store.pending["old"] = {"user_id": USER_A, "client_id": client_id, f"{resource}_path": "/search"}
+    await store.delete_clients(USER_A, [client_id])
+    async with AsyncClient(transport=ASGITransport(app=client.app), base_url="http://testserver") as http:
+        response = await http.post(f"/mcp/consent/{resource}", json={"nonce": "old"})
+        repeated = await http.post(f"/mcp/consent/{resource}", json={"nonce": "old"})
 
     has_approval = store.has_server_consent if resource == "server" else store.has_agent_consent
     if client_id == "user-generated":
         assert response.status_code == 200
-        assert has_approval(USER_A, client_id, "/search")
+        assert await has_approval(USER_A, client_id, "/search")
     else:
         assert response.status_code == 409
         assert response.json() == {
             "detail": "This app's access was revoked. Reconnect it from your AI app, then try again."
         }
-        assert not has_approval(USER_A, client_id, "/search")
-    assert client.post(f"/mcp/consent/{resource}", json={"nonce": "old"}).status_code == 404
+        assert not await has_approval(USER_A, client_id, "/search")
+    assert repeated.status_code == 404
 
 
 def test_approve_server_consent_rejects_lost_consume_race(
@@ -866,11 +841,9 @@ def test_approve_server_consent_rejects_lost_consume_race(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "server_path": "/github", "client_id": "claude"},
-    )
-    pending_consent_store.consume = Mock(return_value=None)
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "server_path": "/github", "client_id": "claude"}
+    pending_consent_store.consume.side_effect = None
+    pending_consent_store.consume.return_value = None
 
     response = client.post("/mcp/consent/server", json={"nonce": "nonce-1"})
 
@@ -886,16 +859,13 @@ def test_approve_server_consent_returns_mode1_branding(
     """Mode 1 (mcpgw) pending records carry elicitation_id/client_branding; approval echoes the
     branding back so the frontend can deep-link the user back to their AI app. The stateless gateway
     holds no live session, so no elicitation/complete notification is sent."""
-    pending_consent_store.save(
-        "nonce-1",
-        {
-            "user_id": USER_A,
-            "server_path": "/github",
-            "client_id": "claude",
-            "elicitation_id": "elicit-1",
-            "client_branding": "vscode",
-        },
-    )
+    pending_consent_store.pending["nonce-1"] = {
+        "user_id": USER_A,
+        "server_path": "/github",
+        "client_id": "claude",
+        "elicitation_id": "elicit-1",
+        "client_branding": "vscode",
+    }
 
     resp = client.post("/mcp/consent/server", json={"nonce": "nonce-1"})
 
@@ -915,16 +885,13 @@ def test_approve_server_consent_rejects_other_user_without_consuming_nonce(
     consent_store_mock,
 ):
     """A wrong-user approval attempt must not destroy the nonce for its rightful owner."""
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "server_path": "/github", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "server_path": "/github", "client_id": "claude"}
     client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_B)
 
     resp = client.post("/mcp/consent/server", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 404
-    assert pending_consent_store.peek("nonce-1") is not None
+    assert pending_consent_store.pending.get("nonce-1") is not None
     consent_store_mock.grant_server_consent.assert_not_called()
 
 
@@ -933,17 +900,14 @@ def test_deny_server_consent_removes_pending_without_granting(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "server_path": "/github", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "server_path": "/github", "client_id": "claude"}
 
     resp = client.post("/mcp/consent/server/deny", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"status": "denied", "client_branding": None}
     consent_store_mock.grant_server_consent.assert_not_called()
-    assert pending_consent_store.peek("nonce-1") is None
+    assert pending_consent_store.pending.get("nonce-1") is None
 
 
 def test_deny_server_consent_returns_mode1_branding_without_granting(
@@ -953,16 +917,13 @@ def test_deny_server_consent_returns_mode1_branding_without_granting(
 ):
     """Denying a Mode 1 (mcpgw) elicitation echoes the branding for the deep-link back but grants
     nothing; no elicitation/complete notification is sent in stateless mode."""
-    pending_consent_store.save(
-        "nonce-1",
-        {
-            "user_id": USER_A,
-            "server_path": "/github",
-            "client_id": "claude",
-            "elicitation_id": "elicit-1",
-            "client_branding": "claude",
-        },
-    )
+    pending_consent_store.pending["nonce-1"] = {
+        "user_id": USER_A,
+        "server_path": "/github",
+        "client_id": "claude",
+        "elicitation_id": "elicit-1",
+        "client_branding": "claude",
+    }
 
     resp = client.post("/mcp/consent/server/deny", json={"nonce": "nonce-1"})
 
@@ -972,12 +933,12 @@ def test_deny_server_consent_returns_mode1_branding_without_granting(
 
 
 def test_deny_server_consent_rejects_other_user(client, pending_consent_store):
-    pending_consent_store.save("nonce-1", {"user_id": USER_B, "server_path": "/github", "client_id": "claude"})
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_B, "server_path": "/github", "client_id": "claude"}
 
     resp = client.post("/mcp/consent/server/deny", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 404
-    assert pending_consent_store.peek("nonce-1") is not None
+    assert pending_consent_store.pending.get("nonce-1") is not None
 
 
 def test_deny_server_consent_rejects_reused_nonce(client):
@@ -991,10 +952,7 @@ def test_get_agent_consent_context_returns_client_and_agent_metadata(
     pending_consent_store,
     store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"}
     store_mock.get_client.return_value = {
         "client_name": "Claude",
         "client_uri": "https://claude.ai",
@@ -1020,10 +978,7 @@ def test_get_agent_consent_context_falls_back_to_path_when_agent_is_missing(
     pending_consent_store,
     a2a_agent_service_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "agent_path": "/missing", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "agent_path": "/missing", "client_id": "claude"}
     a2a_agent_service_mock.get_agent_by_path.return_value = None
 
     resp = client.get("/mcp/consent/agent", params={"nonce": "nonce-1"})
@@ -1033,10 +988,7 @@ def test_get_agent_consent_context_falls_back_to_path_when_agent_is_missing(
 
 
 def test_get_agent_consent_context_rejects_other_user(client, pending_consent_store):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_B, "agent_path": "/research", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_B, "agent_path": "/research", "client_id": "claude"}
 
     resp = client.get("/mcp/consent/agent", params={"nonce": "nonce-1"})
 
@@ -1048,19 +1000,16 @@ def test_approve_agent_consent_grants_and_consumes_nonce(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"}
 
     resp = client.post("/mcp/consent/agent", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "client_branding": None}
-    consent_store_mock.grant_agent_consent.assert_called_once_with(
+    consent_store_mock.grant_agent_consent.assert_awaited_once_with(
         USER_A, "claude", "/research", require_app_consent=True
     )
-    assert pending_consent_store.peek("nonce-1") is None
+    assert pending_consent_store.pending.get("nonce-1") is None
 
 
 def test_approve_agent_consent_returns_mode1_branding(
@@ -1068,22 +1017,19 @@ def test_approve_agent_consent_returns_mode1_branding(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {
-            "user_id": USER_A,
-            "agent_path": "/research",
-            "client_id": "claude",
-            "elicitation_id": "elicit-1",
-            "client_branding": "cursor",
-        },
-    )
+    pending_consent_store.pending["nonce-1"] = {
+        "user_id": USER_A,
+        "agent_path": "/research",
+        "client_id": "claude",
+        "elicitation_id": "elicit-1",
+        "client_branding": "cursor",
+    }
 
     resp = client.post("/mcp/consent/agent", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "client_branding": "cursor"}
-    consent_store_mock.grant_agent_consent.assert_called_once_with(
+    consent_store_mock.grant_agent_consent.assert_awaited_once_with(
         USER_A, "claude", "/research", require_app_consent=True
     )
 
@@ -1093,16 +1039,13 @@ def test_approve_agent_consent_rejects_other_user_without_consuming_nonce(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"}
     client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_B)
 
     resp = client.post("/mcp/consent/agent", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 404
-    assert pending_consent_store.peek("nonce-1") is not None
+    assert pending_consent_store.pending.get("nonce-1") is not None
     consent_store_mock.grant_agent_consent.assert_not_called()
 
 
@@ -1111,17 +1054,14 @@ def test_deny_agent_consent_removes_pending_without_granting(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"},
-    )
+    pending_consent_store.pending["nonce-1"] = {"user_id": USER_A, "agent_path": "/research", "client_id": "claude"}
 
     resp = client.post("/mcp/consent/agent/deny", json={"nonce": "nonce-1"})
 
     assert resp.status_code == 200
     assert resp.json() == {"status": "denied", "client_branding": None}
     consent_store_mock.grant_agent_consent.assert_not_called()
-    assert pending_consent_store.peek("nonce-1") is None
+    assert pending_consent_store.pending.get("nonce-1") is None
 
 
 def test_deny_agent_consent_returns_branding_without_granting(
@@ -1129,16 +1069,13 @@ def test_deny_agent_consent_returns_branding_without_granting(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "nonce-1",
-        {
-            "user_id": USER_A,
-            "agent_path": "/research",
-            "client_id": "claude",
-            "elicitation_id": "elicit-1",
-            "client_branding": "vscode",
-        },
-    )
+    pending_consent_store.pending["nonce-1"] = {
+        "user_id": USER_A,
+        "agent_path": "/research",
+        "client_id": "claude",
+        "elicitation_id": "elicit-1",
+        "client_branding": "vscode",
+    }
 
     resp = client.post("/mcp/consent/agent/deny", json={"nonce": "nonce-1"})
 
@@ -1183,10 +1120,10 @@ def test_token_happy_path_returns_access_and_refresh_token(client, redis_mock, s
     assert claims["user_id"] == USER_A
     assert claims["server_path"] == "github"
     # One-time use: the code is atomically fetched-and-deleted in a single GETDEL call.
-    redis_mock.getdel.assert_called_once_with(downstream_mcp_code_key(CODE))
+    redis_mock.getdel.assert_awaited_once_with(downstream_mcp_code_key(CODE))
     # The issued refresh token is persisted bound to (user_id, server_path).
-    store_mock.save_refresh_token.assert_called_once()
-    saved = store_mock.save_refresh_token.call_args.args[1]
+    store_mock.save_refresh_token.assert_awaited_once()
+    saved = store_mock.save_refresh_token.await_args.args[1]
     assert saved["user_id"] == USER_A
     assert saved["server_path"] == "github"
     assert saved["client_id"] == "claude"
@@ -1204,7 +1141,7 @@ def test_token_unknown_code_returns_400(client, redis_mock):
     redis_mock.getdel.return_value = None
     resp = _post_token(client)
     _assert_token_error(resp, "invalid_grant", "invalid or expired code")
-    redis_mock.getdel.assert_called_once_with(downstream_mcp_code_key(CODE))
+    redis_mock.getdel.assert_awaited_once_with(downstream_mcp_code_key(CODE))
 
 
 def test_token_corrupt_entry_returns_400(client, redis_mock):
@@ -1291,7 +1228,7 @@ def test_refresh_happy_path_rotates_token(client, store_mock):
     claims = verify_managed_agent_token(settings.jwt_token_config, body["access_token"])
     assert claims["user_id"] == USER_A
     assert claims["server_path"] == "github"
-    store_mock.rotate_refresh_token.assert_called_once()
+    store_mock.rotate_refresh_token.assert_awaited_once()
 
 
 def test_refresh_missing_token_returns_400(client, store_mock):
@@ -1360,7 +1297,7 @@ def test_refresh_invalid_client_secret_returns_invalid_client(client, store_mock
     store_mock.get_refresh_token.return_value = _refresh_data()
     _assert_token_error(_post_refresh(client), "invalid_client", "invalid client credentials")
     # Client credentials are checked only after the grant itself is confirmed valid.
-    store_mock.get_refresh_token.assert_called_once()
+    store_mock.get_refresh_token.assert_awaited_once()
 
 
 def test_refresh_unknown_client_and_token_returns_invalid_grant(client, store_mock):
@@ -1399,7 +1336,7 @@ def test_device_authorization_creates_device_and_pending_consent(
     state = store_mock.device_codes[body["device_code"]]
     assert state["status"] == "pending"
     assert state["client_id"] == "claude"
-    assert pending_consent_store.peek(state["nonce"]) == {
+    assert pending_consent_store.pending.get(state["nonce"]) == {
         "consent_flow": "downstream",
         "flow_type": "device",
         "user_id": USER_A,
@@ -1409,7 +1346,7 @@ def test_device_authorization_creates_device_and_pending_consent(
     }
     # Redis retains the device_code past its stated 900s so a late poll hits the expires_at check
     # (expired_token) instead of the key already being gone (invalid_grant) — see constants.py.
-    assert store_mock.save_device_authorization.call_args.kwargs["ttl_seconds"] == (
+    assert store_mock.save_device_authorization.await_args.kwargs["ttl_seconds"] == (
         DownstreamOAuthConstants.DEVICE_CODE_TTL_SECONDS + DownstreamOAuthConstants.DEVICE_CODE_GRACE_PERIOD_SECONDS
     )
     assert state["expires_at"] - int(time.time()) <= DownstreamOAuthConstants.DEVICE_CODE_TTL_SECONDS
@@ -1493,22 +1430,19 @@ def test_approve_device_consent_reuses_client_consent_and_starts_layer_a(
 ):
     store_mock.device_codes["device-1"] = _device_state()
     consent_store_mock.grant_client_consent.return_value = "grant-1"
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
 
     assert response.status_code == 200
     assert response.json() == {"redirect_url": "https://github.com/login/oauth/authorize?x=1"}
-    consent_store_mock.grant_client_consent.assert_called_once_with(USER_A, "claude")
+    consent_store_mock.grant_client_consent.assert_awaited_once_with(USER_A, "claude")
     mcp_service_mock.oauth_service.initiate_oauth_flow.assert_awaited_once()
     call_kwargs = mcp_service_mock.oauth_service.initiate_oauth_flow.await_args.kwargs
     assert call_kwargs["device_code"] == "device-1"
@@ -1523,17 +1457,15 @@ def test_approve_device_consent_rejects_lost_consume_race(
     consent_store_mock,
     mcp_service_mock,
 ):
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
-    pending_consent_store.consume = Mock(return_value=None)
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
+    pending_consent_store.consume.side_effect = None
+    pending_consent_store.consume.return_value = None
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
 
@@ -1550,23 +1482,20 @@ def test_approve_device_consent_marks_failed_when_layer_a_cannot_start(
     mcp_service_mock,
 ):
     store_mock.device_codes["device-1"] = _device_state()
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
     mcp_service_mock.oauth_service.initiate_oauth_flow.return_value = (None, None, "provider unavailable")
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
 
     assert response.status_code == 400
     assert store_mock.device_codes["device-1"]["status"] == "failed"
-    assert pending_consent_store.peek("device-nonce") is None
+    assert pending_consent_store.pending.get("device-nonce") is None
     consent_store_mock.grant_client_consent.assert_not_called()
 
 
@@ -1575,22 +1504,19 @@ def test_device_consent_rejects_other_user_without_consuming_nonce(
     pending_consent_store,
     consent_store_mock,
 ):
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
     client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_B)
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
 
     assert response.status_code == 404
-    assert pending_consent_store.peek("device-nonce") is not None
+    assert pending_consent_store.pending.get("device-nonce") is not None
     consent_store_mock.grant_client_consent.assert_not_called()
 
 
@@ -1600,16 +1526,13 @@ def test_deny_device_consent_marks_polling_state_denied(
     pending_consent_store,
 ):
     store_mock.device_codes["device-1"] = _device_state()
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
 
     response = client.post("/mcp/consent/downstream/deny", json={"nonce": "device-nonce"})
 
@@ -1623,17 +1546,15 @@ def test_deny_device_consent_rejects_lost_consume_race(
     pending_consent_store,
 ):
     store_mock.device_codes["device-1"] = _device_state()
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
-    pending_consent_store.consume = Mock(return_value=None)
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
+    pending_consent_store.consume.side_effect = None
+    pending_consent_store.consume.return_value = None
 
     response = client.post("/mcp/consent/downstream/deny", json={"nonce": "device-nonce"})
 
@@ -1791,7 +1712,7 @@ def test_token_grants_require_matching_consent(
     response = _exchange_consent_grant(client, redis_mock, store_mock, grant_type=grant_type, presented=presented)
 
     assert response.status_code == expected_status
-    consent_store_mock.get_client_grant_id.assert_called_once_with(USER_A, "claude")
+    consent_store_mock.get_client_grant_id.assert_awaited_once_with(USER_A, "claude")
     if expected_status == 400:
         _assert_token_error(response, "invalid_grant", "User consent is required. Restart the authorization flow.")
         store_mock.save_refresh_token.assert_not_called()
@@ -1800,9 +1721,9 @@ def test_token_grants_require_matching_consent(
         return
 
     if grant_type == "authorization_code":
-        saved = store_mock.save_refresh_token.call_args.args[1]
+        saved = store_mock.save_refresh_token.await_args.args[1]
     elif grant_type == "refresh_token":
-        saved = store_mock.rotate_refresh_token.call_args.kwargs["new_data"]
+        saved = store_mock.rotate_refresh_token.await_args.kwargs["new_data"]
     else:
         saved = store_mock.refresh_tokens[response.json()["refresh_token"]]
     assert saved["consent_grant_id"] == stored
@@ -1828,9 +1749,9 @@ def test_registry_client_token_grants_skip_consent(
     assert response.status_code == 200
     consent_store_mock.get_client_grant_id.assert_not_called()
     if grant_type == "authorization_code":
-        saved = store_mock.save_refresh_token.call_args.args[1]
+        saved = store_mock.save_refresh_token.await_args.args[1]
     elif grant_type == "refresh_token":
-        saved = store_mock.rotate_refresh_token.call_args.kwargs["new_data"]
+        saved = store_mock.rotate_refresh_token.await_args.kwargs["new_data"]
     else:
         saved = store_mock.refresh_tokens[response.json()["refresh_token"]]
     assert "consent_grant_id" not in saved
@@ -1855,19 +1776,16 @@ def test_device_consent_persistence_failure_marks_device_failed(
     client: TestClient,
     store_mock: Mock,
     consent_store_mock: Mock,
-    pending_consent_store: _InMemoryPendingConsentStore,
+    pending_consent_store: Mock,
     failure: str,
 ) -> None:
-    pending_consent_store.save(
-        "device-nonce",
-        {
-            "flow_type": "device",
-            "user_id": USER_A,
-            "server_path": "github",
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
     if failure != "missing-device":
         store_mock.device_codes["device-1"] = _device_state()
     if failure == "grant":
@@ -1888,7 +1806,7 @@ def test_device_consent_persistence_failure_marks_device_failed(
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Internal server error"}
-    assert pending_consent_store.peek("device-nonce") is None
+    assert pending_consent_store.pending.get("device-nonce") is None
     if failure == "missing-device":
         store_mock.update_device_code.assert_not_called()
     else:

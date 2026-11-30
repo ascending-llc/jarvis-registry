@@ -138,7 +138,7 @@ def _serialize_trace_value(value: Any) -> str:
     return json.dumps(serialized, ensure_ascii=False, separators=(",", ":"))
 
 
-def _extract_caller_identity(ctx: Context[McpAppContext]) -> dict[str, Any]:
+async def _extract_caller_identity(ctx: Context[McpAppContext]) -> dict[str, Any]:
     try:
         request_context = getattr(ctx, "request_context", None)
         request = getattr(request_context, "request", None)
@@ -160,7 +160,7 @@ def _extract_caller_identity(ctx: Context[McpAppContext]) -> dict[str, Any]:
                 }
             )
 
-        client_params = get_client_params(ctx)
+        client_params = await get_client_params(ctx)
         if client_params is not None:
             identity["mcp_client_name"] = client_params.client_info.name
             identity["mcp_client_version"] = client_params.client_info.version
@@ -171,8 +171,8 @@ def _extract_caller_identity(ctx: Context[McpAppContext]) -> dict[str, Any]:
         return {}
 
 
-def _caller_attributes(ctx: Context[McpAppContext]) -> dict[str, Any]:
-    identity = _extract_caller_identity(ctx)
+async def _caller_attributes(ctx: Context[McpAppContext]) -> dict[str, Any]:
+    identity = await _extract_caller_identity(ctx)
     return clean_span_attributes(
         {
             "langfuse.user.id": identity.get("user_id"),
@@ -189,7 +189,7 @@ def _caller_attributes(ctx: Context[McpAppContext]) -> dict[str, Any]:
     )
 
 
-def _build_trace_attributes(
+async def _build_trace_attributes(
     ctx: Context[McpAppContext],
     *,
     observation_type: str,
@@ -198,7 +198,7 @@ def _build_trace_attributes(
     operation_type: str,
 ) -> dict[str, Any]:
     return {
-        **_caller_attributes(ctx),
+        **await _caller_attributes(ctx),
         "langfuse.observation.type": observation_type,
         "langfuse.trace.name": trace_name,
         "langfuse.trace.tags": tags,
@@ -277,7 +277,7 @@ def trace_discovery(
         span_name, trace_name, tool_name, tag = _DISCOVERY_OPERATIONS[discovery_kind]
         operation_type = f"{discovery_kind}_discovery"
         attributes = {
-            **_build_trace_attributes(
+            **await _build_trace_attributes(
                 ctx,
                 observation_type="tool",
                 trace_name=trace_name,
@@ -340,7 +340,7 @@ def trace_server_operation[**P](
         # 1. Select stable span settings from the operation type, preserving the tool contract.
         span_name, trace_name, operation_type = _SERVER_OPERATIONS[type(operation)]
         attributes = {
-            **_build_trace_attributes(
+            **await _build_trace_attributes(
                 ctx,
                 observation_type="tool",
                 trace_name=trace_name,
@@ -398,7 +398,7 @@ def trace_agent_execution[AgentMessageT](
         ctx: Context[McpAppContext],
     ) -> CallToolResult | InputRequiredResult:
         attributes = {
-            **_build_trace_attributes(
+            **await _build_trace_attributes(
                 ctx,
                 observation_type="agent",
                 trace_name=_AGENT_TRACE_NAME,

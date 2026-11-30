@@ -2,9 +2,11 @@
 
 import logging
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 import jwt
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 from jwt import (
     DecodeError,
     ExpiredSignatureError,
@@ -95,6 +97,12 @@ def build_jwt_payload(
     return payload
 
 
+@lru_cache(maxsize=4)
+def _prepare_signing_key(private_key_pem: str) -> RSAPrivateKey | RSAPublicKey:
+    """Reuse PyJWT's parsed RSA keys across Registry and service-account signatures."""
+    return jwt.get_algorithm_by_name(_ALGORITHM).prepare_key(private_key_pem)
+
+
 def encode_jwt(
     payload: dict[str, Any],
     private_key_pem: str,
@@ -118,7 +126,7 @@ def encode_jwt(
             RSA private key.
     """
     headers: dict[str, str] | None = {"kid": kid} if kid is not None else None
-    return jwt.encode(payload, private_key_pem, algorithm=_ALGORITHM, headers=headers)
+    return jwt.encode(payload, _prepare_signing_key(private_key_pem), algorithm=_ALGORITHM, headers=headers)
 
 
 def decode_jwt(

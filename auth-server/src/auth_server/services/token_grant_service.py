@@ -1,6 +1,5 @@
 """OAuth token grant orchestration for authorization code, device code, and refresh grants."""
 
-import asyncio
 import logging
 import secrets
 import time
@@ -128,15 +127,15 @@ class TokenGrantService:
         logger.info("client_id: %s", request.client_id)
 
         if isinstance(request, AuthorizationCodeTokenRequest):
-            return await asyncio.to_thread(self._exchange_authorization_code, request)
+            return await self._exchange_authorization_code(request)
         if isinstance(request, DeviceCodeTokenRequest):
-            return await asyncio.to_thread(self._exchange_device_code, request)
+            return await self._exchange_device_code(request)
         if isinstance(request, RefreshTokenRequest):
-            return await asyncio.to_thread(self._exchange_refresh_token, request)
+            return await self._exchange_refresh_token(request)
         return _oauth_error("unsupported_grant_type", f"grant_type '{request.grant_type}' is not supported")
 
-    def _validate_client(self, client_id: str, client_secret: str | None, grant_type: str) -> JSONResponse | None:
-        authorization = resolve_authorized_client_metadata(
+    async def _validate_client(self, client_id: str, client_secret: str | None, grant_type: str) -> JSONResponse | None:
+        authorization = await resolve_authorized_client_metadata(
             client_id,
             client_secret,
             grant_type,
@@ -159,13 +158,13 @@ class TokenGrantService:
             return _oauth_error("unauthorized_client", f"client is not authorized for {grant_type}")
         return None
 
-    def _resolve_consent_grant(
+    async def _resolve_consent_grant(
         self, client_id: str, user_id: str, presented: str | None
     ) -> tuple[str | None, JSONResponse | None]:
         """Return ``(grant_id_to_carry, error)``; registry-app clients are consent-exempt and carry none."""
         if is_registry_client(client_id):
             return None, None
-        if not consent_grant_matches(self._consent_store.get_client_grant_id(user_id, client_id), presented):
+        if not consent_grant_matches(await self._consent_store.get_client_grant_id(user_id, client_id), presented):
             return None, _oauth_error("invalid_grant", "User consent is required. Restart the authorization flow.")
         return effective_consent_grant_id(presented), None
 
@@ -208,11 +207,11 @@ class TokenGrantService:
             refresh_token=refresh_token,
         )
 
-    def _exchange_authorization_code(
+    async def _exchange_authorization_code(
         self,
         request: AuthorizationCodeTokenRequest,
     ) -> DeviceTokenResponse | JSONResponse:
-        auth_code_data = self._store.get_authcode(request.code)
+        auth_code_data = await self._store.get_authcode(request.code)
         if not auth_code_data:
             logger.warning(
                 "OAuth token request rejected: client_id=%s reason=authorization code not found or expired",
@@ -224,7 +223,7 @@ class TokenGrantService:
             logger.warning("OAuth token request rejected: client_id=%s reason=client_id mismatch", request.client_id)
             return _oauth_error("invalid_client", "client_id mismatch")
 
-        client_error = self._validate_client(
+        client_error = await self._validate_client(
             request.client_id,
             request.client_secret,
             AUTHORIZATION_CODE_GRANT_TYPE,
@@ -260,7 +259,7 @@ class TokenGrantService:
                 )
                 return _oauth_error("invalid_grant", "code_verifier validation failed")
 
-        auth_code_data = self._store.consume_authcode(request.code)
+        auth_code_data = await self._store.consume_authcode(request.code)
         if auth_code_data is None:
             return _oauth_error("invalid_grant", "authorization code already used")
 
@@ -268,7 +267,7 @@ class TokenGrantService:
         user_id = _stored_user_id(user_info)
         if user_id is None:
             return _oauth_error("invalid_grant", SIGN_IN_AGAIN)
-        consent_grant_id, consent_error = self._resolve_consent_grant(
+        consent_grant_id, consent_error = await self._resolve_consent_grant(
             request.client_id, user_id, auth_code_data.get("consent_grant_id")
         )
         if consent_error is not None:
@@ -289,7 +288,7 @@ class TokenGrantService:
             refresh_token=refresh_token,
             include_identity_claims=True,
         )
-        self._store.save_refresh_token(
+        await self._store.save_refresh_token(
             refresh_token,
             _build_refresh_data(
                 request.client_id, user_info, response.scope, issued_at, consent_grant_id=consent_grant_id
@@ -297,17 +296,17 @@ class TokenGrantService:
         )
         return response
 
-    def _exchange_device_code(
+    async def _exchange_device_code(
         self,
         request: DeviceCodeTokenRequest,
     ) -> DeviceTokenResponse | JSONResponse:
-        device_data = self._store.get_device_code(request.device_code)
+        device_data = await self._store.get_device_code(request.device_code)
         if not device_data:
             return _oauth_error("invalid_grant", "device_code not found")
         if device_data["client_id"] != request.client_id:
             return _oauth_error("invalid_client", "client_id mismatch")
 
-        client_error = self._validate_client(request.client_id, request.client_secret, DEVICE_CODE_GRANT_TYPE)
+        client_error = await self._validate_client(request.client_id, request.client_secret, DEVICE_CODE_GRANT_TYPE)
         if client_error is not None:
             return client_error
 
@@ -330,7 +329,7 @@ class TokenGrantService:
                 500,
             )
 
-        device_data = self._store.consume_device_code(request.device_code)
+        device_data = await self._store.consume_device_code(request.device_code)
         if device_data is None:
             return _oauth_error("invalid_grant", "device_code already used")
 
@@ -342,7 +341,7 @@ class TokenGrantService:
         user_id = _stored_user_id(user_info)
         if user_id is None:
             return _oauth_error("invalid_grant", SIGN_IN_AGAIN)
-        consent_grant_id, consent_error = self._resolve_consent_grant(
+        consent_grant_id, consent_error = await self._resolve_consent_grant(
             request.client_id, user_id, device_data.get("consent_grant_id")
         )
         if consent_error is not None:
@@ -357,27 +356,27 @@ class TokenGrantService:
             refresh_token=refresh_token,
             include_identity_claims=True,
         )
-        self._store.save_refresh_token(
+        await self._store.save_refresh_token(
             refresh_token,
             _build_refresh_data(
                 request.client_id, user_info, response.scope, issued_at, consent_grant_id=consent_grant_id
             ),
         )
-        self._store.delete_user_code(device_data["user_code"])
+        await self._store.delete_user_code(device_data["user_code"])
         return response
 
-    def _exchange_refresh_token(
+    async def _exchange_refresh_token(
         self,
         request: RefreshTokenRequest,
     ) -> DeviceTokenResponse | JSONResponse:
-        refresh_data = self._store.get_refresh_token(request.refresh_token)
+        refresh_data = await self._store.get_refresh_token(request.refresh_token)
         if not refresh_data:
             return _oauth_error("invalid_grant", "refresh token invalid or expired")
 
         if refresh_data.get("client_id") != request.client_id:
             return _oauth_error("invalid_client", "client_id mismatch")
 
-        client_error = self._validate_client(request.client_id, request.client_secret, REFRESH_TOKEN_GRANT_TYPE)
+        client_error = await self._validate_client(request.client_id, request.client_secret, REFRESH_TOKEN_GRANT_TYPE)
         if client_error is not None:
             return client_error
 
@@ -385,7 +384,7 @@ class TokenGrantService:
         user_id = _stored_user_id(user_info)
         if user_id is None:
             return _oauth_error("invalid_grant", SIGN_IN_AGAIN)
-        consent_grant_id, consent_error = self._resolve_consent_grant(
+        consent_grant_id, consent_error = await self._resolve_consent_grant(
             request.client_id, user_id, refresh_data.get("consent_grant_id")
         )
         if consent_error is not None:
@@ -403,7 +402,7 @@ class TokenGrantService:
             refresh_token=new_refresh_token,
             include_identity_claims=False,
         )
-        rotated = self._store.rotate_refresh_token(
+        rotated = await self._store.rotate_refresh_token(
             old_token=request.refresh_token,
             new_token=new_refresh_token,
             new_data=_build_refresh_data(
