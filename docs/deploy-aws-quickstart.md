@@ -1,0 +1,277 @@
+# AWS Quickstart (Terraform & EKS)
+
+Deploy Jarvis Registry to Amazon EKS with Terraform in a single repeatable workflow.
+
+## What You Get
+
+Running the `quickstart` root provisions:
+
+- A dedicated VPC (public and private subnets across 2 Availability Zones, NAT gateway) and an **Amazon EKS Auto Mode** cluster with managed compute, EBS CSI (`gp3` default `StorageClass`), native ALB load balancing (`alb` `IngressClass`), and the External Secrets Operator.
+- **Jarvis Registry** (`registry-backend`, `registry-frontend`, `auth-server`, `workflow-worker`, and Secret Reloader) plus built-in **MongoDB**, **Redis**, and **Weaviate** for quick trials.
+- An AWS Secrets Manager secret seeded once on first install via Terraform write-only arguments (`secret_string_wo`) and `ephemeral` generators—neither generated keys nor identity-provider credentials are written to Terraform plan or state.
+- HTTPS ingress reachable at `https://<your-domain>/gateway`.
+
+### Prerequisites
+
+- An **AWS account** with CLI credentials (`aws sts get-caller-identity` succeeds) and permissions to create VPC, EKS, IAM, Secrets Manager, and S3 resources.
+- **Terraform** `>= 1.11` and **`kubectl`** installed locally.
+- A **DNS domain** you control and an **AWS Certificate Manager (ACM)** certificate covering that domain in your target AWS region.
+- An **Identity Provider** app registration for login:
+  - Microsoft Entra ID: follow [Entra ID Setup](entra-id-setup.md) and [Entra Scope Groups](runbooks/entra-scope-groups.md).
+  - Google Workspace: follow [Google SSO Onboarding](runbooks/google-sso-onboarding.md).
+
+## Where to Keep Your Configuration
+
+Copy `deploy/examples/` from `ascending-llc/jarvis-registry` into **your own private repository**.
+
+> **Do not fork `ascending-llc/jarvis-registry` for your deployment config.** On GitHub, a fork of a public repository is always public, and its GitHub Actions logs are public too.
+
+When you copy `deploy/examples/quickstart/` (or `existing-cluster/`) into your private repository, replace the local relative module paths (`../../terraform/modules/...`) in `main.tf` with pinned Git module sources referencing a release tag:
+
+```hcl
+module "eks_cluster" {
+  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/eks-cluster?ref=asc0.5.21"
+  # ...
+}
+
+module "registry" {
+  source = "git::https://github.com/ascending-llc/jarvis-registry.git//deploy/terraform/modules/registry-aws?ref=asc0.5.21"
+  # ...
+}
+```
+
+## Steps
+
+### 1. Bootstrap Remote State
+
+Create the S3 bucket that stores Terraform state. Terraform 1.11+ uses S3 native lockfiles (`use_lockfile = true`), so no DynamoDB table is required.
+
+```bash
+cd deploy/examples/bootstrap-state
+cp terraform.tfvars.example terraform.tfvars
+# Edit terraform.tfvars and set a globally unique bucket_name and your region
+terraform init
+terraform apply
+```
+
+Note the `bucket_name` and `region` outputs.
+
+### 2. Configure the Quickstart Root
+
+```bash
+cd ../quickstart
+cp backend.hcl.example backend.hcl
+cp terraform.tfvars.example terraform.tfvars
+```
+
+Edit `backend.hcl` with the S3 bucket name and region from Step 1, then edit `terraform.tfvars`:
+
+- `region`: target AWS region (must match your ACM certificate's region)
+- `name`: short resource prefix (e.g. `jarvis-registry-trial`)
+- `domain`: public hostname for Registry (e.g. `registry.example.com`)
+- `certificate_arn`: ARN of your ACM certificate
+- `admin_principal_arns`: IAM user or role ARNs granted EKS cluster-admin access
+- `chart_version`: release version from [GitHub Releases](https://github.com/ascending-llc/jarvis-registry/releases) (without the `asc` prefix, e.g. `0.5.21`)
+
+### 3. Supply Identity-Provider Settings
+
+Pass identity-provider settings through `app_secrets` (marked `ephemeral` and `sensitive` so values never enter Terraform plan or state). Use either an untracked, gitignored `secrets.auto.tfvars` file or the `TF_VAR_app_secrets` environment variable.
+
+**Entra ID example (`secrets.auto.tfvars`):**
+
+```hcl
+app_secrets = {
+  AUTH_PROVIDER                              = "entra"
+  ENTRA_TENANT_ID                            = "<tenant-id>"
+  ENTRA_CLIENT_ID                            = "<client-id>"
+  ENTRA_CLIENT_SECRET                        = "<client-secret-value>"
+  JARVIS_REGISTRY_ADMIN_GROUP_OBJECT_ID      = "<admin-group-uuid>"
+  JARVIS_REGISTRY_POWER_USER_GROUP_OBJECT_ID = "<power-user-group-uuid>"
+  JARVIS_REGISTRY_USER_GROUP_OBJECT_ID       = "<user-group-uuid>"
+  JARVIS_REGISTRY_READ_ONLY_GROUP_OBJECT_ID  = "<read-only-group-uuid>"
+}
+```
+
+All four Entra group Object IDs must be valid, distinct UUIDs, or the backend and auth-server pods will fail startup validation. Register `https://<your-domain>/auth/oauth2/callback/entra` as a **Web** redirect URI in your Entra app registration.
+
+**Google Workspace-only example (`secrets.auto.tfvars`):**
+
+```hcl
+app_secrets = {
+  AUTH_PROVIDER                   = "google"
+  ENTRA_ENABLED                   = "false"
+  GOOGLE_ENABLED                  = "true"
+  GOOGLE_CLIENT_ID                = "<client-id>.apps.googleusercontent.com"
+  GOOGLE_CLIENT_SECRET            = "<client-secret>"
+  GOOGLE_ALLOWED_HD               = "example.com"
+  GOOGLE_CUSTOMER_ID              = "C0xxxxxxx"
+  GOOGLE_SERVICE_ACCOUNT_KEY_JSON = "{\"type\":\"service_account\",...}"
+}
+```
+
+> Always set `ENTRA_ENABLED = "false"` for Google-only installs; otherwise `auth-server` expects the four Entra group UUIDs at startup. Register `https://<your-domain>/auth/oauth2/callback/google` as an Authorized redirect URI.
+
+### 4. Initialize and Apply
+
+```bash
+terraform init -backend-config=backend.hcl
+terraform apply
+```
+
+The first apply typically takes 15–20 minutes (VPC, EKS Auto Mode cluster, External Secrets Operator, Helm release, and built-in database initialization).
+
+### 5. Point DNS at the ALB
+
+Configure `kubectl` and read the provisioned ALB hostname from the Registry Ingress:
+
+```bash
+aws eks update-kubeconfig --name "$(terraform output -raw cluster_name)" --region <region>
+kubectl get ingress -n jarvis-registry
+```
+
+Create a DNS **CNAME** (or Route 53 Alias) record pointing `<your-domain>` to the ALB `ADDRESS` hostname.
+
+### 6. Open Jarvis Registry
+
+Once DNS propagates, open the `registry_url` output (`https://<your-domain>/gateway`) and sign in through your configured identity provider:
+
+```bash
+terraform output -raw registry_url
+```
+
+## Existing Cluster
+
+If you already operate an Amazon EKS cluster, start from `deploy/examples/existing-cluster/` instead of `quickstart/`. It calls only the `registry-aws` module and leaves cluster lifecycle to your existing tooling.
+
+Your existing EKS cluster must already provide:
+
+1. An **IAM OIDC provider** registered for IRSA.
+2. An **ALB Ingress controller** (EKS Auto Mode or self-managed AWS Load Balancer Controller) and an `IngressClass` matching `var.ingress_class_name` (default `alb`).
+3. A **default `StorageClass`** if you keep `create_databases = true` (not needed when bringing your own databases).
+4. The **External Secrets Operator** (CRDs and controller).
+
+See [Bring Your Own Databases](deploy-databases.md) for sharing databases with Jarvis Chat or connecting managed databases.
+
+## Run It from CI
+
+Call the reusable workflow in `ascending-llc/jarvis-registry` pinned to a release tag from your private repository:
+
+```yaml
+name: Deploy Jarvis Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        default: plan
+        options: [plan, apply]
+      allow_destroy:
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    uses: ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@asc0.5.21
+    with:
+      environment: production
+      working_directory: quickstart
+      backend_config_file: backend.hcl
+      var_files: |
+        terraform.tfvars
+      action: ${{ inputs.action }}
+      allow_destroy: ${{ inputs.allow_destroy }}
+      aws_region: us-east-1
+      smoke_test_namespace: jarvis-registry
+      smoke_test_base_url: https://registry.example.com
+    secrets:
+      aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+      # Only needed on first install when seed_secret = true (also works with `secrets: inherit`):
+      tf_var_app_secrets: ${{ secrets.TF_VAR_APP_SECRETS }}
+```
+
+### GitHub Environment & AWS OIDC Deploy Role
+
+1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add the `AWS_DEPLOY_ROLE_ARN` environment secret (plus `TF_VAR_APP_SECRETS` only if `seed_secret = true`).
+2. Create an IAM Role in AWS whose trust policy restricts assumption to **your repository and environment** via **this reusable workflow at a released tag** (`sub` + `job_workflow_ref`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:<your-org>/<your-private-repo>:environment:production"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:job_workflow_ref": "ascending-llc/jarvis-registry/.github/workflows/terraform-deploy.yaml@refs/tags/*"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Destroy Guard and Plan Summaries
+
+- The reusable workflow masks your AWS Account ID immediately after OIDC login and **never prints the full `terraform plan` text** to job logs. Instead, it writes only resource change counts and addresses to `$GITHUB_STEP_SUMMARY` and uploads a `plan-summary-<environment>` artifact.
+- Before applying, `deploy/scripts/plan-destroy-guard.sh` inspects `terraform show -json tfplan` and **fails the job** if any resource would be deleted or replaced (`"delete"` in `change.actions`) unless `allow_destroy: true` is explicitly passed. `import` and `forget` (`removed { lifecycle { destroy = false } }`) operations pass the guard.
+
+## Cost
+
+Approximate monthly on-demand AWS cost in `us-east-1` for the default `quickstart` configuration (all built-in databases enabled; default pod requests total ~2.7 vCPU, ~4.8 GiB RAM, and 40 GiB gp3 EBS):
+
+| Component | Default Quickstart Sizing | Estimated Monthly Cost (USD) |
+|---|---|---|
+| EKS control plane | 1 cluster (`$0.10/hr`) | ~$73 |
+| Application Load Balancer | 1 internet-facing ALB + low LCU | ~$20–$25 |
+| NAT Gateway | 1 NAT Gateway (`single_nat_gateway = true`) + data processing | ~$33+ |
+| EKS Auto Mode compute + management fee | ~1–2 nodes (`m6i/m7i.large` class + ~12% Auto Mode fee) | ~$80–$150 |
+| EBS `gp3` storage | 40 GiB (MongoDB 10 GiB + Redis 5 GiB + Weaviate 25 GiB) | ~$3.20 |
+| AWS Secrets Manager | 1 secret | ~$0.40 |
+| **Estimated total (trial)** | **Single NAT Gateway** | **~$210–$285 / month** |
+
+> **Production high availability:** Set `single_nat_gateway = false` in `terraform.tfvars` to deploy one NAT Gateway per Availability Zone (+~$33/month for 2 AZs), and move stateful databases out of the cluster (see [Bring Your Own Databases](deploy-databases.md)).
+
+## Choosing Versions
+
+Jarvis Registry uses **lockstep versioning**:
+
+- Helm chart version `X.Y.Z` (published to `oci://ghcr.io/ascending-llc/jarvis-chart/jarvis-registry`) sets `appVersion: ascX.Y.Z`, deploying `registry`, `registry-frontend`, `auth-server`, `workflow-worker`, and `skill-scan-worker` at tag `ascX.Y.Z`.
+- Setting one value—`chart_version = "0.5.21"`—selects the entire release cleanly.
+- To test a different container build without changing the chart version, set `image_tag = "asc0.5.22"` (or a commit SHA) to override `appVersion`.
+
+## Teardown
+
+1. If you used the built-in databases (`create_databases = true`), delete the `StatefulSet` PVCs first while the EKS cluster is still running. Kubernetes retains `StatefulSet` PVCs after `helm uninstall`, so deleting them upfront ensures the EBS CSI driver removes the underlying EBS volumes instead of leaving orphaned volumes behind:
+
+```bash
+kubectl delete pvc --all -n jarvis-registry --wait=true --timeout=180s
+```
+
+2. Destroy the quickstart infrastructure from `deploy/examples/quickstart/`:
+
+```bash
+terraform destroy
+```
+
+3. Once teardown finishes, empty and delete the S3 state bucket created by `bootstrap-state` (or run `terraform destroy` in `deploy/examples/bootstrap-state/` after emptying the versioned bucket).
+
+> The quickstart example sets `secret_recovery_window_in_days = 0`, which deletes the AWS Secrets Manager secret immediately so you can re-apply a trial with the same `name` right away. In production, leave the module default (`30` days) to protect against accidental deletion.
+
+## Changing Secrets Later
+
+After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline). Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
+
+External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInterval` (default `1h`, or trigger an immediate sync by annotating the `ExternalSecret`), and the bundled **Reloader** automatically performs a rolling restart of Registry workloads whenever `registry-env` changes.
