@@ -60,7 +60,7 @@ on:
         description: "IAM Role ARN to assume via GitHub OIDC (may be an environment secret in the caller repo)."
         required: true
       tf_var_app_secrets:
-        description: "Optional JSON/HCL map exported as TF_VAR_app_secrets when non-empty (only needed when seed_secret = true). Named to work with secrets: inherit."
+        description: "JSON/HCL map exported as TF_VAR_app_secrets when non-empty. Required on every run for roots whose app_secrets variable has no default (e.g. quickstart); omit only for roots with seed_secret = false. Named to work with secrets: inherit."
         required: false
     outputs:
       has_changes:

@@ -190,14 +190,14 @@ jobs:
       aws_region: us-east-1
       smoke_test_namespace: jarvis-registry
       smoke_test_base_url: https://registry.example.com
-    # Inherit environment secrets (AWS_ROLE_ARN and optional TF_VAR_APP_SECRETS)
+    # Inherit environment secrets (AWS_ROLE_ARN and TF_VAR_APP_SECRETS)
     # resolved inside the called job's `environment: production` scope:
     secrets: inherit
 ```
 
 ### GitHub Environment & AWS OIDC Deploy Role
 
-1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` as an **environment secret** (plus `TF_VAR_APP_SECRETS` only when `seed_secret = true`). Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
+1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` and `TF_VAR_APP_SECRETS` as **environment secrets**. `TF_VAR_APP_SECRETS` holds the same identity-provider map as Step 3, written as a JSON object (for example `{"AUTH_PROVIDER":"entra","ENTRA_TENANT_ID":"..."}`). The `quickstart` root always seeds its secret and its `app_secrets` variable has no default, so **every** run (plan, apply, and scheduled drift checks) needs it; without it the plan fails with `No value for required variable`. Only a root that sets `seed_secret = false` (such as `existing-cluster` adopting an existing secret) can omit it. Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
 2. Customize your private repository's OIDC `sub` claim so it includes `job_workflow_ref` (AWS IAM only evaluates `aud` and `sub` for GitHub OIDC—custom JWT claims like `job_workflow_ref` must be embedded in `sub`):
 
 ```bash
