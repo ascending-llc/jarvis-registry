@@ -116,7 +116,11 @@ ignore = [
 "redis.StrictRedis".msg = "Use the redis.asyncio client from registry_pkgs.database.redis_client and await it."
 "redis.from_url".msg = "Use the redis.asyncio client from registry_pkgs.database.redis_client and await it."
 "redis.ConnectionPool".msg = "Use redis.asyncio.BlockingConnectionPool via registry_pkgs.database.redis_client."
+"redis.BlockingConnectionPool".msg = "Use redis.asyncio.BlockingConnectionPool via registry_pkgs.database.redis_client."
 "redis.client".msg = "Use redis.asyncio.client."
+"redis.connection".msg = "Use redis.asyncio.connection."
+"redis.sentinel".msg = "Use redis.asyncio.sentinel."
+"redis.cluster".msg = "Use redis.asyncio.cluster."
 
 [tool.ruff.lint.isort]
 # Each value must be the import name of one of our own packages in this workspace.
