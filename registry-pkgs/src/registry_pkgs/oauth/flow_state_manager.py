@@ -1,14 +1,12 @@
-import asyncio
 import base64
 import json
 import logging
 import secrets
 import time
-from collections.abc import Callable
 from typing import Any, cast
 from uuid import uuid4
 
-from redis import Redis
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from .errors import OAuthFlowStorageError
@@ -28,8 +26,6 @@ from .types import OAuthFlowState, StateMetadata
 
 logger = logging.getLogger(__name__)
 
-_FLOW_STORAGE_CONCURRENCY = 8
-
 
 class FlowStateManager:
     """
@@ -43,23 +39,10 @@ class FlowStateManager:
             raise RuntimeError("FlowStateManager requires Redis")
         self._flow_ttl = self.DEFAULT_FLOW_TTL
         self._redis_storage = RedisFlowStorage(redis_client, redis_key_prefix=redis_key_prefix)
-        self._io_limit = asyncio.Semaphore(_FLOW_STORAGE_CONCURRENCY)
-
-    async def _run_storage[T](self, operation: Callable[..., T], *args: Any) -> T:
-        # Keep the slot until the thread finishes, even if the caller is cancelled.
-        async with self._io_limit:
-            task = asyncio.create_task(asyncio.to_thread(operation, *args))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                try:
-                    await task
-                finally:
-                    raise
 
     async def initialize(self) -> None:
         try:
-            await self._run_storage(self._redis_storage.redis.ping)
+            await self._redis_storage.redis.ping()
         except RedisError as exc:
             raise RuntimeError("FlowStateManager requires Redis") from exc
 
@@ -189,25 +172,25 @@ class FlowStateManager:
             created_at=time.time(),
             metadata=metadata,
         )
-        await self._run_storage(self._redis_storage.save_flow, flow, self._flow_ttl)
+        await self._redis_storage.save_flow(flow, self._flow_ttl)
         return flow
 
     async def get_flow(self, flow_id: str) -> OAuthFlow | None:
-        return await self._run_storage(self._redis_storage.get_flow, flow_id)
+        return await self._redis_storage.get_flow(flow_id)
 
     async def get_flows(self, flow_ids: list[str]) -> dict[str, OAuthFlow | OAuthFlowStorageError | None]:
         if not flow_ids:
             return {}
-        return await self._run_storage(self._redis_storage.get_flows, flow_ids)
+        return await self._redis_storage.get_flows(flow_ids)
 
     def is_flow_expired(self, flow: OAuthFlow) -> bool:
         return not flow.created_at or time.time() - flow.created_at >= self._flow_ttl
 
     async def consume_flow(self, flow_id: str, expected_state: str) -> OAuthFlow | None:
-        return await self._run_storage(self._redis_storage.consume_flow, flow_id, expected_state)
+        return await self._redis_storage.consume_flow(flow_id, expected_state)
 
     async def delete_flow(self, flow_id: str) -> None:
-        await self._run_storage(self._redis_storage.delete_flow, flow_id)
+        await self._redis_storage.delete_flow(flow_id)
 
     async def complete_flow(self, flow_id: str, tokens: OAuthTokens) -> None:
         flow = await self.get_flow(flow_id)
@@ -216,7 +199,7 @@ class FlowStateManager:
         flow.status = OAuthFlowStatus.COMPLETED
         flow.completed_at = time.time()
         flow.tokens = tokens
-        await self._run_storage(self._redis_storage.save_flow, flow, self._flow_ttl)
+        await self._redis_storage.save_flow(flow, self._flow_ttl)
 
     async def fail_flow(self, flow_id: str, error: str) -> None:
         flow = await self.get_flow(flow_id)
@@ -224,7 +207,7 @@ class FlowStateManager:
             raise ValueError("OAuth flow not found")
         flow.status = OAuthFlowStatus.FAILED
         flow.error = error
-        await self._run_storage(self._redis_storage.save_flow, flow, self._flow_ttl)
+        await self._redis_storage.save_flow(flow, self._flow_ttl)
 
     async def cancel_user_flow(self, user_id: str, server_id: str) -> bool:
         flow_id = self.generate_flow_id(user_id, server_id)
@@ -278,6 +261,3 @@ class FlowStateManager:
             response_types_supported=oauth_config.get("response_types_supported", ["code"]),
             code_challenge_methods_supported=oauth_config.get("code_challenge_methods_supported", ["S256", "plain"]),
         )
-
-    async def cleanup_expired_flows(self) -> int:
-        return await self._run_storage(self._redis_storage.cleanup_expired, self._flow_ttl)

@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fakeredis import FakeAsyncRedis, FakeRedis, FakeServer
+from fakeredis import FakeAsyncRedis
 from fastapi import FastAPI
 from httpx2 import ASGITransport, AsyncClient
 from redis.exceptions import RedisError
@@ -39,12 +39,10 @@ def mock_rbac_for_tests() -> None:
 
 @pytest.fixture
 def container() -> RegistryContainer:
-    redis = FakeServer()
     container = RegistryContainer(
         settings,
         db_client=Mock(),
-        redis_client=FakeAsyncRedis(server=redis, decode_responses=True),
-        sync_redis_client=FakeRedis(server=redis, decode_responses=True),
+        redis_client=FakeAsyncRedis(decode_responses=True),
     )
     container.server_service = AsyncMock(spec=ServerServiceV1)
     container.server_service.get_names_by_paths.return_value = {}

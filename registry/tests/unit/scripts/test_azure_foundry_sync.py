@@ -21,8 +21,6 @@ async def test_cancelled_federation_cleanup_still_closes_infrastructure(monkeypa
         patch.object(script, "close_mongodb") as close_mongo,
         patch.object(script, "create_async_redis_client") as create_async_redis,
         patch.object(script, "close_async_redis_client") as close_async_redis,
-        patch.object(script, "create_redis_client") as create_sync_redis,
-        patch.object(script, "close_redis_client") as close_sync_redis,
         patch.object(script, "resolve_vector_backend_config"),
         patch.object(script, "create_database_client") as create_vector,
         patch.object(script, "RegistryContainer", return_value=container),
@@ -36,6 +34,6 @@ async def test_cancelled_federation_cleanup_still_closes_infrastructure(monkeypa
     agents.delete.assert_awaited_once_with()
     container.shutdown.assert_awaited_once_with()
     create_vector.return_value.close.assert_called_once_with()
-    close_sync_redis.assert_called_once_with(create_sync_redis.return_value)
+    create_async_redis.assert_awaited_once_with(script.settings.redis_config)
     close_async_redis.assert_awaited_once_with(create_async_redis.return_value)
     close_mongo.assert_awaited_once_with()

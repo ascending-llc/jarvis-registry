@@ -36,12 +36,9 @@ def mock_services() -> Iterator[dict[str, Mock]]:
         patch("registry.main.close_mongodb", new=AsyncMock()) as mock_close_mongodb,
         patch("registry.main.create_async_redis_client") as mock_create_async_redis_client,
         patch("registry.main.close_async_redis_client") as mock_close_async_redis_client,
-        patch("registry.main.create_redis_client") as mock_create_redis_client,
-        patch("registry.main.close_redis_client") as mock_close_redis_client,
         patch("registry.main.create_database_client") as mock_create_database_client,
         patch("registry.main.resolve_vector_backend_config", new=AsyncMock()) as mock_resolve_vector_backend_config,
     ):
-        mock_create_redis_client.return_value = Mock()
         mock_create_database_client.return_value = Mock()
         mock_gateway_mcp_app = Mock()
         mock_gateway_mcp_app.session_manager.run.return_value = _mock_async_context_manager()
@@ -53,8 +50,6 @@ def mock_services() -> Iterator[dict[str, Mock]]:
             "close_mongodb": mock_close_mongodb,
             "create_async_redis_client": mock_create_async_redis_client,
             "close_async_redis_client": mock_close_async_redis_client,
-            "create_redis_client": mock_create_redis_client,
-            "close_redis_client": mock_close_redis_client,
             "create_database_client": mock_create_database_client,
             "resolve_vector_backend_config": mock_resolve_vector_backend_config,
             "gateway_mcp_app": mock_gateway_mcp_app,
@@ -77,7 +72,6 @@ class TestMainApplication:
 
         mock_services["init_mongodb"].assert_awaited_once_with(settings.mongo_config)
         mock_services["create_async_redis_client"].assert_awaited_once_with(settings.redis_config)
-        mock_services["create_redis_client"].assert_called_once_with(settings.redis_config)
         mock_services["resolve_vector_backend_config"].assert_awaited_once_with(settings)
         mock_services["create_database_client"].assert_called_once_with(
             mock_services["resolve_vector_backend_config"].return_value
@@ -86,7 +80,6 @@ class TestMainApplication:
             settings=settings,
             db_client=mock_services["create_database_client"].return_value,
             redis_client=mock_services["create_async_redis_client"].return_value,
-            sync_redis_client=mock_services["create_redis_client"].return_value,
         )
         mock_services["container"].startup.assert_awaited_once()
 
@@ -105,13 +98,12 @@ class TestMainApplication:
         mock_services["close_async_redis_client"].assert_awaited_once_with(
             mock_services["create_async_redis_client"].return_value
         )
-        mock_services["close_redis_client"].assert_called_once_with(mock_services["create_redis_client"].return_value)
         assert not hasattr(test_app.state, "container")
         assert isinstance(get_cancellation_manager(), InMemoryRunCancellationManager)
 
-    async def test_partial_startup_closes_first_redis_client(self, mock_services) -> None:
-        mock_services["create_redis_client"].side_effect = RuntimeError("sync Redis startup failed")
-        with pytest.raises(RuntimeError, match="sync Redis startup failed"):
+    async def test_vector_configuration_failure_closes_redis_client(self, mock_services) -> None:
+        mock_services["resolve_vector_backend_config"].side_effect = RuntimeError("vector configuration failed")
+        with pytest.raises(RuntimeError, match="vector configuration failed"):
             async with lifespan(FastAPI()):
                 pytest.fail("startup should have failed")
 
@@ -145,7 +137,6 @@ class TestMainApplication:
         async with lifespan(test_app):
             pass
 
-        mock_services["close_redis_client"].assert_called_once_with(mock_services["create_redis_client"].return_value)
         mock_services["create_database_client"].return_value.close.assert_called_once()
         mock_services["close_mongodb"].assert_awaited_once()
 
@@ -158,7 +149,6 @@ class TestMainApplication:
             async with lifespan(test_app):
                 pass
 
-        mock_services["close_redis_client"].assert_called_once_with(mock_services["create_redis_client"].return_value)
         mock_services["create_database_client"].return_value.close.assert_called_once()
         mock_services["close_mongodb"].assert_awaited_once()
 
@@ -175,7 +165,6 @@ class TestMainApplication:
         mock_services["close_async_redis_client"].assert_awaited_once_with(
             mock_services["create_async_redis_client"].return_value
         )
-        mock_services["close_redis_client"].assert_called_once_with(mock_services["create_redis_client"].return_value)
         mock_services["create_database_client"].return_value.close.assert_called_once()
         mock_services["close_mongodb"].assert_awaited_once()
         assert not hasattr(test_app.state, "container")
@@ -193,7 +182,6 @@ class TestMainApplication:
         mock_services["close_async_redis_client"].assert_awaited_once_with(
             mock_services["create_async_redis_client"].return_value
         )
-        mock_services["close_redis_client"].assert_called_once_with(mock_services["create_redis_client"].return_value)
         mock_services["create_database_client"].return_value.close.assert_called_once()
         mock_services["close_mongodb"].assert_awaited_once()
 

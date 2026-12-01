@@ -40,12 +40,7 @@ from registry.core.config import Settings
 from registry.core.vector_backend import resolve_vector_backend_config
 from registry.services.vector_orphan_sweeper import VectorOrphanSweeper
 from registry_pkgs.database.mongodb import close_mongodb, init_mongodb
-from registry_pkgs.database.redis_client import (
-    close_async_redis_client,
-    close_redis_client,
-    create_async_redis_client,
-    create_redis_client,
-)
+from registry_pkgs.database.redis_client import close_async_redis_client, create_async_redis_client
 from registry_pkgs.models.a2a_agent import A2AAgent
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.vector.adapters.factory import VectorStoreFactory
@@ -399,15 +394,11 @@ async def run() -> int:
         if args.verify != "durable":
             redis_client = await create_async_redis_client(settings.redis_config)
             resources.push_async_callback(close_async_redis_client, redis_client)
-            sync_redis_client = create_redis_client(settings.redis_config)
-            resources.callback(close_redis_client, sync_redis_client)
             config = await resolve_vector_backend_config(settings)
             await asyncio.to_thread(VectorStoreFactory._create_embedding(config).embed_query, "preflight")
             db_client = create_database_client(config)
             resources.callback(db_client.close)
-            container = RegistryContainer(
-                settings=settings, db_client=db_client, redis_client=redis_client, sync_redis_client=sync_redis_client
-            )
+            container = RegistryContainer(settings=settings, db_client=db_client, redis_client=redis_client)
             resources.push_async_callback(container.shutdown)
             if not await _open_write_gate(container):
                 print("✗ Aborting: an embedding-model reindex is in progress.")
