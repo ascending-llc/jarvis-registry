@@ -1,45 +1,106 @@
-"""Unit tests for atomic Redis OAuth flow consumption."""
+"""Redis-backed OAuth flow persistence and atomic callback consumption."""
 
-from unittest.mock import ANY, Mock
+import asyncio
+from math import ceil
+from time import monotonic
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fakeredis import FakeAsyncRedis
+from redis.exceptions import ConnectionError as RedisConnectionError
 
+from registry_pkgs.oauth.errors import OAuthFlowStorageError
 from registry_pkgs.oauth.redis_flow_storage import RedisFlowStorage
-from registry_pkgs.oauth.schemas import OAuthFlow
+from registry_pkgs.oauth.schemas import OAuthFlow, OAuthFlowStatus
+
+pytestmark = pytest.mark.asyncio
 
 
-def test_consume_flow_reads_and_deletes_in_one_transaction() -> None:
-    redis = Mock()
-    redis.eval.return_value = ["flow_id", "flow-1"]
-    storage = RedisFlowStorage(redis, redis_key_prefix="jarvis-registry")
-    expected_flow = Mock(spec=OAuthFlow)
-    storage._deserialize_flow = Mock(return_value=expected_flow)
+@pytest.fixture
+def storage(redis_client: FakeAsyncRedis) -> RedisFlowStorage:
+    return RedisFlowStorage(redis_client, redis_key_prefix="test")
 
-    result = storage.consume_flow("flow-1", "expected-state")
 
-    assert result is expected_flow
-    redis.eval.assert_called_once_with(
-        ANY,
-        1,
-        storage._make_key("flow-1"),
-        "expected-state",
-        "pending",
+@pytest.fixture
+def flow() -> OAuthFlow:
+    return OAuthFlow(
+        flow_id="flow-1",
+        server_id="server-1",
+        server_name="",
+        user_id="user-1",
+        code_verifier="verifier",
+        state="state",
     )
-    storage._deserialize_flow.assert_called_once_with({"flow_id": "flow-1"})
 
 
-def test_consume_flow_returns_none_when_another_request_consumed_it_first() -> None:
-    redis = Mock()
-    redis.eval.return_value = []
-    storage = RedisFlowStorage(redis, redis_key_prefix="jarvis-registry")
+async def test_save_sets_hash_and_expiry_in_one_transaction(
+    storage: RedisFlowStorage, redis_client: FakeAsyncRedis, flow: OAuthFlow
+) -> None:
+    key = "test:oauth_flow:flow:flow-1"
+    ttl = 120
+    started = monotonic()
+    with patch.object(redis_client, "pipeline", wraps=redis_client.pipeline) as pipeline:
+        saved = await storage.save_flow(flow, ttl)
 
-    assert storage.consume_flow("flow-1", "expected-state") is None
+    assert saved
+    pipeline.assert_called_once_with(transaction=True)
+    assert await redis_client.hget(key, "state") == flow.state
+    remaining = await redis_client.ttl(key)
+    assert ttl - ceil(monotonic() - started) <= remaining <= ttl
+    assert await storage.get_flow(flow.flow_id) == flow
 
 
-def test_consume_flow_propagates_transaction_failure() -> None:
-    redis = Mock()
-    redis.eval.side_effect = RuntimeError("Redis unavailable")
-    storage = RedisFlowStorage(redis, redis_key_prefix="jarvis-registry")
+async def test_concurrent_callbacks_consume_a_pending_flow_once(storage: RedisFlowStorage, flow: OAuthFlow) -> None:
+    await storage.save_flow(flow)
+    results = await asyncio.gather(
+        storage.consume_flow(flow.flow_id, flow.state),
+        storage.consume_flow(flow.flow_id, flow.state),
+    )
 
-    with pytest.raises(RuntimeError, match="Redis unavailable"):
-        storage.consume_flow("flow-1", "expected-state")
+    assert results.count(flow) == 1
+    assert results.count(None) == 1
+    assert await storage.get_flow(flow.flow_id) is None
+
+
+async def test_completed_flow_is_not_consumed_even_with_matching_state(
+    storage: RedisFlowStorage, flow: OAuthFlow
+) -> None:
+    flow.status = OAuthFlowStatus.COMPLETED
+    await storage.save_flow(flow)
+    consumed = await storage.consume_flow(flow.flow_id, flow.state)
+
+    assert consumed is None
+    assert await storage.get_flow(flow.flow_id) == flow
+
+
+async def test_batch_read_isolates_bad_records(
+    storage: RedisFlowStorage, redis_client: FakeAsyncRedis, flow: OAuthFlow
+) -> None:
+    await storage.save_flow(flow)
+    await redis_client.hset("test:oauth_flow:flow:invalid", mapping={"flow_id": "invalid"})
+
+    with patch.object(redis_client, "pipeline", wraps=redis_client.pipeline) as pipeline:
+        results = await storage.get_flows([flow.flow_id, "missing", "invalid"])
+
+    pipeline.assert_called_once_with(transaction=False)
+    assert results[flow.flow_id] == flow
+    assert results["missing"] is None
+    assert isinstance(results["invalid"], OAuthFlowStorageError)
+
+
+async def test_consume_maps_redis_failure(
+    storage: RedisFlowStorage, redis_client: FakeAsyncRedis, flow: OAuthFlow
+) -> None:
+    with (
+        patch.object(redis_client, "eval", AsyncMock(side_effect=RedisConnectionError)),
+        pytest.raises(OAuthFlowStorageError, match="storage unavailable"),
+    ):
+        await storage.consume_flow(flow.flow_id, flow.state)
+
+
+async def test_batch_read_maps_redis_failure(storage: RedisFlowStorage, redis_client: FakeAsyncRedis) -> None:
+    with (
+        patch.object(type(redis_client.pipeline()), "execute", side_effect=RedisConnectionError),
+        pytest.raises(OAuthFlowStorageError, match="storage unavailable"),
+    ):
+        await storage.get_flows(["flow-1"])

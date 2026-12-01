@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import uuid
 from contextlib import AsyncExitStack
@@ -7,7 +6,7 @@ from typing import Any
 
 import httpx2
 from beanie import PydanticObjectId
-from redis import Redis
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -46,7 +45,6 @@ logger = logging.getLogger(__name__)
 ENSURE_STATE_MAX_ATTEMPTS = 3
 # Concurrent token writes tolerated by one login-callback commit before the login fails.
 LOGIN_TOKEN_COMMIT_MAX_ATTEMPTS = 3
-_REFRESH_IO_CONCURRENCY = 8
 
 INVALID_CLIENT_ERROR = "invalid_client"
 
@@ -121,7 +119,6 @@ class MCPOAuthService:
         self._registry_app_name = registry_app_name
         self._base_redirect_url = base_redirect_url
         self._encryption_key = encryption_key
-        self._refresh_io_limit = asyncio.Semaphore(_REFRESH_IO_CONCURRENCY)
         self._lock_redis_client = redis_client
         if redis_client is None:
             raise RuntimeError("MCPOAuthService requires Redis")
@@ -523,7 +520,6 @@ class MCPOAuthService:
             user_id=user_id,
             server_id=server_id,
             wait_for_result=wait_for_result,
-            io_limit=self._refresh_io_limit,
         )
 
     # ------------------------------------------------------------------

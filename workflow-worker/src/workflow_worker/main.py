@@ -1,17 +1,18 @@
 import asyncio
 import logging
 import signal
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
-from typing import Any
 from uuid import uuid4
 
 from agno.run.cancel import set_cancellation_manager
+from redis.asyncio import Redis
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.structured_logging import configure_structured_logging
 from registry_pkgs.database.leased_job import interruptible_sleep
 from registry_pkgs.database.mongodb import MongoDB, close_mongodb, init_mongodb
-from registry_pkgs.database.redis_client import close_redis_client, create_redis_client
+from registry_pkgs.database.redis_client import close_async_redis_client, create_async_redis_client
 from registry_pkgs.federation.azure_foundry_client_cache import AzureFoundryClientCache
 from registry_pkgs.oauth.flow_state_manager import FlowStateManager
 from registry_pkgs.oauth.headers import HeaderBuildConfig
@@ -109,7 +110,7 @@ async def _wait_for_claim_capacity(
 
 async def _build_runner(
     directive_queue: DirectiveQueue,
-    redis_client: Any,
+    redis_client: Redis,
     http_client: a2a_http.AsyncClient,
     azure_client_cache: AzureFoundryClientCache,
     azure_model_credential: AzureModelCredential,
@@ -132,7 +133,7 @@ async def _build_runner(
     )
 
 
-async def _build_mcp_headers_provider(redis_client: Any) -> McpHeadersProvider:
+async def _build_mcp_headers_provider(redis_client: Redis) -> McpHeadersProvider:
     """Build the non-interactive MCP OAuth headers provider for scheduled runs."""
     user_service = UserService()
     token_service = TokenService(user_service=user_service, encryption_key=settings.encryption_key)
@@ -277,49 +278,50 @@ async def main() -> None:
     _initialize_telemetry()
     logger.info("Starting workflow worker")
 
-    await init_mongodb(settings.mongo_config)
-    schedule_repository = WorkflowScheduleRepository(MongoDB.get_database())
-    redis_client = create_redis_client(settings.redis_config)
-    # DirectiveQueue: in-process (per-run asyncio.Queue) fast path for control signals
-    # (pause/resume/cancel). The cross-replica channel is the WorkflowRun.pending_directive field in
-    # Mongo, which the executor wrapper falls back to reading when the in-process queue is empty.
-    directive_queue = DirectiveQueue()
-    # Global cancellation manager: runner checks for cancel directives during execution
-    set_cancellation_manager(MongoBackedCancellationManager(directive_queue=directive_queue))
-    # One owner id per worker process: stamped onto every WorkflowRun this pod leases, so the reaper
-    # can tell this pod's runs from another's and its runs are never seen as unowned orphans.
-    lease_owner = f"workflow-worker-{uuid4()}"
+    async with AsyncExitStack() as resources:
+        resources.callback(_shutdown_telemetry_safe)
+        if MongoDB.client is None:
+            resources.push_async_callback(close_mongodb)
+        await init_mongodb(settings.mongo_config)
+        schedule_repository = WorkflowScheduleRepository(MongoDB.get_database())
+        redis_client = await create_async_redis_client(settings.redis_config)
+        resources.push_async_callback(close_async_redis_client, redis_client)
 
-    # read=None: workflow runs can be long-lived (LLM inference, external API calls)
-    http_client = a2a_http.AsyncClient(timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0))
-    azure_client_cache = AzureFoundryClientCache(encryption_key=settings.encryption_key)
-    azure_model_credential = AzureModelCredential()
-    runner = await _build_runner(
-        directive_queue,
-        redis_client,
-        http_client,
-        azure_client_cache,
-        azure_model_credential,
-    )
+        # DirectiveQueue: in-process (per-run asyncio.Queue) fast path for control signals
+        # (pause/resume/cancel). The cross-replica channel is the WorkflowRun.pending_directive field in
+        # Mongo, which the executor wrapper falls back to reading when the in-process queue is empty.
+        directive_queue = DirectiveQueue()
+        # Global cancellation manager: runner checks for cancel directives during execution
+        set_cancellation_manager(MongoBackedCancellationManager(directive_queue=directive_queue))
+        # One owner id per worker process: stamped onto every WorkflowRun this pod leases, so the reaper
+        # can tell this pod's runs from another's and its runs are never seen as unowned orphans.
+        lease_owner = f"workflow-worker-{uuid4()}"
 
-    # -- Register OS signals for graceful shutdown --
-    # get_running_loop: obtain the event loop created by asyncio.run()
-    # add_signal_handler: on SIGTERM (Docker/K8s stop) or SIGINT (Ctrl+C),
-    # set stop_event so the main loop exits and drains all in-flight tasks
-    loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop_event.set)
+        azure_model_credential = AzureModelCredential()
+        resources.callback(azure_model_credential.close)
+        azure_client_cache = AzureFoundryClientCache(encryption_key=settings.encryption_key)
+        resources.push_async_callback(azure_client_cache.close)
+        # read=None: workflow runs can be long-lived (LLM inference, external API calls)
+        http_client = a2a_http.AsyncClient(timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0))
+        resources.push_async_callback(http_client.aclose)
+        runner = await _build_runner(
+            directive_queue,
+            redis_client,
+            http_client,
+            azure_client_cache,
+            azure_model_credential,
+        )
 
-    try:
+        # -- Register OS signals for graceful shutdown --
+        # get_running_loop: obtain the event loop created by asyncio.run()
+        # add_signal_handler: on SIGTERM (Docker/K8s stop) or SIGINT (Ctrl+C),
+        # set stop_event so the main loop exits and drains all in-flight tasks
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop_event.set)
+
         await _run_scheduler_loop(stop_event, runner, schedule_repository, lease_owner)
-    finally:
-        await http_client.aclose()
-        await azure_client_cache.close()
-        azure_model_credential.close()
-        close_redis_client(redis_client)
-        await close_mongodb()
-        _shutdown_telemetry_safe()
 
 
 if __name__ == "__main__":

@@ -20,7 +20,13 @@ def test_handle_task_done_removes_and_observes_completed_task() -> None:
 
 
 @pytest.mark.asyncio
-async def test_main_initializes_and_closes_shared_resources(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "runner_error", [None, RuntimeError, asyncio.CancelledError], ids=["success", "startup-error", "cancelled"]
+)
+async def test_main_initializes_and_closes_shared_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    runner_error: type[BaseException] | None,
+) -> None:
     mock_settings = SimpleNamespace(
         mongo_config=object(),
         redis_config=object(),
@@ -39,7 +45,8 @@ async def test_main_initializes_and_closes_shared_resources(monkeypatch: pytest.
     init_mongodb = AsyncMock()
     run_scheduler_loop = AsyncMock()
     close_mongodb = AsyncMock()
-    close_redis_client = MagicMock()
+    create_redis = AsyncMock(return_value=redis_client)
+    close_redis = AsyncMock()
     initialize_telemetry = MagicMock()
     shutdown_telemetry_safe = MagicMock()
 
@@ -49,33 +56,67 @@ async def test_main_initializes_and_closes_shared_resources(monkeypatch: pytest.
     monkeypatch.setattr(main, "init_mongodb", init_mongodb)
     monkeypatch.setattr(main.MongoDB, "get_database", object)
     monkeypatch.setattr(main, "WorkflowScheduleRepository", lambda _database: repository)
-    monkeypatch.setattr(main, "create_redis_client", lambda _config: redis_client)
+    monkeypatch.setattr(main, "create_async_redis_client", create_redis)
     monkeypatch.setattr(main, "DirectiveQueue", lambda: directive_queue)
     monkeypatch.setattr(main, "MongoBackedCancellationManager", lambda **_kwargs: cancellation_manager)
     monkeypatch.setattr(main, "set_cancellation_manager", MagicMock())
     monkeypatch.setattr(main.a2a_http, "AsyncClient", lambda **_kwargs: http_client)
     monkeypatch.setattr(main, "AzureFoundryClientCache", lambda **_kwargs: azure_client_cache)
     monkeypatch.setattr(main, "AzureModelCredential", lambda: azure_model_credential)
-    monkeypatch.setattr(main, "_build_runner", AsyncMock(return_value=runner))
+    build_runner = AsyncMock(return_value=runner, side_effect=runner_error)
+    monkeypatch.setattr(main, "_build_runner", build_runner)
     monkeypatch.setattr(main.asyncio, "get_running_loop", lambda: loop)
     monkeypatch.setattr(main, "_run_scheduler_loop", run_scheduler_loop)
-    monkeypatch.setattr(main, "close_redis_client", close_redis_client)
+    monkeypatch.setattr(main, "close_async_redis_client", close_redis)
     monkeypatch.setattr(main, "close_mongodb", close_mongodb)
 
-    await main.main()
+    if runner_error is None:
+        await main.main()
+        run_scheduler_loop.assert_awaited_once()
+        assert run_scheduler_loop.await_args.args[1] is runner
+        assert run_scheduler_loop.await_args.args[2] is repository
+        assert loop.add_signal_handler.call_count == 2
+    else:
+        with pytest.raises(runner_error):
+            await main.main()
+        run_scheduler_loop.assert_not_awaited()
 
     init_mongodb.assert_awaited_once_with(mock_settings.mongo_config)
-    run_scheduler_loop.assert_awaited_once()
-    assert run_scheduler_loop.await_args.args[1] is runner
-    assert run_scheduler_loop.await_args.args[2] is repository
-    assert loop.add_signal_handler.call_count == 2
+    create_redis.assert_awaited_once_with(mock_settings.redis_config)
+    build_runner.assert_awaited_once_with(
+        directive_queue, redis_client, http_client, azure_client_cache, azure_model_credential
+    )
     http_client.aclose.assert_awaited_once_with()
     azure_client_cache.close.assert_awaited_once_with()
     azure_model_credential.close.assert_called_once_with()
-    close_redis_client.assert_called_once_with(redis_client)
+    close_redis.assert_awaited_once_with(redis_client)
     close_mongodb.assert_awaited_once_with()
     initialize_telemetry.assert_called_once_with()
     shutdown_telemetry_safe.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owns_mongodb", [True, False])
+async def test_cancelled_redis_startup_only_closes_owned_mongodb(
+    monkeypatch: pytest.MonkeyPatch, owns_mongodb: bool
+) -> None:
+    monkeypatch.setattr(main, "_initialize_telemetry", MagicMock())
+    monkeypatch.setattr(main, "_shutdown_telemetry_safe", MagicMock())
+    monkeypatch.setattr(main.MongoDB, "client", None if owns_mongodb else object())
+    monkeypatch.setattr(main.MongoDB, "get_database", object)
+    monkeypatch.setattr(main, "init_mongodb", AsyncMock())
+    monkeypatch.setattr(main, "WorkflowScheduleRepository", MagicMock())
+    monkeypatch.setattr(main, "create_async_redis_client", AsyncMock(side_effect=asyncio.CancelledError))
+    close_mongo = AsyncMock()
+    close_redis = AsyncMock()
+    monkeypatch.setattr(main, "close_mongodb", close_mongo)
+    monkeypatch.setattr(main, "close_async_redis_client", close_redis)
+
+    with pytest.raises(asyncio.CancelledError):
+        await main.main()
+
+    assert close_mongo.await_count == int(owns_mongodb)
+    close_redis.assert_not_awaited()
 
 
 def test_initialize_telemetry_is_best_effort_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,8 +184,8 @@ def test_shutdown_telemetry_safe_never_raises(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.asyncio
-async def test_main_shuts_down_telemetry_after_scheduler_drains(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Telemetry shutdown must run only after the scheduler loop (which drains in-flight runs) returns."""
+async def test_main_closes_redis_and_telemetry_after_scheduler_drains(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Redis and telemetry shutdown must run only after the scheduler loop (which drains in-flight runs) returns."""
     call_order: list[str] = []
     mock_settings = SimpleNamespace(
         mongo_config=object(),
@@ -162,7 +203,7 @@ async def test_main_shuts_down_telemetry_after_scheduler_drains(monkeypatch: pyt
     monkeypatch.setattr(main, "init_mongodb", AsyncMock())
     monkeypatch.setattr(main.MongoDB, "get_database", object)
     monkeypatch.setattr(main, "WorkflowScheduleRepository", lambda _database: object())
-    monkeypatch.setattr(main, "create_redis_client", lambda _config: object())
+    monkeypatch.setattr(main, "create_async_redis_client", AsyncMock(return_value=object()))
     monkeypatch.setattr(main, "DirectiveQueue", object)
     monkeypatch.setattr(main, "MongoBackedCancellationManager", lambda **_kwargs: object())
     monkeypatch.setattr(main, "set_cancellation_manager", MagicMock())
@@ -176,12 +217,14 @@ async def test_main_shuts_down_telemetry_after_scheduler_drains(monkeypatch: pyt
     monkeypatch.setattr(main, "_build_runner", AsyncMock(return_value=object()))
     monkeypatch.setattr(main.asyncio, "get_running_loop", lambda: SimpleNamespace(add_signal_handler=MagicMock()))
     monkeypatch.setattr(main, "_run_scheduler_loop", scheduler_loop)
-    monkeypatch.setattr(main, "close_redis_client", MagicMock())
+    monkeypatch.setattr(
+        main, "close_async_redis_client", AsyncMock(side_effect=lambda _client: call_order.append("redis"))
+    )
     monkeypatch.setattr(main, "close_mongodb", AsyncMock())
 
     await main.main()
 
-    assert call_order == ["scheduler", "shutdown"]
+    assert call_order == ["scheduler", "redis", "shutdown"]
 
 
 @pytest.mark.asyncio

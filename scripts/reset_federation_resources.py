@@ -35,12 +35,7 @@ from registry.container import RegistryContainer
 from registry.core.config import Settings
 from registry.core.vector_backend import resolve_vector_backend_config
 from registry_pkgs.database.mongodb import close_mongodb, init_mongodb
-from registry_pkgs.database.redis_client import (
-    close_async_redis_client,
-    close_redis_client,
-    create_async_redis_client,
-    create_redis_client,
-)
+from registry_pkgs.database.redis_client import close_async_redis_client, create_async_redis_client
 from registry_pkgs.models import A2AAgent, ExtendedMCPServer, RegistryAclEntry
 from registry_pkgs.models.extended_access_role import RegistryResourceType
 from registry_pkgs.models.federation import Federation
@@ -315,15 +310,12 @@ async def run(argv: list[str] | None = None) -> int:
         if not opts.skip_vector:
             redis_client = await create_async_redis_client(settings.redis_config)
             resources.push_async_callback(close_async_redis_client, redis_client)
-            sync_redis_client = create_redis_client(settings.redis_config)
-            resources.callback(close_redis_client, sync_redis_client)
             db_client = create_database_client(await resolve_vector_backend_config(settings))
             resources.callback(db_client.close)
             container = RegistryContainer(
                 settings=settings,
                 db_client=db_client,
                 redis_client=redis_client,
-                sync_redis_client=sync_redis_client,
             )
             resources.push_async_callback(container.shutdown)
             print(f"Vector DB connected (store={settings.vector_store_type}, provider={settings.embedding_provider}).")

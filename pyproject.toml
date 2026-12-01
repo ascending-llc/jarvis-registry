@@ -97,7 +97,7 @@ select = [
   "C4",  # flake8-comprehensions
   "UP",  # pyupgrade
   "SIM", # flake8-simplify
-  "TID251", # ban classic httpx outside explicit compatibility boundaries
+  "TID251", # enforce the async Redis and HTTP client conventions
 ]
 ignore = [
   "E501",   # line too long (handled by formatter)
@@ -112,13 +112,23 @@ ignore = [
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "httpx".msg = "Use httpx2. Classic httpx is only for clients handed to a2a-sdk: import registry_pkgs.core.a2a_http (AS-2014)."
+"redis.Redis".msg = "Use the redis.asyncio client from registry_pkgs.database.redis_client and await it."
+"redis.StrictRedis".msg = "Use the redis.asyncio client from registry_pkgs.database.redis_client and await it."
+"redis.from_url".msg = "Use the redis.asyncio client from registry_pkgs.database.redis_client and await it."
+"redis.ConnectionPool".msg = "Use redis.asyncio.BlockingConnectionPool via registry_pkgs.database.redis_client."
+"redis.BlockingConnectionPool".msg = "Use redis.asyncio.BlockingConnectionPool via registry_pkgs.database.redis_client."
+"redis.client".msg = "Use redis.asyncio.client."
+"redis.connection".msg = "Use redis.asyncio.connection."
+"redis.sentinel".msg = "Use redis.asyncio.sentinel."
+"redis.cluster".msg = "Use redis.asyncio.cluster."
 
 [tool.ruff.lint.isort]
 # Each value must be the import name of one of our own packages in this workspace.
 known-first-party = ["registry_pkgs", "auth_utils", "registry", "auth_server", "workflow_worker"]
 
 [tool.ruff.lint.per-file-ignores]
-"registry-pkgs/src/registry_pkgs/core/a2a_http.py" = ["TID251"]
+# Standalone synchronous E2E probe that runs outside an event loop.
+"scripts/verify_mcpgw_stateless_e2e.py" = ["TID251"]
 # Import order matters some files. Exclude them from automatic import sorting.
 "registry-pkgs/src/registry_pkgs/vector/__init__.py" = ["I001"]
 # Scripts load .env / set env vars before importing app modules that read settings at import time.

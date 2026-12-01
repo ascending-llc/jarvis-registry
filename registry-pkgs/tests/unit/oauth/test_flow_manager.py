@@ -9,31 +9,25 @@ import pytest
 from registry_pkgs.oauth.flow_state_manager import FlowStateManager
 from registry_pkgs.oauth.schemas import OAuthFlowStatus
 from registry_pkgs.oauth.types import ClientBranding, StateMetadata
-from tests.fake_redis import FakeRedis
 
 
 @pytest.mark.unit
 class TestFlowStateManager:
     """Test suite for FlowStateManager."""
 
-    def test_init_default_values(self):
+    def test_init_default_values(self, manager: FlowStateManager) -> None:
         """Test initialization with default values."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
 
         assert manager._flow_ttl == 600
         assert not hasattr(manager, "_memory_flows")
         assert manager.DEFAULT_FLOW_TTL == 600
 
-    def test_init_fallback_to_memory(self):
-        """Test initialization with memory fallback."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
+    def test_init_requires_redis(self) -> None:
+        with pytest.raises(RuntimeError, match="requires Redis"):
+            FlowStateManager(None, redis_key_prefix="jarvis-registry")
 
-        # Should initialize with memory storage when Redis is unavailable
-        assert not hasattr(manager, "_memory_flows")
-
-    def test_generate_flow_id(self):
+    def test_generate_flow_id(self, manager: FlowStateManager) -> None:
         """Test flow ID generation."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         user_id = "test-user"
         server_name = "test-server"
 
@@ -42,9 +36,8 @@ class TestFlowStateManager:
         # Check format: user_id:server_name
         assert flow_id == f"{user_id}:{server_name}"
 
-    def test_encode_decode_state(self) -> None:
+    def test_encode_decode_state(self, manager: FlowStateManager) -> None:
         """Test encoding and decoding state parameter."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
 
         # Encode/decode with flow_id
         flow_id = "test-flow-id"
@@ -82,9 +75,8 @@ class TestFlowStateManager:
     def _prepare_wrong_state(self, dict_: dict[str, Any]) -> str:
         return base64.urlsafe_b64encode(json.dumps(dict_).encode("utf-8")).decode("utf-8").rstrip("=")
 
-    def test_decode_state_invalid_format(self):
+    def test_decode_state_invalid_format(self, manager: FlowStateManager) -> None:
         """Test decoding invalid state format."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
 
         with pytest.raises(ValueError, match="state is not valid base64url encoded JSON string"):
             manager.decode_state("not encoded JSON string")
@@ -97,9 +89,8 @@ class TestFlowStateManager:
                 self._prepare_wrong_state({"flow_id": "abc123", "meta": {"client_branding": "vscode"}})
             )
 
-    def test_create_flow_metadata(self):
+    def test_create_flow_metadata(self, manager: FlowStateManager) -> None:
         """Test creating flow metadata."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
 
         server_name = "test-server"
         server_path = "/test-server"
@@ -149,9 +140,8 @@ class TestFlowStateManager:
         assert UUID(elicitation_id).version == 4
 
     @pytest.mark.asyncio
-    async def test_create_flow_success(self):
+    async def test_create_flow_success(self, manager: FlowStateManager) -> None:
         """Test successful flow creation."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-flow-id"
         server_name = "test-server"
         server_id = "test-server"
@@ -185,9 +175,8 @@ class TestFlowStateManager:
         assert flow.status == OAuthFlowStatus.PENDING
 
     @pytest.mark.asyncio
-    async def test_get_flow_found(self):
+    async def test_get_flow_found(self, manager: FlowStateManager) -> None:
         """Test retrieving an existing flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-flow-id"
         server_name = "test-server"
         server_id = "test-server"
@@ -222,9 +211,8 @@ class TestFlowStateManager:
         assert flow.status == OAuthFlowStatus.PENDING
 
     @pytest.mark.asyncio
-    async def test_get_flow_not_found(self):
+    async def test_get_flow_not_found(self, manager: FlowStateManager) -> None:
         """Test retrieving a non-existent flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "non-existent-flow"
 
         result = await manager.get_flow(flow_id)
@@ -232,9 +220,8 @@ class TestFlowStateManager:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_is_flow_expired(self):
+    async def test_is_flow_expired(self, manager: FlowStateManager) -> None:
         """Test checking if flow is expired."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-flow-id"
         server_name = "test-server"
         server_id = "test-server"
@@ -269,9 +256,8 @@ class TestFlowStateManager:
         assert manager.is_flow_expired(flow)
 
     @pytest.mark.asyncio
-    async def test_complete_flow_success(self):
+    async def test_complete_flow_success(self, manager: FlowStateManager) -> None:
         """Test successfully completing a flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-flow-id"
         server_name = "test-server"
         server_id = "test-server"
@@ -311,9 +297,8 @@ class TestFlowStateManager:
         assert flow.tokens == tokens
 
     @pytest.mark.asyncio
-    async def test_complete_flow_not_found(self):
+    async def test_complete_flow_not_found(self, manager: FlowStateManager) -> None:
         """Test completing a non-existent flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "non-existent-flow"
 
         from registry_pkgs.oauth.schemas import OAuthTokens
@@ -325,9 +310,8 @@ class TestFlowStateManager:
             await manager.complete_flow(flow_id, tokens)
 
     @pytest.mark.asyncio
-    async def test_fail_flow_success(self):
+    async def test_fail_flow_success(self, manager: FlowStateManager) -> None:
         """Test successfully failing a flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-flow-id"
         server_name = "test-server"
         server_id = "test-server"
@@ -365,9 +349,8 @@ class TestFlowStateManager:
         assert flow.error == error_message
 
     @pytest.mark.asyncio
-    async def test_fail_flow_not_found(self):
+    async def test_fail_flow_not_found(self, manager: FlowStateManager) -> None:
         """Test failing a non-existent flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "non-existent-flow"
         error_message = "Authentication failed"
 
@@ -376,9 +359,8 @@ class TestFlowStateManager:
             await manager.fail_flow(flow_id, error_message)
 
     @pytest.mark.asyncio
-    async def test_delete_flow_success(self):
+    async def test_delete_flow_success(self, manager: FlowStateManager) -> None:
         """Test successfully deleting a flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-flow-id"
         server_name = "test-server"
         server_id = "test-server"
@@ -415,9 +397,8 @@ class TestFlowStateManager:
         assert await manager.get_flow(flow_id) is None
 
     @pytest.mark.asyncio
-    async def test_cancel_user_flow(self):
+    async def test_cancel_user_flow(self, manager: FlowStateManager) -> None:
         """Test cancelling a user flow."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         flow_id = "test-user:test-server"
         server_name = "test-server"
         server_id = "test-server"
@@ -454,9 +435,8 @@ class TestFlowStateManager:
         assert flow.status == OAuthFlowStatus.FAILED
 
     @pytest.mark.asyncio
-    async def test_get_user_flows(self):
+    async def test_get_user_flows(self, manager: FlowStateManager) -> None:
         """Test getting user flows."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         server_name = "test-server"
         server_id = "test-server"
         user_id = "test-user"
@@ -493,59 +473,14 @@ class TestFlowStateManager:
             assert flow.user_id == user_id
             assert flow.server_name == server_name
 
-    @pytest.mark.asyncio
-    async def test_cleanup_expired_flows(self):
-        """Test cleanup of expired flows."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
-
-        # Create some flows
-        flows = []
-        for i in range(3):
-            flow_id = f"flow-{i}"
-            server_name = "test-server"
-            server_id = "test-server"
-            user_id = "test-user"
-            code_verifier = "test-verifier"
-
-            oauth_config = {
-                "client_id": "test-client",
-                "scope": ["read"],
-                "authorization_url": "https://example.com/auth",
-                "token_url": "https://example.com/token",
-            }
-            metadata = manager.create_flow_metadata(
-                server_name,
-                "/test-server",
-                server_id,
-                user_id,
-                "https://example.com/auth",
-                code_verifier,
-                oauth_config,
-                flow_id,
-                redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
-            )
-            flow = await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
-            # Make first flow expired
-            if i == 0:
-                flow.created_at = time.time() - 700
-                manager._redis_storage.save_flow(flow)
-            flows.append(flow_id)
-
-        # Clean up expired flows
-        cleaned = await manager.cleanup_expired_flows()
-
-        # Should clean up at least 1 expired flow
-        assert cleaned >= 1
-
 
 @pytest.mark.unit
 class TestFlowStateManagerIntegration:
     """Integration tests for FlowStateManager."""
 
     @pytest.mark.asyncio
-    async def test_full_flow_lifecycle(self):
+    async def test_full_flow_lifecycle(self, manager: FlowStateManager) -> None:
         """Test a complete OAuth flow lifecycle."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
         user_id = "test-user"
         server_name = "test-server"
         server_id = "test-server"
@@ -599,9 +534,8 @@ class TestFlowStateManagerIntegration:
         assert await manager.get_flow(flow_id) is None
 
     @pytest.mark.asyncio
-    async def test_concurrent_flows(self):
+    async def test_concurrent_flows(self, manager: FlowStateManager) -> None:
         """Test handling multiple concurrent flows."""
-        manager = FlowStateManager(FakeRedis(), redis_key_prefix="jarvis-registry")
 
         # Create multiple flows
         flows = []

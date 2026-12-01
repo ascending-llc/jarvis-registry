@@ -13,12 +13,7 @@ from fastapi import FastAPI
 
 from registry_pkgs.core.structured_logging import configure_structured_logging
 from registry_pkgs.database.mongodb import MongoDB, close_mongodb, init_mongodb
-from registry_pkgs.database.redis_client import (
-    close_async_redis_client,
-    close_redis_client,
-    create_async_redis_client,
-    create_redis_client,
-)
+from registry_pkgs.database.redis_client import close_async_redis_client, create_async_redis_client
 from registry_pkgs.telemetry import setup_metrics, setup_tracing, shutdown_telemetry
 from registry_pkgs.telemetry.workflow_metrics import initialize_workflow_metrics
 from registry_pkgs.vector.client import create_database_client
@@ -33,8 +28,7 @@ from .mcpgw import create_gateway_mcp_app
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
-    from redis import Redis
-    from redis.asyncio import Redis as AsyncRedis
+    from redis.asyncio import Redis
 
     from registry_pkgs.vector.client import DatabaseClient
 
@@ -64,8 +58,7 @@ class _RuntimeResources:
     """Resources acquired by this lifespan, including when startup only partly succeeds."""
 
     owns_mongodb: bool = False
-    redis_client: AsyncRedis | None = None
-    sync_redis_client: Redis | None = None
+    redis_client: Redis | None = None
     db_client: DatabaseClient | None = None
     container: RegistryContainer | None = None
 
@@ -109,7 +102,6 @@ async def _startup_container(app: FastAPI, resources: _RuntimeResources) -> None
 
     logger.info("Initializing Redis connection")
     resources.redis_client = await create_async_redis_client(settings.redis_config)
-    resources.sync_redis_client = create_redis_client(settings.redis_config)
 
     logger.info("Initializing vector database client")
     backend_config = await resolve_vector_backend_config(settings)
@@ -119,7 +111,6 @@ async def _startup_container(app: FastAPI, resources: _RuntimeResources) -> None
         settings=settings,
         db_client=resources.db_client,
         redis_client=resources.redis_client,
-        sync_redis_client=resources.sync_redis_client,
     )
     _install_agno_cancellation_manager(container.directive_queue)
     resources.container = container
@@ -167,8 +158,6 @@ async def _shutdown_container(app: FastAPI, resources: _RuntimeResources) -> Non
             cleanup.push_async_callback(close_mongodb)
         if resources.db_client is not None:
             cleanup.callback(resources.db_client.close)
-        if resources.sync_redis_client is not None:
-            cleanup.callback(close_redis_client, resources.sync_redis_client)
         if resources.redis_client is not None:
             cleanup.push_async_callback(close_async_redis_client, resources.redis_client)
 

@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     # Core dependencies
+    "anyio>=4.5.0",
     "httpx2>=2.16.0,<3",
     "authlib>=1.8.0",
     "pydantic>=2.11.3",

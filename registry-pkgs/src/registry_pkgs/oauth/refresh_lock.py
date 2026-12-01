@@ -1,4 +1,4 @@
-"""Redis-only refresh leases. Commands run off the event loop, with finite budgets.
+"""Redis-only refresh leases. Each command has a finite budget (`REFRESH_COMMAND_SECONDS`).
 
 A lease coordinates IdP calls; conditional Mongo transactions protect token commits.
 It cannot undo a request already processed by an external IdP after lease loss.
@@ -7,11 +7,12 @@ It cannot undo a request already processed by an external IdP after lease loss.
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
-from redis import Redis
+import anyio
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from .errors import OAuthCoordinationError
@@ -42,26 +43,16 @@ def refresh_lock_key(key_prefix: str, user_id: str, server_id: str) -> str:
 
 
 class RefreshLease:
-    def __init__(self, redis_client: Redis, key: str, io_limit: asyncio.Semaphore | None = None) -> None:
-        self._io_limit = io_limit or asyncio.Semaphore(1)
+    def __init__(self, redis_client: Redis, key: str) -> None:
         self.redis = redis_client
         self.key = key
         self.owner = uuid.uuid4().hex
         self.lost = False
-        self._commands: set[asyncio.Task[Any]] = set()
 
-    async def _execute(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        async with self._io_limit:
-            return await asyncio.to_thread(fn, *args, **kwargs)
-
-    async def command(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        task = asyncio.create_task(self._execute(fn, *args, **kwargs))
-        self._commands.add(task)
+    async def command[T](self, fn: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any) -> T:
         try:
             async with asyncio.timeout(REFRESH_COMMAND_SECONDS):
-                result = await asyncio.shield(task)
-            self._commands.discard(task)
-            return result
+                return await fn(*args, **kwargs)
         except (RedisError, TimeoutError) as exc:
             self.lost = True
             raise OAuthCoordinationError("OAuth coordination unavailable; retry") from exc
@@ -82,18 +73,22 @@ class RefreshLease:
             self.lost = True
 
     async def release(self) -> None:
-        # A cancelled/timed-out SET in a thread may still acquire later. Drain it
-        # before compare-and-delete; socket timeouts bound the underlying calls.
-        if self._commands:
-            await asyncio.gather(*self._commands, return_exceptions=True)
-            self._commands.clear()
         try:
             await self.command(self.redis.eval, _RELEASE_SCRIPT, 1, self.key, self.owner)
         except OAuthCoordinationError:
             logger.warning("OAuth refresh lock release failed; lease expiry will clean up")
-        if self._commands:
-            await asyncio.gather(*self._commands, return_exceptions=True)
-            self._commands.clear()
+
+
+async def _finish_lease(lease: RefreshLease, heartbeat: asyncio.Task[None] | None) -> None:
+    """Stop renewals and release our lease even if the request is being cancelled."""
+    with anyio.CancelScope(shield=True):
+        try:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
+        finally:
+            await lease.release()
 
 
 @asynccontextmanager
@@ -104,11 +99,10 @@ async def refresh_lock(
     user_id: str,
     server_id: str,
     wait_for_result: bool = False,
-    io_limit: asyncio.Semaphore | None = None,
 ) -> AsyncIterator[RefreshLease | None]:
     if redis_client is None:
         raise OAuthCoordinationError("OAuth refresh requires Redis")
-    lease = RefreshLease(redis_client, refresh_lock_key(key_prefix, user_id, server_id), io_limit)
+    lease = RefreshLease(redis_client, refresh_lock_key(key_prefix, user_id, server_id))
     heartbeat: asyncio.Task[None] | None = None
     try:
         try:
@@ -136,13 +130,6 @@ async def refresh_lock(
         # the heartbeat keeps the lease meanwhile, and ensure_owned() guards the commit.
         yield lease
     finally:
-        if heartbeat is not None:
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
-        cleanup = asyncio.create_task(lease.release())
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            await cleanup
-            raise
+        # Joining the shielded child lets cleanup finish before caller cancellation propagates.
+        async with anyio.create_task_group() as cleanup:
+            cleanup.start_soon(_finish_lease, lease, heartbeat)
