@@ -142,6 +142,45 @@ jobs:
           echo "Resolved ALB hostname: ${alb_hostname}"
           ./deploy/scripts/smoke-test.sh "https://${E2E_DOMAIN}" --connect-to "$alb_hostname"
 
+      # The destroy job deletes the cluster right after a failure, so capture cluster state here.
+      # Output goes to the step log only (not an artifact), so the masks registered above still apply.
+      - name: Dump cluster diagnostics on failure
+        if: failure()
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -uo pipefail
+          cluster_name="e2e-${GITHUB_RUN_ID}"
+          if ! aws eks describe-cluster --name "$cluster_name" --region "$AWS_REGION" >/dev/null 2>&1; then
+            echo "Cluster ${cluster_name} does not exist; nothing to dump."
+            exit 0
+          fi
+          aws eks update-kubeconfig --name "$cluster_name" --region "$AWS_REGION" >/dev/null
+
+          section() {
+            echo "::group::$1"
+            shift
+            "$@" 2>&1
+            echo "::endgroup::"
+          }
+
+          section "Nodes" kubectl get nodes -o wide
+          for ns in jarvis-registry external-secrets; do
+            section "[${ns}] Resources" kubectl get all,pvc,ingress -n "$ns" -o wide
+            section "[${ns}] Events" kubectl get events -n "$ns" --sort-by=.lastTimestamp
+            section "[${ns}] Pod descriptions" kubectl describe pods -n "$ns"
+          done
+          section "[jarvis-registry] SecretStore / ExternalSecret" \
+            kubectl describe secretstore,externalsecret -n jarvis-registry
+          section "[jarvis-registry] Ingress" kubectl describe ingress -n jarvis-registry
+
+          mapfile -t pods < <(kubectl get pods -n jarvis-registry -o name 2>/dev/null)
+          for pod in "${pods[@]}"; do
+            section "Logs ${pod}" kubectl logs -n jarvis-registry "$pod" --all-containers --prefix --tail=300
+            section "Previous logs ${pod}" kubectl logs -n jarvis-registry "$pod" --all-containers --prefix --tail=300 --previous
+          done
+          exit 0
+
   destroy:
     name: "E2E Quickstart Destroy & Verify Clean"
     needs: [resolve-ref, apply]
