@@ -24,6 +24,7 @@ __all__ = [
     "shutdown_telemetry",
     "LATENCY_BUCKETS",
     "WORKFLOW_LATENCY_BUCKETS",
+    "SSE_STREAM_BUCKETS",
     "track_duration",
     "create_timed_context",
     "get_trace_environment",
@@ -40,6 +41,12 @@ LATENCY_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2
 # Histogram names use ``workflow_*`` prefix (without ``duration``) to avoid
 # double-matching by the ``*duration*`` View below.
 WORKFLOW_LATENCY_BUCKETS = [0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 150.0, 200.0, 300.0]
+
+# Wider buckets for how long the direct proxy's SSE streams stay open: a tool call's answer takes
+# seconds, the GET event stream minutes to hours. The proxy's read timeouts (60s on a POST, 300s
+# on a GET) are boundaries too: a stream whose server stopped sending ends just past one. The
+# instrument is named without ``duration`` for the same reason as the workflow histograms.
+SSE_STREAM_BUCKETS = [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0]
 
 # OTel semantic-convention resource attribute key. Declared as a literal to avoid
 # pulling in the optional `opentelemetry-semconv` dependency.
@@ -159,6 +166,30 @@ def _build_resource(service_name: str, telemetry_config: TelemetryConfig) -> Res
     return Resource.create(attributes=attributes)
 
 
+def _metric_views() -> list[View]:
+    """Bucket boundaries per histogram.
+
+    The SDK applies every view whose pattern matches an instrument, so an instrument with its own
+    buckets must not also match a broader pattern.
+    """
+    return [
+        View(
+            instrument_type=Histogram,
+            instrument_name="workflow_*",
+            aggregation=ExplicitBucketHistogramAggregation(boundaries=WORKFLOW_LATENCY_BUCKETS),
+        ),
+        View(
+            instrument_type=Histogram,
+            instrument_name="mcp_proxy_sse_stream_seconds",
+            aggregation=ExplicitBucketHistogramAggregation(boundaries=SSE_STREAM_BUCKETS),
+        ),
+        View(
+            instrument_name="*duration*",
+            aggregation=ExplicitBucketHistogramAggregation(boundaries=LATENCY_BUCKETS),
+        ),
+    ]
+
+
 def setup_metrics(
     service_name: str,
     telemetry_config: TelemetryConfig,
@@ -210,20 +241,9 @@ def setup_metrics(
                     except Exception as e:
                         logger.warning(f"OTLP metrics setup failed: {e}")
 
-                views = [
-                    View(
-                        instrument_type=Histogram,
-                        instrument_name="workflow_*",
-                        aggregation=ExplicitBucketHistogramAggregation(boundaries=WORKFLOW_LATENCY_BUCKETS),
-                    ),
-                    View(
-                        instrument_name="*duration*",
-                        aggregation=ExplicitBucketHistogramAggregation(boundaries=LATENCY_BUCKETS),
-                    ),
-                ]
                 # Always set meter provider with views so that histogram
                 # bucket boundaries are applied regardless of reader config.
-                provider = MeterProvider(resource=resource, metric_readers=readers, views=views)
+                provider = MeterProvider(resource=resource, metric_readers=readers, views=_metric_views())
                 metrics.set_meter_provider(provider)
                 if readers:
                     logger.info(f"Metrics initialized with {len(readers)} reader(s)")
