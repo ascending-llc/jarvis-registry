@@ -166,6 +166,7 @@ nav:
       - Measure AI Agent ROI: explore-agentic/playbooks/ai-agent-roi.md
   - Changelog:
     - Overview: changelog/index.md
+    - asc0.5.23: changelog/asc0.5.23.md
     - asc0.5.22: changelog/asc0.5.22.md
     - asc0.5.21: changelog/asc0.5.21.md
     - asc0.5.20: changelog/asc0.5.20.md
