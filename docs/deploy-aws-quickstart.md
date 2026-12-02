@@ -98,6 +98,8 @@ Edit `backend.hcl` with the S3 bucket name and region from Step 1, then edit `te
 
 Pass identity-provider settings through `app_secrets` (marked `ephemeral` and `sensitive` so values never enter Terraform plan or state). Use either an untracked, gitignored `secrets.auto.tfvars` file or the `TF_VAR_app_secrets` environment variable.
 
+`app_secrets` is read only on the first apply: the module seeds the Secrets Manager secret once, so later edits to `app_secrets` (or to `TF_VAR_APP_SECRETS` in CI) have no effect. Remove `secrets.auto.tfvars` after the first successful apply, and change values afterwards as described in [Changing Secrets Later](#changing-secrets-later).
+
 **Entra ID example (`secrets.auto.tfvars`):**
 
 ```hcl
@@ -213,14 +215,14 @@ jobs:
       # Reach the ALB directly, so the smoke test also passes on the first apply,
       # before your DNS record points at the ALB:
       smoke_test_connect_to: ingress
-    # Inherit environment secrets (AWS_ROLE_ARN and TF_VAR_APP_SECRETS)
+    # Inherit environment secrets (AWS_ROLE_ARN, plus TF_VAR_APP_SECRETS on the first apply only)
     # resolved inside the called job's `environment: production` scope:
     secrets: inherit
 ```
 
 ### GitHub Environment & AWS OIDC Deploy Role
 
-1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` and `TF_VAR_APP_SECRETS` as **environment secrets**. `TF_VAR_APP_SECRETS` holds the same identity-provider map as Step 3, written as a JSON object (for example `{"AUTH_PROVIDER":"entra","ENTRA_TENANT_ID":"..."}`). The `quickstart` root always seeds its secret and its `app_secrets` variable has no default, so **every** run (plan, apply, and scheduled drift checks) needs it; without it the plan fails with `No value for required variable`. Only a root that sets `seed_secret = false` (such as `existing-cluster` adopting an existing secret) can omit it. Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
+1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` and `TF_VAR_APP_SECRETS` as **environment secrets**. `TF_VAR_APP_SECRETS` holds the same identity-provider map as Step 3, written as a JSON object (for example `{"AUTH_PROVIDER":"entra","ENTRA_TENANT_ID":"..."}`). Add `TF_VAR_APP_SECRETS` before the first apply and delete it from the Environment once that apply succeeds; from then on the Environment holds only `AWS_ROLE_ARN`, and application secrets are changed in Secrets Manager (see [Changing Secrets Later](#changing-secrets-later)). A root that sets `seed_secret = false` (such as `existing-cluster` adopting an existing secret) never needs it. `TF_VAR_APP_SECRETS` is an Environment **secret** rather than a `workflow_dispatch` input, even though it is used only once, because secrets are encrypted at rest, masked in logs and scoped to the Environment's protection rules, whereas dispatch inputs are stored in plain text in the run's event payload and shown in the run UI. Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
 2. Customize your private repository's OIDC `sub` claim so it includes `job_workflow_ref` (AWS IAM only evaluates `aud` and `sub` for GitHub OIDC—custom JWT claims like `job_workflow_ref` must be embedded in `sub`):
 
 ```bash
@@ -310,6 +312,12 @@ terraform destroy
 
 ## Changing Secrets Later
 
-After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline). Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
+After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline), in the secret named by `terraform output -raw secret_name` (`<name>/registry-env` unless `existing-cluster` overrides `secret_name`). No `terraform apply` is needed: `app_secrets` and `TF_VAR_APP_SECRETS` are not read after the first apply. Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
 
-External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInterval` (default `1h`, or trigger an immediate sync by annotating the `ExternalSecret`), and the bundled **Reloader** automatically performs a rolling restart of Registry workloads whenever `registry-env` changes.
+External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInterval` (default `1h`), and the bundled **Reloader** automatically performs a rolling restart of Registry workloads whenever `registry-env` changes. To sync immediately:
+
+```bash
+kubectl -n <namespace> annotate externalsecret registry-env force-sync=$(date +%s) --overwrite
+```
+
+**If the first apply ran without `app_secrets`:** the plan succeeds (Terraform cannot tell a first apply from a later one), but the backend and auth-server pods crash-loop on startup validation because the identity-provider keys are missing, and the apply times out after `helm_timeout_seconds` (default `1200`). To recover, add the identity-provider keys from [Step 3](#3-supply-identity-provider-settings) to that secret (`terraform output -raw secret_name`) and force a sync as above, then re-run the apply.
