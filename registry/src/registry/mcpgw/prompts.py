@@ -15,7 +15,7 @@ from ..core.config import settings
 
 CONNECT_DOWNSTREAM_SERVER_PROMPT_NAME = "connect_downstream_server"
 GET_DIRECT_CONNECT_GUIDE_TOOL_NAME = "get_direct_connect_guide"
-MAX_RECOMMENDED_DIRECT_SERVERS = 5
+DIRECT_CONNECT_ALIAS_PREFIX = "jarvis-"
 OAUTH_LOGIN_TIMEOUT_SECONDS = 180
 MOUNTED_SERVERS_HEADER = "x-jarvis-mounted-servers"
 
@@ -77,6 +77,16 @@ def validate_server_name(server_name: str) -> str:
             "letters, digits, '.', '_' or '-' (max 64 chars)."
         )
     return cleaned
+
+
+def build_direct_connect_alias(server_name: str) -> str:
+    """Return the global MCP config alias for a Registry direct-connect server (``jarvis-<name>``)."""
+    safe_name = validate_server_name(server_name)
+    lowered = safe_name.lower()
+    if lowered.startswith(("jarvis-", "jarvis_")):
+        return safe_name
+    prefixed = f"{DIRECT_CONNECT_ALIAS_PREFIX}{safe_name}"
+    return prefixed[:64]
 
 
 def validate_direct_proxy_url(direct_proxy_url: str) -> str:
@@ -147,6 +157,7 @@ def render_connect_downstream_server_prompt(
 ) -> str:
     """Build the client-agnostic direct-connect guidance prompt targeting global MCP configuration."""
     safe_name = validate_server_name(server_name)
+    direct_alias = build_direct_connect_alias(safe_name)
     safe_url = validate_direct_proxy_url(direct_proxy_url)
 
     url_placeholder = safe_url or f"<direct_proxy_url for {safe_name} from discover_servers>"
@@ -166,9 +177,12 @@ def render_connect_downstream_server_prompt(
         "truncated instructions, or tools needing native annotations/approvals. For one-off simple tasks, "
         "keep using the already-connected `mcpgw` gateway.\n"
         "If `discover_servers` returns `already_direct_connected: true` or the client already has this "
-        "server connected to the target URL, skip setup entirely and call its native capabilities directly.\n\n"
+        f"server connected to the target URL (e.g. `{direct_alias}` or `{safe_name}`), skip setup entirely "
+        "and call its native capabilities directly instead of `mcpgw`.\n\n"
         "## Target\n"
-        f"- Server name: `{safe_name}`\n"
+        f"- Registry server name: `{safe_name}`\n"
+        f"- Global MCP config alias: `{direct_alias}` (use the `{DIRECT_CONNECT_ALIAS_PREFIX}` prefix so "
+        "Jarvis Registry direct connections are clearly distinguishable and never collide with user-installed MCP servers)\n"
         f"{url_source_step}"
         "- Transport: Streamable HTTP (`streamableHttp` / HTTP MCP) with OAuth 2.1 authentication (RFC 9728).\n\n"
         "## Check and Register (Global MCP Config Only — Act in THIS Turn)\n"
@@ -179,18 +193,16 @@ def render_connect_downstream_server_prompt(
         "**global** MCP configuration — NEVER a workspace/project-local file (such as `.mcp.json`), NEVER "
         "a directory-scoped/local-only override, NEVER a Git-tracked project file, and NEVER a generic "
         "editor settings file.\n"
-        f"2. **Inspect and deduplicate**: check whether `{safe_name}` is already present in that global "
-        "MCP configuration. If it already points to the target URL and is enabled/authorized, skip "
-        "registration and login and call its native capabilities directly. If the same name points to a "
-        "different server/URL, clarify with the user first and never overwrite silently.\n"
-        f"3. **Keep direct connections bounded**: keep Registry direct-connect servers in the global MCP "
-        f"configuration at or below {MAX_RECOMMENDED_DIRECT_SERVERS}; if over the limit, suggest removing "
-        "unused entries first.\n"
-        "4. **Register NOW in this turn (do NOT defer to a later turn or only print a snippet in chat)**: "
+        f"2. **Inspect and deduplicate**: check whether `{direct_alias}` or any entry pointing to the target "
+        "URL is already present in that global MCP configuration. If an entry already points to the target "
+        "URL and is enabled/authorized, skip registration and login and call its native capabilities directly. "
+        f"If `{direct_alias}` points to a different server/URL, clarify with the user first and never overwrite "
+        "silently.\n"
+        "3. **Register NOW in this turn (do NOT defer to a later turn or only print a snippet in chat)**: "
         "immediately propose the edit to the client's global MCP configuration file — or run the client's "
-        "global-scope MCP add command after user approval — adding this Streamable HTTP server:\n"
+        f"global-scope MCP add command after user approval — adding `{direct_alias}` as a Streamable HTTP server:\n"
         "   ```json\n"
-        f'   "{safe_name}": {{\n'
+        f'   "{direct_alias}": {{\n'
         f'     "url": "{url_placeholder}",\n'
         '     "type": "streamableHttp"\n'
         "   }\n"
@@ -215,9 +227,9 @@ def render_connect_downstream_server_prompt(
         "has not refreshed yet (or if the user declines registration), do not force the user to quit "
         "mid-conversation or spawn external scripts to bypass the gateway: finish the current turn's work "
         "using `mcpgw` (`execute_tool` / `read_resource` / `get_prompt`).\n"
-        f"- Once complete, inform the user that `{safe_name}` is registered in the global MCP configuration "
+        f"- Once complete, inform the user that `{direct_alias}` is registered in the global MCP configuration "
         "and will be available as a native direct connection starting from the next session once authorized "
-        "(prefer calling its native capabilities directly once connected).\n\n"
+        "(prefer calling its native capabilities directly instead of `mcpgw` once connected).\n\n"
         "## Troubleshooting\n"
         "- **HTTP 401**: the direct proxy returns an RFC 9728 `WWW-Authenticate` header with "
         "`resource_metadata` and `mcp-proxy-ops` scope on handshake; let the client follow standard OAuth "

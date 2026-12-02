@@ -189,10 +189,12 @@ def get_tools() -> list[tuple[str, Callable]]:
         - tool_name → execute_tool(tool_name, server_id, arguments)
         - resource_uri / resource_uri_template → read_resource(server_id, resource_uri) (RFC 6570)
         - prompt_name → get_prompt(server_id, prompt_name, arguments)
-        - direct_proxy_url (when present): use mcpgw for one-off simple calls; proactively call
-        get_direct_connect_guide (even if unasked) for multi-step/frequent work on the same server,
-        truncated server_instructions, or native tool annotations/approvals (fall back to mcpgw if
-        declined or not hot-reloaded)
+        - direct_proxy_url (when present): if this server is already directly connected in the
+        session (e.g. 'jarvis-<server_name>' or matching native tools), call its native capabilities
+        directly instead of mcpgw or get_direct_connect_guide; otherwise use mcpgw for one-off simple
+        calls, or proactively call get_direct_connect_guide (even if unasked) for multi-step/frequent
+        work on the same server, truncated server_instructions, or native tool annotations/approvals
+        (fall back to mcpgw if declined or not hot-reloaded)
 
         Evaluating results: verify descriptions match intent. If the top result fits, execute via
         mcpgw for one-off calls or guide direct connect first when the criteria above apply. If

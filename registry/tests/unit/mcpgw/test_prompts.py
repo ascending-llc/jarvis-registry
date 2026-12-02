@@ -109,13 +109,13 @@ async def test_connect_downstream_server_prompt_renders_client_agnostic_global_g
     assert isinstance(message.content, TextContent)
     text = message.content.text
     assert proxy_url in text
+    assert '"jarvis-github": {' in text
     assert '"type": "streamableHttp"' in text
     assert "GLOBAL MCP configuration" in text
     assert "MUST be global" in text
     assert "where `mcpgw` is already registered" in text
     assert "skip registration and login" in text
     assert "already_direct_connected: true" in text
-    assert "at or below 5" in text
     assert "180 seconds" in text
     assert "terminate the pending login process cleanly" in text
     assert "resource_metadata" in text
@@ -124,6 +124,13 @@ async def test_connect_downstream_server_prompt_renders_client_agnostic_global_g
     assert "codex mcp add" not in text
     assert "claude mcp add" not in text
     assert "list_tools.py" not in text
+
+
+def test_build_direct_connect_alias_adds_prefix_once() -> None:
+    assert gateway_prompts.build_direct_connect_alias("servereverything-test") == "jarvis-servereverything-test"
+    assert gateway_prompts.build_direct_connect_alias("jarvis-github") == "jarvis-github"
+    assert gateway_prompts.build_direct_connect_alias("jarvis_jira") == "jarvis_jira"
+    assert len(gateway_prompts.build_direct_connect_alias("a" * 64)) == 64
 
 
 @pytest.mark.asyncio
