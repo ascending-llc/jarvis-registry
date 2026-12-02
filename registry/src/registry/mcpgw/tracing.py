@@ -17,8 +17,11 @@ from mcp.types import (
     BlobResourceContents,
     CallToolResult,
     EmbeddedResource,
+    GetPromptResult,
     ImageContent,
     InputRequiredResult,
+    PromptMessage,
+    ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
@@ -63,8 +66,11 @@ _TRACE_MODEL_FIELDS: dict[type[BaseModel], tuple[str, ...]] = {
     FilePart: ("kind", "file"),
     FileWithBytes: ("name", "mime_type"),
     FileWithUri: ("name", "mime_type", "uri"),
+    GetPromptResult: ("description", "messages"),
     ImageContent: ("type", "mime_type", "annotations"),
     InputRequiredResult: ("result_type",),
+    PromptMessage: ("role", "content"),
+    ReadResourceResult: ("contents",),
     ResourceLink: ("type", "name", "title", "uri", "description", "mime_type", "size", "annotations"),
     TextContent: ("type", "text", "annotations"),
     TextPart: ("kind", "text"),
@@ -238,12 +244,17 @@ def _set_serialized_attribute(
             logger.warning("Failed to record trace attribute error event for %s", key, exc_info=True)
 
 
-def _record_result(span: Span, result: CallToolResult | InputRequiredResult) -> ExecutionOutcome:
+def _record_result(
+    span: Span,
+    result: CallToolResult | InputRequiredResult | ReadResourceResult | GetPromptResult,
+) -> ExecutionOutcome:
     _set_serialized_attribute(span, "langfuse.observation.output", result)
     # A URL elicitation delivered as an input_required tool result is neither a success nor an error: the
     # call is paused awaiting the client's retry. Record it as not successful without an ERROR span status.
     if isinstance(result, InputRequiredResult):
         return ExecutionOutcome.INPUT_REQUIRED
+    if isinstance(result, (ReadResourceResult, GetPromptResult)):
+        return ExecutionOutcome.SUCCESS
     success = result.is_error is not True
     if success:
         return ExecutionOutcome.SUCCESS

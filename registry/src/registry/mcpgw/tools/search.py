@@ -12,6 +12,8 @@ from registry_pkgs.models.enums import A2AEntityType, MCPEntityType
 from ...auth.dependencies import UserContextDict
 from ...services.search.service import SearchRequest
 from ..core.types import McpAppContext
+from ..native_primitives import summarize_server_instructions
+from ..prompts import build_direct_proxy_url, is_server_already_mounted, parse_mounted_servers_header
 from ..tracing import DiscoveryKind, trace_discovery
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,68 @@ def _empty_discovery_result(
     )
 
 
+async def _load_server_instructions_summaries(
+    ctx: Context[McpAppContext],
+    results: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Fetch bounded serverInstructions summaries once per unique server_id in results."""
+    server_service = getattr(ctx.request_context.lifespan_context, "server_service", None)
+    get_by_id = getattr(server_service, "get_server_by_id", None)
+    if not callable(get_by_id):
+        return {}
+
+    unique_ids = {
+        item["server_id"]
+        for item in results
+        if isinstance(item, dict) and isinstance(item.get("server_id"), str) and item["server_id"]
+    }
+    summaries: dict[str, str] = {}
+    for server_id in unique_ids:
+        try:
+            server = await get_by_id(server_id)
+        except Exception:
+            logger.debug("Skipping instructions summary lookup for server_id=%s", server_id, exc_info=True)
+            continue
+        config = getattr(server, "config", None)
+        if isinstance(config, dict):
+            summary = summarize_server_instructions(config.get("serverInstructions"))
+            if summary:
+                summaries[server_id] = summary
+    return summaries
+
+
+async def _attach_direct_proxy_urls(
+    ctx: Context[McpAppContext],
+    results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach direct proxy URLs (or already-mounted flags) and bounded serverInstructions summaries."""
+    request = ctx.request_context.request
+    user_context: UserContextDict = request.state.user  # type: ignore[union-attr]
+    user_id = user_context.get("user_id")
+    mounted = parse_mounted_servers_header(getattr(request, "headers", None))
+    instructions_map = await _load_server_instructions_summaries(ctx, results)
+
+    enriched: list[dict[str, Any]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            enriched.append(item)
+            continue
+        updates: dict[str, Any] = {}
+        server_id = item.get("server_id")
+        if isinstance(server_id, str) and server_id in instructions_map:
+            updates["server_instructions"] = instructions_map[server_id]
+
+        if is_server_already_mounted(item, mounted):
+            updates["already_direct_connected"] = True
+        else:
+            direct_url = build_direct_proxy_url(user_id, item.get("path"))
+            if direct_url is not None:
+                updates["direct_proxy_url"] = direct_url
+
+        enriched.append({**item, **updates} if updates else item)
+    return enriched
+
+
 # ============================================================================
 # Tool Factory
 # ============================================================================
@@ -115,35 +179,31 @@ def get_tools() -> list[tuple[str, Callable]]:
         """Discover MCP tools, resources, and prompts for a requested capability.
 
         Before claiming a needed external operation is unavailable, search here when permitted.
-        Ordinary text-only work does not require discovery.
+        Skip for text-only work. Use for atomic, stateless operations (fetching data, running code,
+        querying APIs, sending messages).
 
-        Use this when the user needs an ATOMIC, stateless operation that completes in a single
-        step: fetching data, running code, sending a message, querying an API, etc.
+        Result fields:
+        - entity_type: 'tool' | 'resource' | 'prompt'; relevance_score: ranking signal only
+        - description: server/entity summary, params and tags (primary matching signal)
+        - server_id (required for execution), server_name, input_schema (construct arguments)
+        - tool_name → execute_tool(tool_name, server_id, arguments)
+        - resource_uri / resource_uri_template → read_resource(server_id, resource_uri) (RFC 6570)
+        - prompt_name → get_prompt(server_id, prompt_name, arguments)
+        - direct_proxy_url (when present): use mcpgw for one-off simple calls; proactively call
+        get_direct_connect_guide (even if unasked) for multi-step/frequent work on the same server,
+        truncated server_instructions, or native tool annotations/approvals (fall back to mcpgw if
+        declined or not hot-reloaded)
 
-        Each result contains:
-        - entity_type: 'tool' | 'resource' | 'prompt'
-        - relevance_score: ranking signal only — verify the description, not the score
-        - description: server name/description, entity name, parameters and tags; the primary matching signal
-        - server_id: required for all execution calls; server_name: display and search context
-        - tool_name (entity_type='tool') → execute_tool(tool_name, server_id, arguments)
-        - input_schema (entity_type='tool'): use it to construct arguments; may be None if omitted
-        - resource_uri or resource_uri_template (entity_type='resource') → read_resource(server_id, resource_uri); expand templates using RFC 6570 first
-        - prompt_name (entity_type='prompt') → get_prompt(server_id, prompt_name, arguments)
-
-        Evaluating results: read each result's description to confirm it matches the
-        user's intent. If the top result fits, execute it. If multiple results plausibly
-        fit, ask the user to clarify. For matches from different providers, ask which provider
-        the user wants, then retry with that provider's name in the query.
-        If none fit, refine the query or call with
-        query='' top_n=20 to survey up to 20 accessible capabilities — then group by server_name
-        and retry with that server name in the query to get exact identifiers.
-        If it is unclear whether the task needs a tool or an agent, also use discover_agents.
-        Scores from the two discovery tools are not comparable; judge descriptions instead
-        of applying numeric thresholds. Avoid repeating identical searches."""
+        Evaluating results: verify descriptions match intent. If the top result fits, execute via
+        mcpgw for one-off calls or guide direct connect first when the criteria above apply. If
+        multiple results or different providers plausibly fit, ask the user to clarify, then retry
+        with that provider's name. If none fit, refine or survey with query='' top_n=20, then group
+        by server_name and retry. If tool vs agent is unclear, also try discover_agents (scores are
+        not comparable). Avoid identical searches."""
         # Annotated metadata preserves the list output schema while allowing a guided empty result.
         results = await _run_search(ctx, query, top_n, "hybrid", type_list, "mcp")
         if results:
-            return results
+            return await _attach_direct_proxy_urls(ctx, results)
         return _empty_discovery_result(
             "discover_agents",
             query=query,

@@ -75,6 +75,7 @@ from ...services.generated_token_policy import is_consent_exempt
 from ...utils.mcp_headers import build_authenticated_headers
 from ...utils.otel_metrics import record_server_request
 from ..core.types import McpAppContext
+from ..native_primitives import decode_gateway_resource_uri, rewrite_tool_result_resource_links
 from ..tracing import trace_server_operation
 from .types import forwardable_meta, get_meta_field
 from .utils import (
@@ -537,16 +538,29 @@ async def _execute_server_operation(
         #    error results bypass renderers, which expect operation-specific native result fields.
         if isinstance(result, CallToolResult):
             # Downstream tool results keep their content and non-reserved _meta; reserved keys describe the
-            # downstream connection, not this gateway response.
-            rendered = result
-            if result.meta and len(meta := forwardable_meta(result.meta)) != len(result.meta):
-                rendered = result.model_copy(update={"meta": meta or None})
-        elif isinstance(operation, ResourceRead) and isinstance(result, ReadResourceResult) and render is not None:
-            # 6a. Overloads enforce the operation/renderer pairing at the call site; the union
-            #     implementation needs an explicit narrowing for the corresponding callback.
-            rendered = cast(ResourceResultRenderer, render)(result, server)
-        elif isinstance(operation, PromptGet) and isinstance(result, GetPromptResult) and render is not None:
-            rendered = cast(PromptResultRenderer, render)(result, server)
+            # downstream connection, not this gateway response. Rewrite ResourceLink URIs into gateway
+            # namespace so clients can resolve them via native mcpgw resources/read.
+            rendered = rewrite_tool_result_resource_links(result, str(server.id))
+            if rendered.meta and len(meta := forwardable_meta(rendered.meta)) != len(rendered.meta):
+                rendered = rendered.model_copy(update={"meta": meta or None})
+        elif isinstance(operation, ResourceRead) and isinstance(result, ReadResourceResult):
+            if render is not None:
+                rendered = cast(ResourceResultRenderer, render)(result, server)
+            else:
+                native_res = result
+                if native_res.meta and len(meta := forwardable_meta(native_res.meta)) != len(native_res.meta):
+                    native_res = native_res.model_copy(update={"meta": meta or None})
+                metrics_ctx.set_success(True)
+                return native_res
+        elif isinstance(operation, PromptGet) and isinstance(result, GetPromptResult):
+            if render is not None:
+                rendered = cast(PromptResultRenderer, render)(result, server)
+            else:
+                native_prompt = result
+                if native_prompt.meta and len(meta := forwardable_meta(native_prompt.meta)) != len(native_prompt.meta):
+                    native_prompt = native_prompt.model_copy(update={"meta": meta or None})
+                metrics_ctx.set_success(True)
+                return native_prompt
         else:
             raise TypeError("Downstream result requires a matching operation and renderer")
         metrics_ctx.set_success(not rendered.is_error)
@@ -672,9 +686,22 @@ async def read_resource_impl(
     ctx: Context[McpAppContext], server_id: str, resource_uri: str
 ) -> CallToolResult | InputRequiredResult:
     """Read a downstream resource through the shared authorization and execution pipeline."""
+    decoded = decode_gateway_resource_uri(resource_uri)
+    if decoded is not None and decoded[0] == server_id:
+        resource_uri = decoded[1]
     async with ResourceAccessMetricsContext() as metrics_ctx:
         return await _execute_server_operation(
             ctx, ResourceRead(resource_uri), server_id, metrics_ctx=metrics_ctx, render=_render_resource_result
+        )
+
+
+async def execute_native_resource_read_impl(
+    ctx: Context[McpAppContext], server_id: str, resource_uri: str
+) -> ReadResourceResult | CallToolResult | InputRequiredResult:
+    """Read a downstream resource for native mcpgw resources/read, preserving ReadResourceResult verbatim."""
+    async with ResourceAccessMetricsContext() as metrics_ctx:
+        return await _execute_server_operation(
+            ctx, ResourceRead(resource_uri), server_id, metrics_ctx=metrics_ctx, render=None
         )
 
 
@@ -689,6 +716,20 @@ async def get_prompt_impl(
             server_id,
             metrics_ctx=metrics_ctx,
             render=partial(_render_prompt_result, prompt_name=prompt_name),
+        )
+
+
+async def execute_native_prompt_get_impl(
+    ctx: Context[McpAppContext], server_id: str, prompt_name: str, arguments: dict[str, str] | None
+) -> GetPromptResult | CallToolResult | InputRequiredResult:
+    """Retrieve a downstream prompt for native mcpgw prompts/get, preserving GetPromptResult roles verbatim."""
+    async with PromptGetMetricsContext(prompt_name=prompt_name) as metrics_ctx:
+        return await _execute_server_operation(
+            ctx,
+            PromptGet(prompt_name, arguments),
+            server_id,
+            metrics_ctx=metrics_ctx,
+            render=None,
         )
 
 
@@ -741,6 +782,8 @@ def get_tools() -> list[tuple[str, Callable]]:
     ) -> CallToolResult | InputRequiredResult:
         """Execute one downstream MCP tool returned by discover_servers.
         Use only a result with entity_type='tool', pairing its exact tool_name and server_id.
+        If the server is already directly connected to the client (already_direct_connected: true),
+        prefer calling its native tool directly.
 
         Discovery already resolved the canonical downstream name for tools/call.params.name.
         Do not translate wrapper/display names, mcpToolName, mcp_tool_name, or casing variants.

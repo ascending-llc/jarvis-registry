@@ -21,6 +21,7 @@ _TOOL_NAMES = (
     "execute_tool",
     "read_resource",
     "get_prompt",
+    "get_direct_connect_guide",
 )
 _MAX_DESCRIPTION_CHARACTERS = 2048
 
@@ -76,15 +77,22 @@ def test_instructions_tell_the_model_to_show_consent_urls() -> None:
     assert "Surface auth errors" not in instructions
 
 
+def test_instructions_distinguish_mcpgw_and_proactive_direct_connect() -> None:
+    instructions = gateway._SYSTEM_INSTRUCTIONS
+
+    assert "one-off calls" in instructions
+    assert "get_direct_connect_guide" in instructions
+
+
 @pytest.mark.asyncio
-async def test_initialize_delivers_instructions_without_prompts() -> None:
+async def test_initialize_delivers_instructions_and_connect_prompt() -> None:
     async with _gateway_session() as client:
         # v2 exposes the negotiated instructions on the client (not title).
         assert client.instructions == gateway._SYSTEM_INSTRUCTIONS
         assert client.instructions
 
         prompts = await client.list_prompts()
-        assert prompts.prompts == []
+        assert [prompt.name for prompt in prompts.prompts] == ["connect_downstream_server"]
 
 
 @pytest.mark.asyncio

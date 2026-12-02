@@ -87,6 +87,7 @@ export async function approveDownstreamConsent(nonce: string): Promise<{ redirec
 export interface ConsentDecisionResponse {
   status: string;
   client_branding: string | null;
+  redirect_url?: string | null;
 }
 
 export async function denyDownstreamConsent(nonce: string): Promise<ConsentDecisionResponse> {

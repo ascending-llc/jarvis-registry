@@ -58,18 +58,25 @@ async def test_run_search_success_returns_results() -> None:
 _PROBE_USER = {"user_id": "user-probe"}
 
 
-def _inject_user(fn):
+def _inject_user(fn, headers: dict[str, str] | None = None):
     @functools.wraps(fn)
     async def inner(*args, **kwargs):
         ctx = next(v for v in (*args, *kwargs.values()) if isinstance(v, Context))
-        ctx.request_context.request = SimpleNamespace(state=SimpleNamespace(user=_PROBE_USER))
+        ctx.request_context.request = SimpleNamespace(
+            state=SimpleNamespace(user=_PROBE_USER),
+            headers=headers or {},
+        )
         return await fn(*args, **kwargs)
 
     return inner
 
 
 async def _call_tool_e2e(
-    tool_name: str, search_entities: AsyncMock, arguments: dict[str, Any] | None = None
+    tool_name: str,
+    search_entities: AsyncMock,
+    arguments: dict[str, Any] | None = None,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> CallToolResult:
     from contextlib import asynccontextmanager
 
@@ -79,7 +86,7 @@ async def _call_tool_e2e(
 
     server = MCPServer("test-mcpgw-search", lifespan=lifespan, subscriptions=False)
     for name, fn in search_tools.get_tools():
-        wrapped = gateway._wrap_tool_error_shape(name, _inject_user(fn))
+        wrapped = gateway._wrap_tool_error_shape(name, _inject_user(fn, headers=headers))
         server.tool(name=name)(wrapped)
 
     async with Client(server, mode="legacy") as client:
@@ -208,3 +215,63 @@ async def test_discover_tool_preserves_nonempty_structured_results(tool_name: st
     assert isinstance(content, TextContent)
     assert json.loads(content.text) == entity
     search_entities.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_discover_servers_attaches_server_authored_direct_proxy_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    from registry.core.config import settings
+
+    monkeypatch.setattr(settings, "registry_url", "https://jarvis-demo.ascendingdc.com/gateway")
+    entity = {"entity_type": "tool", "tool_name": "list_issues", "server_id": "server-1", "path": "/github"}
+    search_entities = AsyncMock(return_value={"results": [entity]})
+
+    result = await _call_tool_e2e("discover_servers", search_entities)
+
+    expected = {
+        **entity,
+        "direct_proxy_url": "https://jarvis-demo.ascendingdc.com/gateway/proxy/server/user-probe/github",
+    }
+    assert result.is_error is False
+    assert result.structured_content == {"result": [expected]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_path", ["https://evil.example/mcp", "/../admin", "/github?x=1"])
+async def test_discover_servers_omits_direct_proxy_url_for_unsafe_path(bad_path: str) -> None:
+    entity = {"entity_type": "tool", "tool_name": "list_issues", "server_id": "server-1", "path": bad_path}
+    search_entities = AsyncMock(return_value={"results": [entity]})
+
+    result = await _call_tool_e2e("discover_servers", search_entities)
+
+    assert result.is_error is False
+    assert result.structured_content == {"result": [entity]}
+    assert "direct_proxy_url" not in result.structured_content["result"][0]
+
+
+@pytest.mark.asyncio
+async def test_discover_servers_skips_direct_proxy_url_when_already_mounted(monkeypatch: pytest.MonkeyPatch) -> None:
+    from registry.core.config import settings
+
+    monkeypatch.setattr(settings, "registry_url", "https://jarvis-demo.ascendingdc.com/gateway")
+    github = {"entity_type": "tool", "tool_name": "list_issues", "server_id": "srv-github", "path": "/github"}
+    jira = {"entity_type": "tool", "tool_name": "get_ticket", "server_id": "srv-jira", "path": "/jira"}
+    slack = {"entity_type": "tool", "tool_name": "post_msg", "server_id": "srv-slack", "path": "/slack"}
+    search_entities = AsyncMock(return_value={"results": [github, jira, slack]})
+
+    result = await _call_tool_e2e(
+        "discover_servers",
+        search_entities,
+        headers={"X-Jarvis-Mounted-Servers": "/github, srv-jira"},
+    )
+
+    assert result.is_error is False
+    items = result.structured_content["result"]
+    assert items[0] == {**github, "already_direct_connected": True}
+    assert "direct_proxy_url" not in items[0]
+    assert items[1] == {**jira, "already_direct_connected": True}
+    assert "direct_proxy_url" not in items[1]
+    assert items[2] == {
+        **slack,
+        "direct_proxy_url": "https://jarvis-demo.ascendingdc.com/gateway/proxy/server/user-probe/slack",
+    }
+    assert "already_direct_connected" not in items[2]

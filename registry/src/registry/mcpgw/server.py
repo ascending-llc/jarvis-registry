@@ -15,7 +15,10 @@ from mcp.types import CallToolResult, TextContent
 from registry_pkgs.core.exceptions import McpGatewayException
 
 from ..core.config import settings
+from . import prompts
 from .core.types import McpAppContext
+from .native_primitives import register_native_primitive_handlers
+from .prompts import register_prompts
 from .tools import agent, search, server
 
 if TYPE_CHECKING:
@@ -24,11 +27,11 @@ if TYPE_CHECKING:
 # Keep critical guidance on the first line for clients that summarize or truncate instructions.
 # Detailed workflows and examples live in docs/features/registry-mcp-discovery.md.
 _SYSTEM_INSTRUCTIONS = """Jarvis Registry provides MCP tools and A2A agents. Before claiming a needed external capability is unavailable, try Registry discovery when permitted.
-Use discover_servers for tools/resources/prompts and discover_agents for delegation; start with concise keywords, top_n=3.
-Ordinary text-only work needs no discovery. Respect user restrictions and required approvals.
-Match descriptions, not scores. Use discovered IDs/names verbatim and follow schemas; never invent identifiers, schemas or missing inputs.
-Errors, denied access and unavailable services are not empty results or proof of no capability. When an error says the user must consent or re-authorize in a browser, show the user its URL verbatim and wait for them to finish before retrying.
-If no match, refine or survey; check both discovery types when unclear. Avoid repeated identical searches; report no match after these fallbacks. Rediscover stale IDs. Limit execution retries to 2 per request, then report the outcome."""
+Use discover_servers for tools/resources/prompts and discover_agents for delegation (concise keywords, top_n=3). Skip discovery for text-only work.
+Match descriptions, not scores. Use discovered IDs/names verbatim and follow schemas; never invent IDs, schemas or inputs.
+Errors/denied access are not proof of no capability. When consent or re-auth in a browser is required, show the user its URL verbatim and wait before retrying.
+If no match, refine or survey; check both discovery types when unclear; avoid identical retries. Rediscover stale IDs; limit execution retries to 2.
+Use mcpgw for one-off calls; for multi-step/frequent servers or native instructions/approvals, call get_direct_connect_guide."""
 
 
 def build_transport_security_settings() -> TransportSecuritySettings:
@@ -102,9 +105,11 @@ def create_mcp_app(*, container_provider: Callable[[], RegistryContainer | None]
 
 
 def create_gateway_mcp_app(*, container_provider: Callable[[], RegistryContainer | None]) -> MCPServer[McpAppContext]:
-    """Create the MCPServer app and register its tools."""
+    """Create the MCPServer app and register its tools, prompts, and native resource/prompt handlers."""
     mcp = create_mcp_app(container_provider=container_provider)
     register_tools(mcp)
+    register_prompts(mcp)
+    register_native_primitive_handlers(mcp)
     return mcp
 
 
@@ -148,7 +153,7 @@ def register_tools(mcp: MCPServer) -> None:
     Args:
         mcp: MCPServer application instance
     """
-    for module in (search, agent, server):
+    for module in (search, agent, server, prompts):
         for tool_name, tool_func in module.get_tools():
             wrapped = _wrap_tool_error_shape(tool_name, tool_func)
             mcp.tool(name=tool_name, description=inspect.cleandoc(tool_func.__doc__ or ""))(wrapped)

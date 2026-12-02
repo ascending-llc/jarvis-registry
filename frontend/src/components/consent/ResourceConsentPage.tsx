@@ -53,6 +53,10 @@ const ResourceConsentPage: React.FC<ResourceConsentPageProps> = ({
     setApproving(true);
     try {
       const result = await approveConsent(nonce);
+      if (result.redirect_url) {
+        window.location.assign(result.redirect_url);
+        return;
+      }
       setClientBranding(result.client_branding);
       setApproved(true);
     } catch (err) {

@@ -11,7 +11,9 @@ from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 from registry_pkgs.core.redirect_uri import build_oauth_error_redirect_url
 from registry_pkgs.core.scopes import get_scope_description
+from registry_pkgs.models.extended_mcp_server import McpAuthMode
 from registry_pkgs.oauth.schemas import ConsentScopeDisplay, DownstreamConsentContext
+from registry_pkgs.oauth.types import ClientBranding, StateMetadata
 
 from ....auth.dependencies import CurrentUser
 from ....constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
@@ -297,12 +299,50 @@ async def get_server_consent_context(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error") from e
 
 
+async def _resolve_downstream_oauth_redirect_url(
+    *,
+    user_id: str,
+    server_path: str,
+    client_branding: str | None,
+    server_service: ServerServiceV1,
+    mcp_service: MCPService,
+) -> str | None:
+    """Return a downstream OAuth authorization URL to chain immediately after server consent, if needed."""
+    try:
+        server = await server_service.get_server_by_path(server_path)
+        if server is None or getattr(server, "mcp_auth_mode", None) != McpAuthMode.OAUTH:
+            return None
+        state_metadata: StateMetadata = {
+            "client_branding": client_branding or ClientBranding.UNRECOGNIZED,
+        }
+        access_token, auth_url, error = await mcp_service.oauth_service.get_valid_access_token(
+            user_id=user_id,
+            server=server,
+            state_metadata=state_metadata,
+            interactive=True,
+        )
+        if access_token or error or not auth_url:
+            return None
+        return auth_url
+    except Exception:
+        logger.warning(
+            "[Server Consent] Failed to chain downstream OAuth redirect for user=%s server=%s",
+            user_id,
+            server_path,
+            exc_info=True,
+        )
+        return None
+
+
 async def _approve_resource_consent(
     resource: Literal[PendingConsentFlow.SERVER, PendingConsentFlow.AGENT],
     nonce: str,
     user_id: str | None,
     pending_store: PendingConsentStore,
     consent_store: ConsentStore,
+    *,
+    server_service: ServerServiceV1 | None = None,
+    mcp_service: MCPService | None = None,
 ) -> dict[str, str | None]:
     try:
         path_field = f"{resource}_path"
@@ -319,7 +359,19 @@ async def _approve_resource_consent(
         ):
             raise HTTPException(status_code=409, detail=_APP_REVOKED_DETAIL)
 
-        return {"status": "ok", "client_branding": _client_branding_from_meta(pending)}
+        client_branding = _client_branding_from_meta(pending)
+        response: dict[str, str | None] = {"status": "ok", "client_branding": client_branding}
+        if resource == PendingConsentFlow.SERVER and server_service is not None and mcp_service is not None:
+            redirect_url = await _resolve_downstream_oauth_redirect_url(
+                user_id=pending["user_id"],
+                server_path=pending[path_field],
+                client_branding=client_branding,
+                server_service=server_service,
+                mcp_service=mcp_service,
+            )
+            if redirect_url:
+                response["redirect_url"] = redirect_url
+        return response
     except HTTPException:
         raise
     except Exception as exc:
@@ -333,6 +385,8 @@ async def approve_server_consent(
     user_context: CurrentUser,
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
+    server_service: ServerServiceV1 = Depends(get_server_service),
+    mcp_service: MCPService = Depends(get_mcp_service),
 ) -> dict[str, str | None]:
     return await _approve_resource_consent(
         PendingConsentFlow.SERVER,
@@ -340,6 +394,8 @@ async def approve_server_consent(
         user_context["user_id"],
         pending_store,
         consent_store,
+        server_service=server_service,
+        mcp_service=mcp_service,
     )
 
 
