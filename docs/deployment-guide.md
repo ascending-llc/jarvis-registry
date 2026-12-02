@@ -214,7 +214,7 @@ Kubernetes service accounts are federated to Azure Managed Identities through th
 
 All secrets must be populated **before** application pods start.
 
-> **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
+> **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state) on the first apply only; afterwards, edit the Secrets Manager JSON directly (External Secrets and Reloader roll it out). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
 
 > **Azure (AKS):** Secrets are stored as **individual secrets** in Azure Key Vault and synced via the chart's `SecretStore` and `ExternalSecret`.
 
@@ -264,7 +264,7 @@ On **Azure**, Terraform modules cover AWS only; Azure installs configure the Hel
 - `chart_version` (lockstep release version; optional `image_tag` override)
 - `domain`, `ingress_class_name`, `certificate_arn` (or `alb_group_name` + `alb_join_existing = true` when sharing an ALB with Jarvis Chat)
 - `create_databases` (`true` for trial built-in DBs; `false` for bring-your-own or shared Jarvis Chat DBs)
-- `seed_secret` (`true` on fresh installs with `app_secrets`; `false` when adopting an existing Secrets Manager secret)
+- `seed_secret` (`true` on fresh installs, with `app_secrets` supplied on the first apply only; `false` when adopting an existing Secrets Manager secret)
 - `monitoring_enabled` and `agentcore_federation_enabled` (optional integrations)
 
 **Azure (AKS Helm chart values):**

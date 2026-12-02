@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-11-30T20:26:25Z
+Last updated: 2026-12-02T06:47:04Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -998,6 +998,8 @@ Edit `backend.hcl` with the S3 bucket name and region from Step 1, then edit `te
 
 Pass identity-provider settings through `app_secrets` (marked `ephemeral` and `sensitive` so values never enter Terraform plan or state). Use either an untracked, gitignored `secrets.auto.tfvars` file or the `TF_VAR_app_secrets` environment variable.
 
+`app_secrets` is read only on the first apply: the module seeds the Secrets Manager secret once, so later edits to `app_secrets` (or to `TF_VAR_APP_SECRETS` in CI) have no effect. Remove `secrets.auto.tfvars` after the first successful apply, and change values afterwards as described in [Changing Secrets Later](#changing-secrets-later).
+
 **Entra ID example (`secrets.auto.tfvars`):**
 
 ```hcl
@@ -1113,14 +1115,14 @@ jobs:
       # Reach the ALB directly, so the smoke test also passes on the first apply,
       # before your DNS record points at the ALB:
       smoke_test_connect_to: ingress
-    # Inherit environment secrets (AWS_ROLE_ARN and TF_VAR_APP_SECRETS)
+    # Inherit environment secrets (AWS_ROLE_ARN, plus TF_VAR_APP_SECRETS on the first apply only)
     # resolved inside the called job's `environment: production` scope:
     secrets: inherit
 ```
 
 ### GitHub Environment & AWS OIDC Deploy Role
 
-1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` and `TF_VAR_APP_SECRETS` as **environment secrets**. `TF_VAR_APP_SECRETS` holds the same identity-provider map as Step 3, written as a JSON object (for example `{"AUTH_PROVIDER":"entra","ENTRA_TENANT_ID":"..."}`). The `quickstart` root always seeds its secret and its `app_secrets` variable has no default, so **every** run (plan, apply, and scheduled drift checks) needs it; without it the plan fails with `No value for required variable`. Only a root that sets `seed_secret = false` (such as `existing-cluster` adopting an existing secret) can omit it. Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
+1. Create a GitHub **Environment** (e.g. `production`) in your private repo, enable **Required reviewers** for production approvals, and add `AWS_ROLE_ARN` and `TF_VAR_APP_SECRETS` as **environment secrets**. `TF_VAR_APP_SECRETS` holds the same identity-provider map as Step 3, written as a JSON object (for example `{"AUTH_PROVIDER":"entra","ENTRA_TENANT_ID":"..."}`). Add `TF_VAR_APP_SECRETS` before the first apply and delete it from the Environment once that apply succeeds; from then on the Environment holds only `AWS_ROLE_ARN`, and application secrets are changed in Secrets Manager (see [Changing Secrets Later](#changing-secrets-later)). A root that sets `seed_secret = false` (such as `existing-cluster` adopting an existing secret) never needs it. `TF_VAR_APP_SECRETS` is an Environment **secret** rather than a `workflow_dispatch` input, even though it is used only once, because secrets are encrypted at rest, masked in logs and scoped to the Environment's protection rules, whereas dispatch inputs are stored in plain text in the run's event payload and shown in the run UI. Using `secrets: inherit` lets the called workflow's `environment` job resolve those environment-scoped secrets by matching name. *(If you prefer explicit mapping such as `aws_role_arn: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}`, store those as **repository secrets**, because a caller job cannot evaluate environment-only secrets.)*
 2. Customize your private repository's OIDC `sub` claim so it includes `job_workflow_ref` (AWS IAM only evaluates `aud` and `sub` for GitHub OIDC—custom JWT claims like `job_workflow_ref` must be embedded in `sub`):
 
 ```bash
@@ -1210,9 +1212,15 @@ terraform destroy
 
 ## Changing Secrets Later
 
-After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline). Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
+After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline), in the secret `<name>/registry-env` (or your `secret_name` override). No `terraform apply` is needed: `app_secrets` and `TF_VAR_APP_SECRETS` are not read after the first apply. Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
 
-External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInterval` (default `1h`, or trigger an immediate sync by annotating the `ExternalSecret`), and the bundled **Reloader** automatically performs a rolling restart of Registry workloads whenever `registry-env` changes.
+External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInterval` (default `1h`), and the bundled **Reloader** automatically performs a rolling restart of Registry workloads whenever `registry-env` changes. To sync immediately:
+
+```bash
+kubectl -n <namespace> annotate externalsecret registry-env force-sync=$(date +%s) --overwrite
+```
+
+**If the first apply ran without `app_secrets`:** the plan succeeds (Terraform cannot tell a first apply from a later one), but the backend and auth-server pods crash-loop on startup validation because the identity-provider keys are missing, and the apply times out after `helm_timeout_seconds` (default `1200`). To recover, add the identity-provider keys from [Step 3](#3-supply-identity-provider-settings) to `<name>/registry-env` and force a sync as above, then re-run the apply.
 
 ---
 
@@ -1527,7 +1535,7 @@ Kubernetes service accounts are federated to Azure Managed Identities through th
 
 All secrets must be populated **before** application pods start.
 
-> **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
+> **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state) on the first apply only; afterwards, edit the Secrets Manager JSON directly (External Secrets and Reloader roll it out). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
 
 > **Azure (AKS):** Secrets are stored as **individual secrets** in Azure Key Vault and synced via the chart's `SecretStore` and `ExternalSecret`.
 
@@ -1577,7 +1585,7 @@ On **Azure**, Terraform modules cover AWS only; Azure installs configure the Hel
 - `chart_version` (lockstep release version; optional `image_tag` override)
 - `domain`, `ingress_class_name`, `certificate_arn` (or `alb_group_name` + `alb_join_existing = true` when sharing an ALB with Jarvis Chat)
 - `create_databases` (`true` for trial built-in DBs; `false` for bring-your-own or shared Jarvis Chat DBs)
-- `seed_secret` (`true` on fresh installs with `app_secrets`; `false` when adopting an existing Secrets Manager secret)
+- `seed_secret` (`true` on fresh installs, with `app_secrets` supplied on the first apply only; `false` when adopting an existing Secrets Manager secret)
 - `monitoring_enabled` and `agentcore_federation_enabled` (optional integrations)
 
 **Azure (AKS Helm chart values):**
@@ -12690,6 +12698,7 @@ Release notes for every version of Jarvis Registry.
 
 | Version | Date | Type | Description |
 | ------- | ---- | ---- | ----------- |
+| [asc0.5.22](asc0.5.22.md) | December 01, 2026 | Release | The asc0.5.22 release of Jarvis Registry |
 | [asc0.5.21](asc0.5.21.md) | November 25, 2026 | Release | The asc0.5.21 release of Jarvis Registry |
 | [asc0.5.20](asc0.5.20.md) | November 19, 2026 | Release | The asc0.5.20 release of Jarvis Registry |
 | [asc0.5.19](asc0.5.19.md) | November 18, 2026 | Release | The asc0.5.19 release of Jarvis Registry |
@@ -12713,6 +12722,45 @@ Release notes for every version of Jarvis Registry.
 | [asc0.5.1](asc0.5.1.md) | July 06, 2026 | Release | The asc0.5.1 release of Jarvis Registry |
 | [asc0.3.1](asc0.3.1.md) | May 26, 2026 | Release | ✨ Features |
 | [asc0.2.12](asc0.2.12.md) | May 13, 2025 | Release | JWT security hardening, AgentCore federation auth, workflow refactor, and docs expansion |
+
+---
+
+# Changelog: asc0.5.22
+
+Published URL: https://jarvisregistry.com/changelog/asc0.5.22/
+Source Markdown: docs/changelog/asc0.5.22.md
+
+---
+title: "🚀 Jarvis Registry asc0.5.22"
+description: "The asc0.5.22 release of Jarvis Registry"
+date: 2026-12-01
+tags:
+  - Release
+---
+
+[← Back to changelog](index.md)
+
+# 🚀 Jarvis Registry asc0.5.22
+
+_December 01, 2026_ · [asc0.5.22 on GitHub](https://github.com/ascending-llc/jarvis-registry/releases/tag/asc0.5.22)
+
+---
+
+### 🔧 Refactoring & Performance
+
+- Moves Redis access for OAuth flow storage, token refresh locks and consent stores to the async Redis client, and bans the remaining synchronous Redis entry points in lint rules. (#714)
+- Moves Registry's Redis access to the async client and caches AgentCore JWTs locally. (#705)
+- Moves the consent and OAuth stores to async Redis. (#713)
+- Stabilizes two flaky tests: the token refresh lock waiter test and SSE tests affected by a leaked shutdown flag. (#709)
+- Enables ruff rules E402 and E722, fixes misplaced imports, and clarifies in the telemetry docs what the mcp_proxy_requests_total metric counts. (#707)
+
+### ✨ Features
+
+- Adds a self-contained Helm chart for deploying the Registry, with chart validation and publishing in CI. (#706)
+- Adds Terraform modules (registry-aws, eks-cluster) and example roots (bootstrap-state, quickstart, existing-cluster) for deploying the Registry on AWS EKS, along with the Helm chart changes they depend on. (#708)
+- Adds an end-to-end AWS quickstart deployment workflow with smoke tests, a destroy guard on plans, and a rewritten deployment guide. (#712)
+- Adds Prometheus metrics for the direct MCP proxy: request counts and durations, tool call counts, and a proxy/gateway mode label on server request counts. (#697)
+- Dumps cluster diagnostics (nodes, events, pod descriptions, logs) to the log when the e2e-quickstart apply job fails. (#715)
 
 ---
 
