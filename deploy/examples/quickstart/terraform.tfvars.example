@@ -19,6 +19,7 @@ secret_recovery_window_in_days = 0
 
 # Supply identity-provider settings via an untracked secrets.auto.tfvars (gitignored)
 # or via the TF_VAR_app_secrets environment variable. Never commit real credentials.
+# Needed on the first apply only; delete secrets.auto.tfvars (or unset TF_VAR_app_secrets) afterwards.
 #
 # Example secrets.auto.tfvars (Entra ID):
 # app_secrets = {

@@ -119,3 +119,22 @@ run "quickstart_with_local_chart_path" {
     error_message = "Expected quickstart output.secret_name to default to <name>/registry-env."
   }
 }
+
+# Later runs omit app_secrets once the GitHub secret is deleted; the default {} must plan.
+run "quickstart_without_app_secrets" {
+  command = plan
+
+  variables {
+    region          = "us-east-1"
+    name            = "jarvis-quickstart-test"
+    domain          = "registry.example.com"
+    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    chart_path      = "../../helm/jarvis-registry"
+    image_tag       = "asc0.5.21"
+  }
+
+  assert {
+    condition     = output.registry_url == "https://registry.example.com/gateway"
+    error_message = "Expected quickstart output.registry_url to equal https://registry.example.com/gateway without app_secrets."
+  }
+}

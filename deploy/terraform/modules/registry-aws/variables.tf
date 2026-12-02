@@ -96,7 +96,8 @@ variable "app_secrets" {
     Ephemeral map of application secrets merged on top of generated keys when seed_secret is true.
     Never written to Terraform plan or state.
 
-    Required when seed_secret = true:
+    Required on the first apply when seed_secret = true; ignored afterwards (the secret is seeded once).
+    After install, edit values in Secrets Manager directly.
       - AUTH_PROVIDER: "entra" or "google"
       - For AUTH_PROVIDER="entra": ENTRA_TENANT_ID, ENTRA_CLIENT_ID, ENTRA_CLIENT_SECRET, and the four distinct UUIDs
         JARVIS_REGISTRY_ADMIN_GROUP_OBJECT_ID, JARVIS_REGISTRY_POWER_USER_GROUP_OBJECT_ID,
@@ -112,9 +113,10 @@ variable "app_secrets" {
   # Presence checks only: format rules (UUIDs, distinct group IDs) stay in registry_pkgs so they
   # can't drift. Every lookup is wrapped in try() because Terraform 1.11 does not short-circuit
   # `||`. The secret is written once, so catching a missing key at plan time saves a hand edit
-  # in Secrets Manager after a failed install.
+  # in Secrets Manager after a failed install. An empty map is accepted because the secret is
+  # only written on the first apply, so later runs need not supply app_secrets.
   validation {
-    condition     = !var.seed_secret || contains(["entra", "google"], lower(try(trimspace(var.app_secrets["AUTH_PROVIDER"]), "")))
+    condition     = !var.seed_secret || length(var.app_secrets) == 0 || contains(["entra", "google"], lower(try(trimspace(var.app_secrets["AUTH_PROVIDER"]), "")))
     error_message = "When seed_secret is true, app_secrets must set AUTH_PROVIDER to \"entra\" or \"google\"."
   }
 
@@ -122,7 +124,7 @@ variable "app_secrets" {
   # unset means true, as in auth-server). Then auth-server requires the credentials and all four
   # scope-group bindings, including for AUTH_PROVIDER = "google" with both providers enabled.
   validation {
-    condition = !var.seed_secret || !(
+    condition = !var.seed_secret || length(var.app_secrets) == 0 || !(
       lower(try(trimspace(var.app_secrets["AUTH_PROVIDER"]), "")) == "entra" ||
       lower(coalesce(try(trimspace(var.app_secrets["ENTRA_ENABLED"]), ""), "true")) != "false"
       ) || alltrue([
@@ -140,7 +142,7 @@ variable "app_secrets" {
   }
 
   validation {
-    condition = !var.seed_secret || lower(try(trimspace(var.app_secrets["AUTH_PROVIDER"]), "")) != "google" || (
+    condition = !var.seed_secret || length(var.app_secrets) == 0 || lower(try(trimspace(var.app_secrets["AUTH_PROVIDER"]), "")) != "google" || (
       try(trimspace(var.app_secrets["GOOGLE_CLIENT_ID"]), "") != "" &&
       try(trimspace(var.app_secrets["GOOGLE_CLIENT_SECRET"]), "") != "" &&
       lower(try(trimspace(var.app_secrets["GOOGLE_ENABLED"]), "")) == "true"
