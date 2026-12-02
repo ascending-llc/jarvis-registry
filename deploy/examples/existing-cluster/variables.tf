@@ -90,7 +90,7 @@ variable "alb_group_order" {
 }
 
 variable "alb_join_existing" {
-  description = "When true (with alb_group_name set), omit load-balancer/listener annotations so the primary Ingress remains authoritative."
+  description = "When true (with alb_group_name set), omit load-balancer-wide annotations (scheme, subnets, ssl-redirect, certificate-arn) so the primary Ingress remains authoritative. Registry still sets listen-ports HTTPS:443, which the shared ALB must already listen on."
   type        = bool
   default     = false
 }
