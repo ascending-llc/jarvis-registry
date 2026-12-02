@@ -32,7 +32,6 @@ from mcp.types import (
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from opentelemetry import baggage
 from pydantic import Field, ValidationError
-from starlette.concurrency import run_in_threadpool
 
 from registry_pkgs.core.exceptions import (
     ConsentRequiredException,
@@ -199,7 +198,7 @@ async def _call_with_oauth_recovery(
             isError=True,
         )
     # 2. Capture client metadata for login flows; notification callbacks must not fail the operation.
-    state_metadata = _get_state_metadata(get_client_params(ctx))
+    state_metadata = _get_state_metadata(await get_client_params(ctx))
     oauth_enabled = server.mcp_auth_mode is McpAuthMode.OAUTH
 
     async def build_headers(extra: dict[str, str]) -> dict[str, str]:
@@ -401,17 +400,15 @@ async def _authorize_server_call(
         client_id,
         settings.headless_agent_client_id,
     )
-    if requires_server_consent and not await run_in_threadpool(
-        lifespan.consent_store.has_server_consent,
+    if requires_server_consent and not await lifespan.consent_store.has_server_consent(
         user_id,
         client_id,
         server.path,
     ):
         nonce = secrets.token_urlsafe(32)
         elicitation_id = str(uuid4())
-        state_metadata = _get_state_metadata(get_client_params(ctx))
-        await run_in_threadpool(
-            lifespan.pending_consent_store.save,
+        state_metadata = _get_state_metadata(await get_client_params(ctx))
+        await lifespan.pending_consent_store.save(
             nonce,
             {
                 PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.SERVER,
@@ -566,7 +563,7 @@ async def _execute_server_operation(
             f"The tokens for the '{exc.server_name}' MCP server managed by Jarvis Registry have expired. "
             "Please follow the URL to perform re-authorization in a browser window and come back again."
         )
-        result = _build_url_elicitation_result(
+        result = await _build_url_elicitation_result(
             ctx,
             exc.auth_url,
             template,
@@ -588,7 +585,7 @@ async def _execute_server_operation(
             "Jarvis Registry needs your explicit consent before this application can call the "
             f"'{exc.server_name}' MCP server on your behalf. Please follow the URL to review and approve."
         )
-        result = _build_url_elicitation_result(
+        result = await _build_url_elicitation_result(
             ctx,
             exc.auth_url,
             template,

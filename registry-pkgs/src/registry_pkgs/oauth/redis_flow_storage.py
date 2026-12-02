@@ -1,8 +1,7 @@
 import json
 import logging
-import time
 
-from redis import Redis
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from .errors import OAuthFlowStorageError
@@ -73,7 +72,7 @@ class RedisFlowStorage:
             metadata=metadata,
         )
 
-    def save_flow(self, flow: OAuthFlow, ttl: int = DEFAULT_TTL) -> bool:
+    async def save_flow(self, flow: OAuthFlow, ttl: int = DEFAULT_TTL) -> bool:
         """
         Save OAuth flow to Redis
         """
@@ -104,10 +103,10 @@ class RedisFlowStorage:
             else:
                 data["metadata_json"] = ""
 
-            pipe = self.redis.pipeline()
-            pipe.hmset(key, data)  # hmset works with older Redis versions
-            pipe.expire(key, ttl)
-            pipe.execute()
+            async with self.redis.pipeline(transaction=True) as pipe:
+                pipe.hset(key, mapping=data)
+                pipe.expire(key, ttl)
+                await pipe.execute()
 
             logger.debug(f"Saved flow to Redis: {flow.flow_id}")
             return True
@@ -115,13 +114,13 @@ class RedisFlowStorage:
         except (RedisError, ValueError, TypeError, KeyError) as e:
             raise OAuthFlowStorageError("OAuth flow storage unavailable") from e
 
-    def get_flow(self, flow_id: str) -> OAuthFlow | None:
+    async def get_flow(self, flow_id: str) -> OAuthFlow | None:
         """
         Get OAuth flow from Redis
         """
         try:
             key = self._make_key(flow_id)
-            data = self.redis.hgetall(key)
+            data = await self.redis.hgetall(key)
 
             if not data:
                 return None
@@ -131,11 +130,11 @@ class RedisFlowStorage:
         except (RedisError, ValueError, TypeError, KeyError) as e:
             raise OAuthFlowStorageError("OAuth flow storage unavailable") from e
 
-    def consume_flow(self, flow_id: str, expected_state: str) -> OAuthFlow | None:
+    async def consume_flow(self, flow_id: str, expected_state: str) -> OAuthFlow | None:
         """Atomically retrieve and delete the matching pending OAuth flow from Redis."""
         try:
             key = self._make_key(flow_id)
-            raw_data = self.redis.eval(
+            raw_data = await self.redis.eval(
                 _CONSUME_PENDING_FLOW_SCRIPT,
                 1,
                 key,
@@ -149,23 +148,23 @@ class RedisFlowStorage:
         except (RedisError, ValueError, TypeError, KeyError) as e:
             raise OAuthFlowStorageError("OAuth flow storage unavailable") from e
 
-    def delete_flow(self, flow_id: str) -> bool:
+    async def delete_flow(self, flow_id: str) -> bool:
         """
         Delete OAuth flow from Redis
         """
         try:
             key = self._make_key(flow_id)
-            result = self.redis.delete(key)
+            result = await self.redis.delete(key)
             return result > 0
         except (RedisError, ValueError, TypeError, KeyError) as e:
             raise OAuthFlowStorageError("OAuth flow storage unavailable") from e
 
-    def get_flows(self, flow_ids: list[str]) -> dict[str, OAuthFlow | OAuthFlowStorageError | None]:
-        pipe = self.redis.pipeline(transaction=False)
-        for flow_id in flow_ids:
-            pipe.hgetall(self._make_key(flow_id))
+    async def get_flows(self, flow_ids: list[str]) -> dict[str, OAuthFlow | OAuthFlowStorageError | None]:
         try:
-            rows = pipe.execute()
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for flow_id in flow_ids:
+                    pipe.hgetall(self._make_key(flow_id))
+                rows = await pipe.execute()
         except RedisError as exc:
             raise OAuthFlowStorageError("OAuth flow storage unavailable") from exc
         result: dict[str, OAuthFlow | OAuthFlowStorageError | None] = {}
@@ -175,33 +174,3 @@ class RedisFlowStorage:
             except (ValueError, TypeError, KeyError):
                 result[flow_id] = OAuthFlowStorageError("Invalid OAuth flow record")
         return result
-
-    def find_flows(self, user_id: str, server_id: str) -> list[OAuthFlow]:
-        flow = self.get_flow(f"{user_id}:{server_id}")
-        return [flow] if flow else []
-
-    def cleanup_expired(self, ttl: int = DEFAULT_TTL) -> int:
-        """
-        Clean up expired flows
-
-        """
-        try:
-            pattern = f"{self.key_prefix}*"
-            cleaned = 0
-            current_time = time.time()
-
-            for key in self.redis.scan_iter(match=pattern, count=100):
-                data = self.redis.hgetall(key)
-                if data and data.get("created_at"):
-                    created_at = float(data["created_at"])
-                    if current_time - created_at > ttl:
-                        self.redis.delete(key)
-                        cleaned += 1
-
-            if cleaned > 0:
-                logger.info(f"Cleaned up {cleaned} expired flows")
-
-            return cleaned
-
-        except (RedisError, ValueError, TypeError, KeyError) as e:
-            raise OAuthFlowStorageError("OAuth flow storage unavailable") from e

@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from beanie import PydanticObjectId
+from fakeredis import FakeAsyncRedis
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from registry_pkgs.core.crypto_utils import decrypt_value
 from registry_pkgs.core.exceptions import DownstreamAuthRejectedException
@@ -48,7 +50,6 @@ from registry_pkgs.oauth.schemas import (
     OAuthTokens,
 )
 from registry_pkgs.oauth.token_service import TokenService
-from tests.fake_redis import FakeRedis
 
 FIXTURES = Path(__file__).parent / "fixtures"
 KEY = bytes.fromhex("00" * 16)
@@ -247,18 +248,18 @@ class FakeTokenService:
 
 
 class Harness:
-    def __init__(self, collection: FakeServerCollection, discover: AsyncMock) -> None:
+    def __init__(self, collection: FakeServerCollection, discover: AsyncMock, redis_client: FakeAsyncRedis) -> None:
         self.collection = collection
         self.discover = discover
         self.tokens = FakeTokenService()
-        self.flow_manager = FlowStateManager(FakeRedis(), redis_key_prefix="test")
+        self.flow_manager = FlowStateManager(redis_client, redis_key_prefix="test")
         self.service = MCPOAuthService(
             flow_manager=self.flow_manager,
             token_service_instance=self.tokens,  # type: ignore[arg-type]
             registry_app_name="jarvis-registry",
             base_redirect_url=BASE_URL,
             encryption_key=KEY,
-            redis_client=FakeRedis(),
+            redis_client=redis_client,
             redis_key_prefix="test",
         )
         self.registered = 0
@@ -322,13 +323,8 @@ def discover() -> Iterator[AsyncMock]:
 
 
 @pytest.fixture
-def h(collection: FakeServerCollection, discover: AsyncMock) -> Harness:
-    return Harness(collection, discover)
-
-
-@pytest.fixture(autouse=True)
-def _reset_memory_locks() -> None:
-    pass
+def h(collection: FakeServerCollection, discover: AsyncMock, redis_client: FakeAsyncRedis) -> Harness:
+    return Harness(collection, discover, redis_client)
 
 
 # ----------------------------------------------------------------------
@@ -693,11 +689,10 @@ class TestLogin:
         assert h.register.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_login_tokens_stored_without_refresh_lock(self, h: Harness) -> None:
-        h.service._lock_redis_client = FakeRedis(fail_set=True)  # type: ignore[assignment]
-
-        success, error = await self._start_and_complete(h)
-
+    async def test_login_tokens_stored_without_refresh_lock(self, h: Harness, redis_client: FakeAsyncRedis) -> None:
+        with patch.object(redis_client, "set", AsyncMock(side_effect=RedisConnectionError)) as acquire:
+            success, error = await self._start_and_complete(h)
+        acquire.assert_not_awaited()
         assert success and error is None
         assert h.tokens.access[(USER, "atlassian")].token == "login-access"
 
@@ -988,12 +983,13 @@ class TestRefresh:
         h.refresh.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_redis_error_on_lock_acquire_fails_refresh(self, h: Harness) -> None:
+    async def test_redis_error_on_lock_acquire_fails_refresh(self, h: Harness, redis_client: FakeAsyncRedis) -> None:
         state = await h.bound_dcr_state()
         h.tokens.put("atlassian", refresh="r1", metadata=h.dcr_binding(state))
-        h.service._lock_redis_client = FakeRedis(fail_set=True)  # type: ignore[assignment]
-
-        with pytest.raises(OAuthCoordinationError):
+        with (
+            patch.object(redis_client, "set", AsyncMock(side_effect=RedisConnectionError)),
+            pytest.raises(OAuthCoordinationError),
+        ):
             await h.service._refresh_with_lock(USER, h.server())
         h.refresh.assert_not_awaited()
 
@@ -1203,14 +1199,14 @@ class TestMCPOAuthService:
         return Mock(spec=FlowStateManager)
 
     @pytest.fixture
-    def oauth_service(self, mock_flow_manager):
+    def oauth_service(self, mock_flow_manager: Mock, redis_client: FakeAsyncRedis) -> MCPOAuthService:
         service = MCPOAuthService(
             flow_manager=mock_flow_manager,
             token_service_instance=Mock(spec=TokenService),
             registry_app_name="jarvis-registry",
             base_redirect_url=BASE_URL,
             encryption_key=KEY,
-            redis_client=FakeRedis(),
+            redis_client=redis_client,
             redis_key_prefix="test",
         )
         service.oauth_client = Mock()

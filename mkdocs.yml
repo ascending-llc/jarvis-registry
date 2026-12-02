@@ -104,6 +104,8 @@ nav:
     - Quick Start: quick-start.md
     - Generate Secrets: generate-secrets.md
     - Production Deployment:
+      - AWS Quickstart: deploy-aws-quickstart.md
+      - Bring Your Own Databases: deploy-databases.md
       - Overview: deployment-guide.md
       - Configuration: production-configuration.md
   - Core Features:
@@ -164,6 +166,7 @@ nav:
       - Measure AI Agent ROI: explore-agentic/playbooks/ai-agent-roi.md
   - Changelog:
     - Overview: changelog/index.md
+    - asc0.5.22: changelog/asc0.5.22.md
     - asc0.5.21: changelog/asc0.5.21.md
     - asc0.5.20: changelog/asc0.5.20.md
     - asc0.5.19: changelog/asc0.5.19.md

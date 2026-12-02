@@ -52,7 +52,7 @@ variable "secret_recovery_window_in_days" {
 }
 
 variable "app_secrets" {
-  description = "Ephemeral map of IdP settings when seed_secret = true. Unused when seed_secret = false."
+  description = "Ephemeral map of IdP settings for the first apply when seed_secret = true. Ignored afterwards (the secret is seeded once) and unused when seed_secret = false."
   type        = map(string)
   default     = {}
   sensitive   = true

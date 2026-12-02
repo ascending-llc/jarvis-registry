@@ -426,7 +426,7 @@ async def test_tool_trace_omits_unavailable_caller_attributes() -> None:
 
 @pytest.mark.unit
 @pytest.mark.telemetry
-def test_caller_identity_failure_is_logged_without_request_data(caplog: pytest.LogCaptureFixture) -> None:
+async def test_caller_identity_failure_is_logged_without_request_data(caplog: pytest.LogCaptureFixture) -> None:
     class BrokenContext:
         sensitive_marker = "DO_NOT_LOG_CALLER_CONTEXT"
 
@@ -435,7 +435,7 @@ def test_caller_identity_failure_is_logged_without_request_data(caplog: pytest.L
             raise RuntimeError("caller extraction failed")
 
     with caplog.at_level("WARNING", logger="registry.mcpgw.tracing"):
-        identity = _extract_caller_identity(BrokenContext())
+        identity = await _extract_caller_identity(BrokenContext())
 
     assert identity == {}
     assert "Failed to extract caller identity for tracing" in caplog.text

@@ -1,6 +1,5 @@
 from fastapi import Depends, Request
 from itsdangerous import URLSafeTimedSerializer
-from redis import Redis
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import OAuthStateStore
@@ -37,10 +36,6 @@ def get_signer(container: AuthContainer = Depends(get_container)) -> URLSafeTime
 
 def get_auth_provider(provider: AllowedProvider, container: AuthContainer = Depends(get_container)) -> AuthProvider:
     return container.get_auth_provider(provider)
-
-
-def get_redis_client(container: AuthContainer = Depends(get_container)) -> Redis:
-    return container.redis_client
 
 
 def get_oauth_state_store(container: AuthContainer = Depends(get_container)) -> OAuthStateStore:

@@ -1,7 +1,7 @@
 from functools import cache, cached_property
 
 from itsdangerous import URLSafeTimedSerializer
-from redis import Redis
+from redis.asyncio import Redis
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import OAuthStateStore
@@ -20,7 +20,7 @@ from .utils.config_loader import AuthProviderConfig, EntraConfig, OAuth2Config, 
 class AuthContainer:
     """App-scoped dependencies for the auth server."""
 
-    def __init__(self, settings: AuthSettings, *, redis_client: Redis):
+    def __init__(self, settings: AuthSettings, *, redis_client: Redis) -> None:
         self._settings = settings
         self.redis_client = redis_client
         # Eagerly load OAuth2 config so app can fail early and loudly on start-up if config file is off.

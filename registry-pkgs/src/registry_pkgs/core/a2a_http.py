@@ -6,8 +6,8 @@ then migrate callers and remove this module and the classic httpx dependency.
 Do not import the internal httpx module object from this boundary.
 """
 
-import httpx
-from httpx._decoders import SUPPORTED_DECODERS
+import httpx  # noqa: TID251 -- a2a-sdk compatibility
+from httpx._decoders import SUPPORTED_DECODERS  # noqa: TID251 -- match the SDK client's decoders
 
 AsyncClient = httpx.AsyncClient
 Auth = httpx.Auth

@@ -69,8 +69,9 @@ variable "secret_recovery_window_in_days" {
 }
 
 variable "app_secrets" {
-  description = "Ephemeral map of identity-provider settings (AUTH_PROVIDER and IdP credentials) seeded into Secrets Manager on first install."
+  description = "Ephemeral map of identity-provider settings (AUTH_PROVIDER and IdP credentials) seeded into Secrets Manager on the first apply only; omit on later runs."
   type        = map(string)
+  default     = {}
   sensitive   = true
   ephemeral   = true
 }

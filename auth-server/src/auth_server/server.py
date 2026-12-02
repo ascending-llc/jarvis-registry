@@ -3,15 +3,16 @@ Jarvis Auth Server: OAuth2/OIDC authentication against Microsoft Entra ID and Go
 """
 
 import logging
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 # Import database utilities
 from registry_pkgs.core.structured_logging import configure_structured_logging
-from registry_pkgs.database.mongodb import close_mongodb, init_mongodb
-from registry_pkgs.database.redis_client import close_redis_client, create_redis_client
+from registry_pkgs.database.mongodb import MongoDB, close_mongodb, init_mongodb
+from registry_pkgs.database.redis_client import close_async_redis_client, create_async_redis_client
 from registry_pkgs.telemetry import setup_metrics, shutdown_telemetry
 
 from .container import AuthContainer
@@ -61,62 +62,40 @@ def _shutdown_telemetry_safe() -> None:
         logger.warning(f"Failed to shutdown telemetry: {exc}")
 
 
+async def _close_container(app: FastAPI, container: AuthContainer) -> None:
+    try:
+        await container.cloud_identity_client.aclose()
+    finally:
+        del app.state.container
+
+
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Application startup and shutdown lifecycle management."""
-    mongo_initialized = False
-    redis_client = None
-
-    # Set the level on the root logger to WARNING to avoid noise. This must be done in the lifespan function
-    # because uvicorn does something about logging on start up.
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Own the auth-server container and release acquired clients on every exit path."""
     logging.getLogger().setLevel(logging.WARNING)
-
-    logger.info("🚀 Starting Auth Server...")
-
+    resources = AsyncExitStack()
     try:
-        _initialize_telemetry()
-
-        # Initialize MongoDB connection
-        logger.info("🗄️  Initializing MongoDB connection...")
-        await init_mongodb(settings.mongo_config)
-        mongo_initialized = True
-        logger.info("✅ MongoDB connection established")
-
-        logger.info("Initializing Redis connection...")
-        redis_client = create_redis_client(settings.redis_config)
-
-        app.state.container = AuthContainer(settings=settings, redis_client=redis_client)
-        logger.info("✅ Auth server initialized successfully!")
-
-    except Exception as e:
-        logger.error(f"❌ Failed to initialize services: {e}", exc_info=True)
         try:
-            close_redis_client(redis_client)
-            if mongo_initialized:
-                await close_mongodb()
-        except Exception as cleanup_error:
-            logger.error(f"❌ Error during failed-startup cleanup: {cleanup_error}", exc_info=True)
-        _shutdown_telemetry_safe()
-        raise
+            _initialize_telemetry()
+            if MongoDB.client is None:
+                resources.push_async_callback(close_mongodb)
+            await init_mongodb(settings.mongo_config)
 
-    try:
-        # Application is ready
+            redis_client = await create_async_redis_client(settings.redis_config)
+            resources.push_async_callback(close_async_redis_client, redis_client)
+            container = AuthContainer(settings=settings, redis_client=redis_client)
+            app.state.container = container
+            resources.push_async_callback(_close_container, app, container)
+            logger.info("Auth server initialized successfully")
+        except Exception:
+            logger.exception("Failed to initialize auth server")
+            raise
         yield
     finally:
-        # Shutdown tasks
-        logger.info("🔄 Shutting down Auth Server...")
         try:
-            if hasattr(app.state, "container"):
-                await app.state.container.cloud_identity_client.aclose()
-                del app.state.container
-            logger.info("Closing Redis connection...")
-            close_redis_client(redis_client)
-            # Close MongoDB connection
-            logger.info("🗄️  Closing MongoDB connection...")
-            await close_mongodb()
-            logger.info("✅ Shutdown completed successfully!")
-        except Exception as e:
-            logger.error(f"❌ Error during shutdown: {e}", exc_info=True)
+            await resources.aclose()
+        except Exception:
+            logger.exception("Error during auth-server shutdown")
         finally:
             _shutdown_telemetry_safe()
 

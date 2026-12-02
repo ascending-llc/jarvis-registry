@@ -29,7 +29,6 @@ def _make_container(settings: MagicMock) -> RegistryContainer:
         settings=settings,
         db_client=MagicMock(),
         redis_client=AsyncMock(),
-        sync_redis_client=MagicMock(),
     )
     container.__dict__["a2a_httpx_client"] = MagicMock()
     container.__dict__["azure_model_credential"] = MagicMock(token_provider=object())
@@ -43,11 +42,9 @@ async def test_registry_caches_read_values_written_by_sync_clients() -> None:
     settings.redis_key_prefix = "registry"
     with FakeRedis(server=server, decode_responses=True) as sync_client:
         async with FakeAsyncRedis(server=server, decode_responses=True) as async_client:
-            container = RegistryContainer(
-                settings, db_client=MagicMock(), redis_client=async_client, sync_redis_client=sync_client
-            )
+            container = RegistryContainer(settings, db_client=MagicMock(), redis_client=async_client)
             container.mcp_proxy_client = AsyncMock()
-            assert get_redis_client(container) is sync_client
+            assert get_redis_client(container) is async_client
             sync_client.set("registry:mcp_era:server", "legacy")
             assert await container.downstream_era_cache.get("server") == "legacy"
 
@@ -150,7 +147,6 @@ def test_a2a_httpx_client_pool_limits_come_from_settings(mock_async_client):
         settings=settings,
         db_client=MagicMock(),
         redis_client=AsyncMock(),
-        sync_redis_client=MagicMock(),
     )
 
     _ = container.a2a_httpx_client
@@ -173,7 +169,6 @@ def test_proxy_and_azure_pools_use_their_own_settings():
         settings=settings,
         db_client=MagicMock(),
         redis_client=AsyncMock(),
-        sync_redis_client=MagicMock(),
     )
 
     registry = container.a2a_client_registry

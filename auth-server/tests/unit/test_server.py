@@ -1,5 +1,6 @@
 """Unit tests for auth_server.server: telemetry initialization and lifespan wiring."""
 
+import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -43,18 +44,70 @@ class TestLifespanTelemetryShutdown:
 
     @pytest.fixture(autouse=True)
     def mock_auth_container(self):
-        with patch("auth_server.server.AuthContainer", return_value=Mock()) as mock_cls:
+        container = Mock()
+        container.cloud_identity_client.aclose = AsyncMock()
+        with patch("auth_server.server.AuthContainer", return_value=container) as mock_cls:
             yield mock_cls
 
     @pytest.mark.asyncio
-    async def test_normal_exit_calls_shutdown_telemetry(self):
+    async def test_normal_exit_releases_resources(self, mock_redis_client: Mock) -> None:
         test_app = FastAPI()
 
-        with patch("auth_server.server._shutdown_telemetry_safe") as mock_shutdown:
+        with (
+            patch("auth_server.server.create_async_redis_client", return_value=mock_redis_client) as create_redis,
+            patch("auth_server.server.close_async_redis_client") as close_redis,
+            patch("auth_server.server.close_mongodb") as close_mongo,
+            patch("auth_server.server._shutdown_telemetry_safe") as mock_shutdown,
+        ):
             async with lifespan(test_app):
-                pass
+                container = test_app.state.container
 
-            mock_shutdown.assert_called()
+        create_redis.assert_awaited_once()
+        close_redis.assert_awaited_once_with(mock_redis_client)
+        close_mongo.assert_awaited_once_with()
+        container.cloud_identity_client.aclose.assert_awaited_once_with()
+        assert not hasattr(test_app.state, "container")
+        mock_shutdown.assert_called_once()
+
+    async def test_cancelled_redis_startup_closes_mongo(self) -> None:
+        with (
+            patch("auth_server.server.create_async_redis_client", side_effect=asyncio.CancelledError),
+            patch("auth_server.server.close_mongodb") as close_mongo,
+            patch("auth_server.server.close_async_redis_client") as close_redis,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            async with lifespan(FastAPI()):
+                pytest.fail("startup was cancelled")
+
+        close_redis.assert_not_awaited()
+        close_mongo.assert_awaited_once_with()
+
+    async def test_failed_container_startup_releases_redis_and_mongo(self, mock_redis_client: Mock) -> None:
+        with (
+            patch("auth_server.server.AuthContainer", side_effect=ValueError("invalid auth config")),
+            patch("auth_server.server.close_async_redis_client") as close_redis,
+            patch("auth_server.server.close_mongodb") as close_mongo,
+            pytest.raises(ValueError, match="invalid auth config"),
+        ):
+            async with lifespan(FastAPI()):
+                pytest.fail("container construction failed")
+
+        close_redis.assert_awaited_once_with(mock_redis_client)
+        close_mongo.assert_awaited_once_with()
+
+    async def test_cancelled_identity_client_close_still_releases_infrastructure(self, mock_redis_client: Mock) -> None:
+        test_app = FastAPI()
+        with (
+            patch("auth_server.server.close_async_redis_client") as close_redis,
+            patch("auth_server.server.close_mongodb") as close_mongo,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            async with lifespan(test_app):
+                test_app.state.container.cloud_identity_client.aclose.side_effect = asyncio.CancelledError
+
+        assert not hasattr(test_app.state, "container")
+        close_redis.assert_awaited_once_with(mock_redis_client)
+        close_mongo.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_startup_failure_calls_shutdown_telemetry(self):
@@ -75,10 +128,12 @@ class TestLifespanTelemetryShutdown:
         test_app = FastAPI()
 
         with (
-            patch("auth_server.server.close_redis_client", side_effect=RuntimeError("shutdown boom")),
+            patch("auth_server.server.close_async_redis_client", side_effect=RuntimeError("shutdown boom")),
+            patch("auth_server.server.close_mongodb") as close_mongo,
             patch("auth_server.server._shutdown_telemetry_safe") as mock_shutdown,
         ):
             async with lifespan(test_app):
                 pass
 
             mock_shutdown.assert_called()
+            close_mongo.assert_awaited_once_with()

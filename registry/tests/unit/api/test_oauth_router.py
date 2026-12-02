@@ -6,11 +6,13 @@ import pytest
 from bson import ObjectId
 from fastapi import Request
 from fastapi.testclient import TestClient
+from redis.asyncio import Redis
 
 from registry.api.v1.mcp.oauth_router import _client_branding_from_meta, router
 from registry.core.config import settings
 from registry.deps import get_container, get_redis_client
 from registry.services.oauth.mcp_service import MCPService
+from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 from registry_pkgs.oauth.errors import OAuthCoordinationError
 from registry_pkgs.oauth.refresh_lock import REFRESH_IN_PROGRESS_MESSAGE
 from registry_pkgs.oauth.schemas import OAuthFlowStatus, OAuthFlowStatusResponse
@@ -32,7 +34,7 @@ mock_connection_service = Mock()
 mock_mcp_service.connection_service = mock_connection_service
 
 mock_token_service = Mock()
-mock_oauth_state_store = Mock()
+mock_oauth_state_store = Mock(spec=DownstreamOAuthStoreProtocol)
 mock_container = Mock()
 mock_container.reconnection_manager = Mock()
 
@@ -151,7 +153,7 @@ async def client():
         server_service=mock_container.server_service,
         token_service=mock_container.token_service,
         mcp_service=mock_container.mcp_service,
-        sync_redis_client=Mock(),
+        redis_client=Mock(spec=Redis),
         oauth_state_store=mock_oauth_state_store,
     )
     yield TestClient(app)
@@ -428,7 +430,7 @@ class TestOAuthRouter:
 
         assert response.status_code == 307
         assert "oauth-callback?type=success" in response.headers["location"]
-        mock_oauth_state_store.update_device_code.assert_called_once_with(
+        mock_oauth_state_store.update_device_code.assert_awaited_once_with(
             "device-1",
             {
                 "status": "approved",
@@ -492,7 +494,7 @@ class TestOAuthRouter:
         }
         if grant_id is not None:
             mock_flow.metadata.mcp_client_context["consent_grant_id"] = grant_id
-        redis_mock = Mock()
+        redis_mock = Mock(spec=Redis, setex=AsyncMock())
         client.app.dependency_overrides[get_redis_client] = lambda: redis_mock
         mock_flow.metadata.device_code = None
         mock_mcp_service.oauth_service.flow_manager.get_flow = AsyncMock(side_effect=lambda flow_id: mock_flow)
@@ -513,8 +515,8 @@ class TestOAuthRouter:
         assert "GHCODE" not in location
         # Must NOT fall through to the registry success page.
         assert "oauth-callback?type=success" not in location
-        redis_mock.setex.assert_called_once()
-        code_data = json.loads(redis_mock.setex.call_args.args[2])
+        redis_mock.setex.assert_awaited_once()
+        code_data = json.loads(redis_mock.setex.await_args.args[2])
         if grant_id is None:
             assert "consent_grant_id" not in code_data
         else:
@@ -856,7 +858,7 @@ class TestOAuthRouter:
         assert response.status_code == 307
         assert "oauth-callback?type=success" in response.headers["location"]
         mock_mcp_service.oauth_service.complete_oauth_flow.assert_not_awaited()
-        mock_oauth_state_store.update_device_code.assert_called_once_with(
+        mock_oauth_state_store.update_device_code.assert_awaited_once_with(
             "device-1",
             {
                 "status": "approved",

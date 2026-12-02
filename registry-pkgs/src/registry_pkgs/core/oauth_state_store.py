@@ -7,7 +7,7 @@ import logging
 import time
 from typing import Any, Protocol
 
-from redis import Redis
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 logger = logging.getLogger(__name__)
@@ -71,9 +71,9 @@ return raw_device
 
 
 class OAuthClientReader(Protocol):
-    def get_client(self, client_id: str) -> dict[str, Any] | None: ...
+    async def get_client(self, client_id: str) -> dict[str, Any] | None: ...
 
-    def validate_client_credentials(
+    async def validate_client_credentials(
         self,
         client_id: str,
         client_secret: str | None = None,
@@ -81,25 +81,25 @@ class OAuthClientReader(Protocol):
 
 
 class OAuthClientStoreProtocol(OAuthClientReader, Protocol):
-    def save_client(self, client_id: str, metadata: dict[str, Any]) -> None: ...
+    async def save_client(self, client_id: str, metadata: dict[str, Any]) -> None: ...
 
-    def list_clients(self) -> list[dict[str, Any]]: ...
+    async def list_clients(self) -> list[dict[str, Any]]: ...
 
 
 class AuthCodeStore(Protocol):
-    def save_authcode(self, code: str, data: dict[str, Any]) -> None: ...
+    async def save_authcode(self, code: str, data: dict[str, Any]) -> None: ...
 
-    def get_authcode(self, code: str) -> dict[str, Any] | None: ...
+    async def get_authcode(self, code: str) -> dict[str, Any] | None: ...
 
-    def consume_authcode(self, code: str) -> dict[str, Any] | None: ...
+    async def consume_authcode(self, code: str) -> dict[str, Any] | None: ...
 
 
 class RefreshTokenStore(Protocol):
-    def save_refresh_token(self, token: str, data: dict[str, Any]) -> None: ...
+    async def save_refresh_token(self, token: str, data: dict[str, Any]) -> None: ...
 
-    def get_refresh_token(self, token: str) -> dict[str, Any] | None: ...
+    async def get_refresh_token(self, token: str) -> dict[str, Any] | None: ...
 
-    def rotate_refresh_token(
+    async def rotate_refresh_token(
         self,
         old_token: str,
         new_token: str,
@@ -108,7 +108,7 @@ class RefreshTokenStore(Protocol):
 
 
 class DeviceCodeStore(Protocol):
-    def save_device_authorization(
+    async def save_device_authorization(
         self,
         device_code: str,
         user_code: str,
@@ -116,35 +116,35 @@ class DeviceCodeStore(Protocol):
         ttl_seconds: int,
     ) -> None: ...
 
-    def save_device_code(
+    async def save_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
         ttl_seconds: int,
     ) -> None: ...
 
-    def get_device_code(self, device_code: str) -> dict[str, Any] | None: ...
+    async def get_device_code(self, device_code: str) -> dict[str, Any] | None: ...
 
-    def update_device_code(
+    async def update_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
     ) -> bool: ...
 
-    def save_user_code(
+    async def save_user_code(
         self,
         user_code: str,
         device_code: str,
         ttl_seconds: int,
     ) -> None: ...
 
-    def get_user_code(self, user_code: str) -> str | None: ...
+    async def get_user_code(self, user_code: str) -> str | None: ...
 
-    def delete_user_code(self, user_code: str) -> None: ...
+    async def delete_user_code(self, user_code: str) -> None: ...
 
-    def consume_device_code(self, device_code: str) -> dict[str, Any] | None: ...
+    async def consume_device_code(self, device_code: str) -> dict[str, Any] | None: ...
 
-    def consume_device_code_and_save_refresh_token(
+    async def consume_device_code_and_save_refresh_token(
         self,
         device_code: str,
         refresh_token: str,
@@ -184,30 +184,30 @@ class _RedisJsonStore:
     def __init__(self, redis_client: Redis) -> None:
         self._redis = redis_client
 
-    def set_json(
+    async def set_json(
         self,
         key: str,
         data: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
         try:
-            self._redis.set(key, self.dumps_json(data), ex=ttl_seconds)
+            await self._redis.set(key, self.dumps_json(data), ex=ttl_seconds)
         except RedisError:
             logger.exception("Failed to save OAuth state to Redis key=%s", key)
             raise
 
-    def get_json(self, key: str) -> dict[str, Any] | None:
+    async def get_json(self, key: str) -> dict[str, Any] | None:
         try:
-            return self.loads_json(self._redis.get(key))
+            return self.loads_json(await self._redis.get(key))
         except RedisError:
             logger.exception("Failed to get OAuth state from Redis key=%s", key)
             raise
 
-    def get_json_without_ttl_slide(self, key: str | bytes) -> dict[str, Any] | None:
+    async def get_json_without_ttl_slide(self, key: str | bytes) -> dict[str, Any] | None:
         redis_key = _decode_redis_value(key)
         if redis_key is None:
             return None
-        return self.get_json(redis_key)
+        return await self.get_json(redis_key)
 
     def dumps_json(self, data: dict[str, Any]) -> str:
         return json.dumps(data, separators=(",", ":"))
@@ -240,33 +240,33 @@ class OAuthClientStore:
         self._client_secret_hash_key = client_secret_hash_key
         self._json_store = _RedisJsonStore(redis_client)
 
-    def save_client(self, client_id: str, metadata: dict[str, Any]) -> None:
+    async def save_client(self, client_id: str, metadata: dict[str, Any]) -> None:
         stored_metadata = self._prepare_client_metadata(metadata)
-        self._json_store.set_json(self._client_key(client_id), stored_metadata, CLIENT_TTL_SECONDS)
+        await self._json_store.set_json(self._client_key(client_id), stored_metadata, CLIENT_TTL_SECONDS)
 
-    def get_client(self, client_id: str) -> dict[str, Any] | None:
+    async def get_client(self, client_id: str) -> dict[str, Any] | None:
         key = self._client_key(client_id)
         try:
-            raw = self._redis.eval(_GET_AND_EXTEND_TTL_SCRIPT, 1, key, CLIENT_TTL_SECONDS)
+            raw = await self._redis.eval(_GET_AND_EXTEND_TTL_SCRIPT, 1, key, CLIENT_TTL_SECONDS)
         except RedisError:
             logger.exception("Failed to get/extend OAuth client TTL for client_id=%s", client_id)
             raise
         return self._json_store.loads_json(raw)
 
-    def get_clients_without_ttl_slide(self, client_ids: list[str]) -> dict[str, dict[str, Any] | None]:
+    async def get_clients_without_ttl_slide(self, client_ids: list[str]) -> dict[str, dict[str, Any] | None]:
         if not client_ids:
             return {}
-        values = self._redis.mget([self._client_key(client_id) for client_id in client_ids])
+        values = await self._redis.mget([self._client_key(client_id) for client_id in client_ids])
         return {
             client_id: self._json_store.loads_json(value) for client_id, value in zip(client_ids, values, strict=True)
         }
 
-    def validate_client_credentials(
+    async def validate_client_credentials(
         self,
         client_id: str,
         client_secret: str | None = None,
     ) -> bool:
-        client_metadata = self.get_client(client_id)
+        client_metadata = await self.get_client(client_id)
         if client_metadata is None:
             return False
 
@@ -280,11 +280,11 @@ class OAuthClientStore:
         provided_hash = self._hash_client_secret(client_secret)
         return hmac.compare_digest(expected_hash, provided_hash)
 
-    def list_clients(self) -> list[dict[str, Any]]:
+    async def list_clients(self) -> list[dict[str, Any]]:
         try:
             clients = []
-            for key in self._redis.scan_iter(match=self._client_key("*"), count=100):
-                client_metadata = self._json_store.get_json_without_ttl_slide(key)
+            async for key in self._redis.scan_iter(match=self._client_key("*"), count=100):
+                client_metadata = await self._json_store.get_json_without_ttl_slide(key)
                 if client_metadata is None:
                     continue
                 clients.append(
@@ -343,53 +343,53 @@ class OAuthStateStore:
             client_secret_hash_key=client_secret_hash_key,
         )
 
-    def save_client(self, client_id: str, metadata: dict[str, Any]) -> None:
-        self._client_store.save_client(client_id, metadata)
+    async def save_client(self, client_id: str, metadata: dict[str, Any]) -> None:
+        await self._client_store.save_client(client_id, metadata)
 
-    def get_client(self, client_id: str) -> dict[str, Any] | None:
-        return self._client_store.get_client(client_id)
+    async def get_client(self, client_id: str) -> dict[str, Any] | None:
+        return await self._client_store.get_client(client_id)
 
-    def validate_client_credentials(
+    async def validate_client_credentials(
         self,
         client_id: str,
         client_secret: str | None = None,
     ) -> bool:
-        return self._client_store.validate_client_credentials(client_id, client_secret)
+        return await self._client_store.validate_client_credentials(client_id, client_secret)
 
-    def list_clients(self) -> list[dict[str, Any]]:
-        return self._client_store.list_clients()
+    async def list_clients(self) -> list[dict[str, Any]]:
+        return await self._client_store.list_clients()
 
-    def save_authcode(self, code: str, data: dict[str, Any]) -> None:
-        self._json_store.set_json(self._authcode_key(code), data, AUTH_CODE_TTL_SECONDS)
+    async def save_authcode(self, code: str, data: dict[str, Any]) -> None:
+        await self._json_store.set_json(self._authcode_key(code), data, AUTH_CODE_TTL_SECONDS)
 
-    def get_authcode(self, code: str) -> dict[str, Any] | None:
-        return self._json_store.get_json(self._authcode_key(code))
+    async def get_authcode(self, code: str) -> dict[str, Any] | None:
+        return await self._json_store.get_json(self._authcode_key(code))
 
-    def consume_authcode(self, code: str) -> dict[str, Any] | None:
+    async def consume_authcode(self, code: str) -> dict[str, Any] | None:
         try:
-            raw_data = self._redis.eval(_GET_AND_DELETE_SCRIPT, 1, self._authcode_key(code))
+            raw_data = await self._redis.eval(_GET_AND_DELETE_SCRIPT, 1, self._authcode_key(code))
         except RedisError:
             logger.exception("Failed to consume OAuth authorization code")
             raise
 
         return self._json_store.loads_json(raw_data)
 
-    def save_refresh_token(self, token: str, data: dict[str, Any]) -> None:
+    async def save_refresh_token(self, token: str, data: dict[str, Any]) -> None:
         stored_data = dict(data)
         stored_data.setdefault("expires_at", int(time.time()) + REFRESH_TOKEN_TTL_SECONDS)
-        self._json_store.set_json(self._refresh_key(token), stored_data, REFRESH_TOKEN_TTL_SECONDS)
+        await self._json_store.set_json(self._refresh_key(token), stored_data, REFRESH_TOKEN_TTL_SECONDS)
 
-    def get_refresh_token(self, token: str) -> dict[str, Any] | None:
-        return self._json_store.get_json(self._refresh_key(token))
+    async def get_refresh_token(self, token: str) -> dict[str, Any] | None:
+        return await self._json_store.get_json(self._refresh_key(token))
 
-    def rotate_refresh_token(
+    async def rotate_refresh_token(
         self,
         old_token: str,
         new_token: str,
         new_data: dict[str, Any],
     ) -> dict[str, Any] | None:
         try:
-            raw_old_data = self._redis.eval(
+            raw_old_data = await self._redis.eval(
                 _ROTATE_REFRESH_TOKEN_SCRIPT,
                 2,
                 self._refresh_key(old_token),
@@ -403,7 +403,7 @@ class OAuthStateStore:
 
         return self._json_store.loads_json(raw_old_data)
 
-    def save_device_authorization(
+    async def save_device_authorization(
         self,
         device_code: str,
         user_code: str,
@@ -411,26 +411,26 @@ class OAuthStateStore:
         ttl_seconds: int,
     ) -> None:
         try:
-            pipe = self._redis.pipeline(transaction=True)
-            pipe.set(self._device_key(device_code), self._json_store.dumps_json(data), ex=ttl_seconds)
-            pipe.set(self._user_code_key(user_code), device_code, ex=ttl_seconds)
-            pipe.execute()
+            async with self._redis.pipeline(transaction=True) as pipe:
+                pipe.set(self._device_key(device_code), self._json_store.dumps_json(data), ex=ttl_seconds)
+                pipe.set(self._user_code_key(user_code), device_code, ex=ttl_seconds)
+                await pipe.execute()
         except RedisError:
             logger.exception("Failed to save OAuth device authorization state")
             raise
 
-    def save_device_code(
+    async def save_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
-        self._json_store.set_json(self._device_key(device_code), data, ttl_seconds)
+        await self._json_store.set_json(self._device_key(device_code), data, ttl_seconds)
 
-    def get_device_code(self, device_code: str) -> dict[str, Any] | None:
-        return self._json_store.get_json(self._device_key(device_code))
+    async def get_device_code(self, device_code: str) -> dict[str, Any] | None:
+        return await self._json_store.get_json(self._device_key(device_code))
 
-    def update_device_code(
+    async def update_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
@@ -438,53 +438,53 @@ class OAuthStateStore:
         key = self._device_key(device_code)
 
         try:
-            remaining_ttl = self._redis.ttl(key)
+            remaining_ttl = await self._redis.ttl(key)
             if remaining_ttl <= 0:
                 if remaining_ttl == -1:
                     logger.warning("OAuth device code key exists without TTL: %s", key)
                 return False
 
-            return bool(self._redis.set(key, self._json_store.dumps_json(data), xx=True, keepttl=True))
+            return bool(await self._redis.set(key, self._json_store.dumps_json(data), xx=True, keepttl=True))
         except RedisError:
             logger.exception("Failed to update OAuth device code")
             raise
 
-    def save_user_code(
+    async def save_user_code(
         self,
         user_code: str,
         device_code: str,
         ttl_seconds: int,
     ) -> None:
         try:
-            self._redis.set(self._user_code_key(user_code), device_code, ex=ttl_seconds)
+            await self._redis.set(self._user_code_key(user_code), device_code, ex=ttl_seconds)
         except RedisError:
             logger.exception("Failed to save OAuth user code")
             raise
 
-    def get_user_code(self, user_code: str) -> str | None:
+    async def get_user_code(self, user_code: str) -> str | None:
         try:
-            return _decode_redis_value(self._redis.get(self._user_code_key(user_code)))
+            return _decode_redis_value(await self._redis.get(self._user_code_key(user_code)))
         except RedisError:
             logger.exception("Failed to get OAuth user code")
             raise
 
-    def delete_user_code(self, user_code: str) -> None:
+    async def delete_user_code(self, user_code: str) -> None:
         try:
-            self._redis.delete(self._user_code_key(user_code))
+            await self._redis.delete(self._user_code_key(user_code))
         except RedisError:
             logger.exception("Failed to delete OAuth user code")
             raise
 
-    def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
+    async def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
         try:
-            raw_data = self._redis.eval(_GET_AND_DELETE_SCRIPT, 1, self._device_key(device_code))
+            raw_data = await self._redis.eval(_GET_AND_DELETE_SCRIPT, 1, self._device_key(device_code))
         except RedisError:
             logger.exception("Failed to consume OAuth device code")
             raise
 
         return self._json_store.loads_json(raw_data)
 
-    def consume_device_code_and_save_refresh_token(
+    async def consume_device_code_and_save_refresh_token(
         self,
         device_code: str,
         refresh_token: str,
@@ -497,7 +497,7 @@ class OAuthStateStore:
         stored_refresh_data = dict(refresh_data)
         stored_refresh_data.setdefault("expires_at", int(time.time()) + REFRESH_TOKEN_TTL_SECONDS)
         try:
-            raw_data = self._redis.eval(
+            raw_data = await self._redis.eval(
                 _ISSUE_DEVICE_REFRESH_TOKEN_SCRIPT,
                 2,
                 self._device_key(device_code),
@@ -543,75 +543,75 @@ class DownstreamOAuthStateStore:
         self._refresh_token_store = refresh_token_store
         self._device_store = device_store
 
-    def get_client(self, client_id: str) -> dict[str, Any] | None:
-        return self._client_store.get_client(client_id)
+    async def get_client(self, client_id: str) -> dict[str, Any] | None:
+        return await self._client_store.get_client(client_id)
 
-    def validate_client_credentials(
+    async def validate_client_credentials(
         self,
         client_id: str,
         client_secret: str | None = None,
     ) -> bool:
-        return self._client_store.validate_client_credentials(client_id, client_secret)
+        return await self._client_store.validate_client_credentials(client_id, client_secret)
 
-    def save_refresh_token(self, token: str, data: dict[str, Any]) -> None:
-        self._refresh_token_store.save_refresh_token(token, data)
+    async def save_refresh_token(self, token: str, data: dict[str, Any]) -> None:
+        await self._refresh_token_store.save_refresh_token(token, data)
 
-    def get_refresh_token(self, token: str) -> dict[str, Any] | None:
-        return self._refresh_token_store.get_refresh_token(token)
+    async def get_refresh_token(self, token: str) -> dict[str, Any] | None:
+        return await self._refresh_token_store.get_refresh_token(token)
 
-    def rotate_refresh_token(
+    async def rotate_refresh_token(
         self,
         old_token: str,
         new_token: str,
         new_data: dict[str, Any],
     ) -> dict[str, Any] | None:
-        return self._refresh_token_store.rotate_refresh_token(old_token, new_token, new_data)
+        return await self._refresh_token_store.rotate_refresh_token(old_token, new_token, new_data)
 
-    def save_device_authorization(
+    async def save_device_authorization(
         self,
         device_code: str,
         user_code: str,
         data: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
-        self._device_store.save_device_authorization(device_code, user_code, data, ttl_seconds)
+        await self._device_store.save_device_authorization(device_code, user_code, data, ttl_seconds)
 
-    def save_device_code(
+    async def save_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
         ttl_seconds: int,
     ) -> None:
-        self._device_store.save_device_code(device_code, data, ttl_seconds)
+        await self._device_store.save_device_code(device_code, data, ttl_seconds)
 
-    def get_device_code(self, device_code: str) -> dict[str, Any] | None:
-        return self._device_store.get_device_code(device_code)
+    async def get_device_code(self, device_code: str) -> dict[str, Any] | None:
+        return await self._device_store.get_device_code(device_code)
 
-    def update_device_code(
+    async def update_device_code(
         self,
         device_code: str,
         data: dict[str, Any],
     ) -> bool:
-        return self._device_store.update_device_code(device_code, data)
+        return await self._device_store.update_device_code(device_code, data)
 
-    def save_user_code(
+    async def save_user_code(
         self,
         user_code: str,
         device_code: str,
         ttl_seconds: int,
     ) -> None:
-        self._device_store.save_user_code(user_code, device_code, ttl_seconds)
+        await self._device_store.save_user_code(user_code, device_code, ttl_seconds)
 
-    def get_user_code(self, user_code: str) -> str | None:
-        return self._device_store.get_user_code(user_code)
+    async def get_user_code(self, user_code: str) -> str | None:
+        return await self._device_store.get_user_code(user_code)
 
-    def delete_user_code(self, user_code: str) -> None:
-        self._device_store.delete_user_code(user_code)
+    async def delete_user_code(self, user_code: str) -> None:
+        await self._device_store.delete_user_code(user_code)
 
-    def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
-        return self._device_store.consume_device_code(device_code)
+    async def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
+        return await self._device_store.consume_device_code(device_code)
 
-    def consume_device_code_and_save_refresh_token(
+    async def consume_device_code_and_save_refresh_token(
         self,
         device_code: str,
         refresh_token: str,
@@ -621,7 +621,7 @@ class DownstreamOAuthStateStore:
         expected_user_id: str,
         expected_server_path: str,
     ) -> dict[str, Any] | None:
-        return self._device_store.consume_device_code_and_save_refresh_token(
+        return await self._device_store.consume_device_code_and_save_refresh_token(
             device_code,
             refresh_token,
             refresh_data,

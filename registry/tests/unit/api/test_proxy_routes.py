@@ -38,6 +38,7 @@ from registry.constants import ProxyOutcome, UrlElicitationInputKey
 from registry.core.config import settings
 from registry.core.proxy_call import ProxyCall
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
+from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.exceptions import (
     DownstreamAuthRejectedException,
     InternalServerException,
@@ -92,18 +93,10 @@ def _acl_service(*, denied: bool = False):
     return service
 
 
-def _consent_store(*, has_server_consent: bool = True):
-    store = Mock()
+def _consent_store(*, has_server_consent: bool = True) -> Mock:
+    store = Mock(spec=ConsentStore)
     store.has_server_consent.return_value = has_server_consent
     return store
-
-
-class _PendingConsentStore:
-    def __init__(self) -> None:
-        self.pending: dict[str, dict] = {}
-
-    def save(self, nonce: str, data: dict) -> None:
-        self.pending[nonce] = data
 
 
 def _post_request(user_id: str, server_path: str = "github") -> Request:
@@ -402,7 +395,7 @@ async def test_post_proxy_without_server_consent_returns_url_elicitation(monkeyp
         "registry.api.proxy_routes._parse_json_rpc_body",
         AsyncMock(return_value={"jsonrpc": "2.0", "method": "tools/call", "id": 1}),
     )
-    pending_store = _PendingConsentStore()
+    pending_store = Mock(spec=PendingConsentStore)
     consent_store = _consent_store(has_server_consent=False)
     auth_context = {**_AUTH_CONTEXT, "client_id": INTERACTIVE_CLIENT_ID}
 
@@ -425,15 +418,15 @@ async def test_post_proxy_without_server_consent_returns_url_elicitation(monkeyp
     assert body["error"]["data"]["elicitations"][0]["mode"] == "url"
     assert "/consent/server?nonce=" in body["error"]["data"]["elicitations"][0]["url"]
     UUID(body["error"]["data"]["elicitations"][0]["elicitationId"])
-    assert len(pending_store.pending) == 1
-    pending = next(iter(pending_store.pending.values()))
+    pending_store.save.assert_awaited_once()
+    _, pending = pending_store.save.await_args.args
     assert pending == {
         "consent_flow": "server",
         "user_id": VALID_OBJECT_ID,
         "client_id": INTERACTIVE_CLIENT_ID,
         "server_path": "/github",
     }
-    consent_store.has_server_consent.assert_called_once_with(
+    consent_store.has_server_consent.assert_awaited_once_with(
         VALID_OBJECT_ID,
         INTERACTIVE_CLIENT_ID,
         "/github",
@@ -458,7 +451,7 @@ async def test_post_proxy_without_server_consent_allows_handshake_methods(monkey
         proxy_client=Mock(),
         acl_service=_acl_service(),
         consent_store=consent_store,
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     body = json.loads(resp.body)
@@ -468,7 +461,7 @@ async def test_post_proxy_without_server_consent_allows_handshake_methods(monkey
     assert "result" not in body
     assert body["error"]["code"] == -32003
     assert "disabled" in body["error"]["message"].lower()
-    consent_store.has_server_consent.assert_not_called()
+    consent_store.has_server_consent.assert_not_awaited()
 
 
 @pytest.mark.parametrize("method", ["initialize", "tools/list"])
@@ -491,7 +484,7 @@ async def test_post_proxy_wrong_transport_returns_jsonrpc_error_for_handshake(mo
         proxy_client=Mock(),
         acl_service=_acl_service(),
         consent_store=_consent_store(),
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     body = json.loads(resp.body)
@@ -521,7 +514,7 @@ async def test_post_proxy_wrong_transport_returns_iserror_result_for_tools_call(
         proxy_client=Mock(),
         acl_service=_acl_service(),
         consent_store=_consent_store(),
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     body = json.loads(resp.body)
@@ -558,7 +551,7 @@ async def test_post_proxy_disabled_tool_refuses_tools_call_before_forwarding(mon
         proxy_client=Mock(),
         acl_service=_acl_service(),
         consent_store=_consent_store(),
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     body = json.loads(resp.body)
@@ -596,7 +589,7 @@ async def test_post_proxy_enabled_tool_still_forwards(monkeypatch):
         proxy_client=Mock(),
         acl_service=_acl_service(),
         consent_store=_consent_store(),
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     assert resp.status_code == 200
@@ -623,7 +616,7 @@ async def test_post_proxy_disabled_tools_do_not_gate_handshake_methods(monkeypat
         proxy_client=Mock(),
         acl_service=_acl_service(),
         consent_store=_consent_store(),
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     assert resp.status_code == 200
@@ -647,7 +640,7 @@ async def test_post_proxy_disabled_tool_refused_before_consent_gate(monkeypatch)
     )
     forward = AsyncMock(return_value=Response(status_code=500))
     monkeypatch.setattr("registry.api.proxy_routes.proxy_to_mcp_server", forward)
-    pending_store = _PendingConsentStore()
+    pending_store = Mock(spec=PendingConsentStore)
     consent_store = _consent_store(has_server_consent=False)
     auth_context = {**_AUTH_CONTEXT, "client_id": INTERACTIVE_CLIENT_ID}
 
@@ -672,8 +665,8 @@ async def test_post_proxy_disabled_tool_refused_before_consent_gate(monkeypatch)
     assert "delete_repo" in body["result"]["content"][0]["text"]
     assert "disabled" in body["result"]["content"][0]["text"].lower()
     # ...not a consent / URL elicitation response...
-    consent_store.has_server_consent.assert_not_called()
-    assert pending_store.pending == {}
+    consent_store.has_server_consent.assert_not_awaited()
+    pending_store.save.assert_not_awaited()
     # ...and nothing reaches the downstream server.
     forward.assert_not_called()
 
@@ -684,7 +677,7 @@ async def test_post_proxy_headless_agent_bypasses_server_consent(monkeypatch):
         AsyncMock(return_value={"jsonrpc": "2.0", "method": "tools/call", "id": 1}),
     )
     consent_store = _consent_store(has_server_consent=False)
-    pending_store = _PendingConsentStore()
+    pending_store = Mock(spec=PendingConsentStore)
     auth_context = {**_AUTH_CONTEXT, "client_id": settings.headless_agent_client_id}
 
     resp = await dynamic_mcp_post_proxy(
@@ -702,8 +695,8 @@ async def test_post_proxy_headless_agent_bypasses_server_consent(monkeypatch):
 
     body = json.loads(resp.body)
     assert "disabled" in body["result"]["content"][0]["text"].lower()
-    consent_store.has_server_consent.assert_not_called()
-    assert pending_store.pending == {}
+    consent_store.has_server_consent.assert_not_awaited()
+    pending_store.save.assert_not_awaited()
 
 
 async def test_post_proxy_headless_agent_still_enforces_acl(monkeypatch):
@@ -724,13 +717,13 @@ async def test_post_proxy_headless_agent_still_enforces_acl(monkeypatch):
         proxy_client=Mock(),
         acl_service=_acl_service(denied=True),
         consent_store=consent_store,
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
     body = json.loads(resp.body)
     assert body["result"]["isError"] is True
     assert "Access denied" in body["result"]["content"][0]["text"]
-    consent_store.has_server_consent.assert_not_called()
+    consent_store.has_server_consent.assert_not_awaited()
 
 
 async def test_get_proxy_acl_denied_returns_403():
@@ -1484,9 +1477,9 @@ async def _direct_run(
     statuses: tuple[int, ...] = (200,),
     server: SimpleNamespace | None = None,
     store: Mock | None = None,
-    pending: _PendingConsentStore | Mock | None = None,
+    pending: Mock | None = None,
     acl: Mock | None = None,
-) -> tuple[Response, list[httpx2.Request], AsyncMock, Mock, _PendingConsentStore | Mock]:
+) -> tuple[Response, list[httpx2.Request], AsyncMock, Mock, Mock]:
     requests = []
     statuses = iter(statuses)
 
@@ -1502,7 +1495,7 @@ async def _direct_run(
     builder = AsyncMock(side_effect=build)
     monkeypatch.setattr(proxy_routes, "build_authenticated_headers", builder)
     store = store if store is not None else _consent_store(has_server_consent=consent)
-    pending = pending if pending is not None else _PendingConsentStore()
+    pending = pending if pending is not None else Mock(spec=PendingConsentStore)
     oauth = Mock(recover_from_unauthorized=AsyncMock())
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(downstream)) as client:
         response = await dynamic_mcp_post_proxy(
@@ -1548,8 +1541,8 @@ async def test_direct_list_and_discover_consent_exemption(monkeypatch: pytest.Mo
     response, requests, _, store, pending = await _direct_run(monkeypatch, _direct_message(method))
     assert response.status_code == 200
     assert len(requests) == 1
-    store.has_server_consent.assert_not_called()
-    assert not pending.pending
+    store.has_server_consent.assert_not_awaited()
+    pending.save.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1600,9 +1593,9 @@ async def test_direct_retry_terminal_and_cancel_before_execution(
     assert not requests
     if action != "accept":
         assert "declined or cancelled" in body["result"]["content"][0]["text"]
-        store.has_server_consent.assert_not_called()
+        store.has_server_consent.assert_not_awaited()
         builder.assert_not_awaited()
-        assert not pending.pending
+        pending.save.assert_not_awaited()
 
 
 async def test_direct_consent_then_oauth_prompts_under_authorization_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1635,7 +1628,7 @@ async def test_direct_oauth_decline_stops_before_consent(
     )
     result = json.loads(response.body)["result"]
     assert "declined or cancelled" in result["content"][0]["text"]
-    store.has_server_consent.assert_not_called()
+    store.has_server_consent.assert_not_awaited()
     builder.assert_not_awaited()
     assert not requests
 
@@ -1671,8 +1664,9 @@ async def test_direct_invalid_consumed_fields_are_protocol_errors(monkeypatch: p
     response, requests, builder, store, pending = await _direct_run(monkeypatch, message)
     assert json.loads(response.body)["error"]["code"] == -32602
     builder.assert_not_awaited()
-    store.has_server_consent.assert_not_called()
-    assert not requests and not pending.pending
+    store.has_server_consent.assert_not_awaited()
+    assert not requests
+    pending.save.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1761,7 +1755,7 @@ async def test_direct_redis_failure_is_internal_error(monkeypatch: pytest.Monkey
     from redis.exceptions import RedisError
 
     store = _consent_store(has_server_consent=False)
-    pending = Mock()
+    pending = Mock(spec=PendingConsentStore)
     if operation == "check":
         store.has_server_consent.side_effect = RedisError("private data")
     else:
@@ -1772,27 +1766,21 @@ async def test_direct_redis_failure_is_internal_error(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("operation", ["check", "save"])
-async def test_direct_sync_consent_io_does_not_block_event_loop(
-    monkeypatch: pytest.MonkeyPatch, operation: str
-) -> None:
-    import asyncio
-    import threading
-
-    loop = asyncio.get_running_loop()
+async def test_direct_consent_io_does_not_block_event_loop(monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
     entered = asyncio.Event()
-    release = threading.Event()
+    release = asyncio.Event()
 
-    def blocking(*args: Any) -> bool:
-        loop.call_soon_threadsafe(entered.set)
-        assert release.wait(5), "test failed to release storage operation"
+    async def wait_for_release(*args: Any) -> bool:
+        entered.set()
+        await release.wait()
         return False
 
     store = _consent_store(has_server_consent=False)
-    pending = _PendingConsentStore()
+    pending = Mock(spec=PendingConsentStore)
     if operation == "check":
-        store.has_server_consent.side_effect = blocking
+        store.has_server_consent.side_effect = wait_for_release
     else:
-        pending.save = blocking
+        pending.save.side_effect = wait_for_release
     task = asyncio.create_task(_direct_run(monkeypatch, _direct_message(), store=store, pending=pending))
     try:
         await asyncio.wait_for(entered.wait(), 5)
@@ -1840,7 +1828,7 @@ async def test_direct_consent_exempt_and_accept_still_enforce_acl(monkeypatch: p
     assert "Access denied" in response.body.decode()
     assert not requests
     builder.assert_not_awaited()
-    store.has_server_consent.assert_not_called()
+    store.has_server_consent.assert_not_awaited()
 
 
 @pytest.mark.parametrize("server", [_make_server(enabled=False), _make_server(transport="stdio")])
@@ -2116,7 +2104,7 @@ async def _post(
         proxy_client=downstream,
         acl_service=acl if acl is not None else _acl_service(),
         consent_store=_consent_store(has_server_consent=consent),
-        pending_store=_PendingConsentStore(),
+        pending_store=Mock(spec=PendingConsentStore),
     )
 
 

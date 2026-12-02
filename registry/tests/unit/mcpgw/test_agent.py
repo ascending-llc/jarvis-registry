@@ -31,9 +31,11 @@ from mcp.types import (
 
 from registry.constants import UrlElicitationInputKey
 from registry.core.config import settings
+from registry.mcpgw.core.client_info_store import ClientInfoStore
 from registry.mcpgw.tools import agent, utils
 from registry.mcpgw.tools.agent import AgentMessageInput, _convert_response, execute_agent_impl
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
+from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.workflows.a2a_client import A2ACallResult
 
 
@@ -61,7 +63,7 @@ def _make_ctx(
     acl_service = MagicMock()
     acl_service.get_accessible_resource_ids = AsyncMock(return_value=accessible)
 
-    consent_store = MagicMock()
+    consent_store = MagicMock(spec=ConsentStore)
     consent_store.has_agent_consent.return_value = True
     lifespan_context = SimpleNamespace(
         jwt_signing_config=jwt_config or SimpleNamespace(),
@@ -69,8 +71,8 @@ def _make_ctx(
         or SimpleNamespace(get_client=AsyncMock(return_value=SimpleNamespace())),
         acl_service=acl_service,
         consent_store=consent_store,
-        pending_consent_store=MagicMock(),
-        client_info_store=MagicMock(),
+        pending_consent_store=MagicMock(spec=PendingConsentStore),
+        client_info_store=MagicMock(spec=ClientInfoStore),
     )
     request_state = SimpleNamespace(user={"user_id": user_id, "client_id": client_id})
     # Pre-seed the per-request memo so get_client_params() returns None without a Redis GET.
@@ -198,13 +200,13 @@ async def test_execute_agent_without_agent_consent_returns_elicitation():
     assert "explicit consent" in result.content[0].text
     assert "/consent/agent?nonce=" in result.content[0].text
     mock_call.assert_not_awaited()
-    ctx.request_context.lifespan_context.consent_store.has_agent_consent.assert_called_once_with(
+    ctx.request_context.lifespan_context.consent_store.has_agent_consent.assert_awaited_once_with(
         "507f1f77bcf86cd799439011",
         INTERACTIVE_CLIENT_ID,
         "/test-agent",
     )
-    ctx.request_context.lifespan_context.pending_consent_store.save.assert_called_once()
-    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.call_args.args
+    ctx.request_context.lifespan_context.pending_consent_store.save.assert_awaited_once()
+    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.await_args.args
     assert pending["consent_flow"] == "agent"
     assert pending["agent_path"] == "/test-agent"
     assert pending["elicitation_id"]
@@ -237,7 +239,7 @@ async def test_execute_agent_without_consent_modern_returns_input_required():
     assert "/consent/agent?nonce=" in params.url
     assert result.request_state is None
     mock_call.assert_not_awaited()
-    ctx.request_context.lifespan_context.pending_consent_store.save.assert_called_once()
+    ctx.request_context.lifespan_context.pending_consent_store.save.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -246,7 +248,7 @@ async def test_execute_agent_without_consent_raises_url_elicitation_for_capable_
     ctx = _make_ctx(client_id=INTERACTIVE_CLIENT_ID, accessible_agent_ids=[valid_id])
     ctx.request_context.lifespan_context.consent_store.has_agent_consent.return_value = False
     target_agent = _make_agent(valid_id)
-    monkeypatch.setattr(utils, "_support_url_elicitation", lambda _client_params: True)
+    monkeypatch.setattr(utils, "_support_url_elicitation", AsyncMock(return_value=True))
 
     with (
         patch("registry.mcpgw.tools.agent.A2AAgent") as mock_model,
@@ -261,7 +263,7 @@ async def test_execute_agent_without_consent_raises_url_elicitation_for_capable_
     mock_call.assert_not_awaited()
     raised_elicitation_id = exc_info.value.elicitations[0].elicitation_id
     assert raised_elicitation_id
-    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.call_args.args
+    _, pending = ctx.request_context.lifespan_context.pending_consent_store.save.await_args.args
     assert pending["elicitation_id"] == raised_elicitation_id
     # Clients that stringify -32042 only show the model the message, so it must carry the URL itself.
     consent_url = exc_info.value.elicitations[0].url
@@ -285,7 +287,7 @@ async def test_execute_agent_headless_client_bypasses_consent_check():
 
         await execute_agent_impl(valid_id, _msg("Do something"), ctx)
 
-    ctx.request_context.lifespan_context.consent_store.has_agent_consent.assert_not_called()
+    ctx.request_context.lifespan_context.consent_store.has_agent_consent.assert_not_awaited()
     mock_call.assert_awaited_once()
 
 
@@ -305,12 +307,12 @@ async def test_execute_agent_existing_agent_consent_bypasses_elicitation():
 
         await execute_agent_impl(valid_id, _msg("Do something"), ctx)
 
-    ctx.request_context.lifespan_context.consent_store.has_agent_consent.assert_called_once_with(
+    ctx.request_context.lifespan_context.consent_store.has_agent_consent.assert_awaited_once_with(
         "507f1f77bcf86cd799439011",
         INTERACTIVE_CLIENT_ID,
         "/test-agent",
     )
-    ctx.request_context.lifespan_context.pending_consent_store.save.assert_not_called()
+    ctx.request_context.lifespan_context.pending_consent_store.save.assert_not_awaited()
     mock_call.assert_awaited_once()
 
 

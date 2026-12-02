@@ -53,7 +53,7 @@ def _extract_authenticated_user_context(ctx: Context[McpAppContext]) -> UserCont
     return user_context
 
 
-def get_client_params(ctx: Context[McpAppContext]) -> InitializeRequestParams | None:
+async def get_client_params(ctx: Context[McpAppContext]) -> InitializeRequestParams | None:
     """Load this request's cached client ``initialize`` params, at most one Redis GET per request.
 
     The source depends on the protocol era. On a 2026-07-28 request the SDK builds
@@ -80,7 +80,7 @@ def get_client_params(ctx: Context[McpAppContext]) -> InitializeRequestParams | 
         if user_context is not None:
             key = ctx.request_context.lifespan_context.client_info_store.key_for(user_context)
             if key is not None:
-                params = ctx.request_context.lifespan_context.client_info_store.load(key)
+                params = await ctx.request_context.lifespan_context.client_info_store.load(key)
 
     request.state.mcp_client_params = params
     return params
@@ -96,7 +96,7 @@ def _negotiated_protocol_version(requested: str | int) -> str:
     return requested if requested in HANDSHAKE_PROTOCOL_VERSIONS else LATEST_HANDSHAKE_VERSION
 
 
-def _support_url_elicitation(ctx: Context[McpAppContext]) -> bool:
+async def _support_url_elicitation(ctx: Context[McpAppContext]) -> bool:
     """Return whether this request's MCP client supports URL-mode elicitation.
 
     On 2026-07-28 the client declares capabilities through the request ``_meta`` even when it omits
@@ -118,7 +118,7 @@ def _support_url_elicitation(ctx: Context[McpAppContext]) -> bool:
         elicitation = capabilities.elicitation
         return elicitation is not None and elicitation.url is not None
 
-    client_params = get_client_params(ctx)
+    client_params = await get_client_params(ctx)
     if client_params is None:
         return False
 
@@ -172,7 +172,7 @@ def _declined_authorization_result() -> CallToolResult:
     )
 
 
-def _build_url_elicitation_result(
+async def _build_url_elicitation_result(
     ctx: Context[McpAppContext],
     auth_url: str,
     llm_template: str,
@@ -211,7 +211,7 @@ def _build_url_elicitation_result(
         logger.info("Modern URL elicitation retry accepted but the check still failed; returning URL text.")
         return CallToolResult(content=[TextContent(type="text", text=llm_message)], isError=True)
 
-    supported = _support_url_elicitation(ctx)
+    supported = await _support_url_elicitation(ctx)
 
     # 2. Modern first round: deliver URL elicitation as an input_required tool result. No request_state is
     #    sealed (the gate re-checks consent and tokens on the retry). elicitation_id stays off the wire —
@@ -241,7 +241,7 @@ def _build_url_elicitation_result(
         )
 
     # 4. Fallback: plain-text CallToolResult for clients that do not support URL elicitation.
-    client_params = get_client_params(ctx)
+    client_params = await get_client_params(ctx)
     if client_params is None:
         logger.info(
             "Not using URL mode elicitation (no cached client params, elicitation ID found: %s). "

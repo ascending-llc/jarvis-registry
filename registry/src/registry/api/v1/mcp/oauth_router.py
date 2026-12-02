@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 import secrets
@@ -10,7 +9,7 @@ from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from bson import ObjectId
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from redis import Redis
+from redis.asyncio import Redis
 
 from registry_pkgs.core.consent_store import (
     ConsentStore,
@@ -223,7 +222,7 @@ def _client_branding_from_meta(meta: dict[str, Any] | None) -> ClientBranding | 
     return meta.get("client_branding")
 
 
-def _build_downstream_client_redirect(
+async def _build_downstream_client_redirect(
     flow: OAuthFlow | None,
     redis_client: Redis,
 ) -> RedirectResponse | None:
@@ -250,7 +249,7 @@ def _build_downstream_client_redirect(
     if grant_id is not None:
         code_data["consent_grant_id"] = grant_id
 
-    _ = redis_client.setex(
+    await redis_client.setex(
         downstream_mcp_code_key(b_code),
         DownstreamOAuthConstants.CODE_TTL_SECONDS,
         json.dumps(code_data),
@@ -315,7 +314,7 @@ def _get_verified_mcp_client_context(
     return flow.metadata.mcp_client_context if flow.metadata else None
 
 
-def _mark_completed_device_flow_approved(
+async def _mark_completed_device_flow_approved(
     flow: OAuthFlow | None,
     store: DownstreamOAuthStoreProtocol,
 ) -> None:
@@ -326,7 +325,7 @@ def _mark_completed_device_flow_approved(
     """
     if not (flow and flow.metadata and flow.metadata.device_code):
         return
-    if not mark_device_approved(flow.metadata.device_code, flow.user_id, store):
+    if not await mark_device_approved(flow.metadata.device_code, flow.user_id, store):
         logger.warning(
             f"[MCP OAuth] Device authorization expired before the downstream OAuth callback "
             f"completed: device_code={flow.metadata.device_code}"
@@ -398,7 +397,7 @@ async def oauth_callback(
         flow = await flow_manager.get_flow(flow_id)
         if flow and flow.status == OAuthFlowStatus.COMPLETED:
             logger.warning(f"[MCP OAuth] Flow already completed, preventing duplicate token exchange: {flow_id}")
-            await asyncio.to_thread(_mark_completed_device_flow_approved, flow, store)
+            await _mark_completed_device_flow_approved(flow, store)
             return _redirect_to_page(request, server_path, flag="success")
 
         success, error_msg = await mcp_service.oauth_service.complete_oauth_flow(
@@ -423,10 +422,10 @@ async def oauth_callback(
         # 5. Reconnect/notification are best effort; device-state finalization is required.
         client_branding = _client_branding_from_meta(state_dict.get("meta"))
 
-        await asyncio.to_thread(_mark_completed_device_flow_approved, flow, store)
+        await _mark_completed_device_flow_approved(flow, store)
 
         # 6. MCP-client-initiated flows redirect back to the client;
-        downstream_redirect = await asyncio.to_thread(_build_downstream_client_redirect, flow, redis_client)
+        downstream_redirect = await _build_downstream_client_redirect(flow, redis_client)
         if downstream_redirect is not None:
             logger.info(f"[MCP OAuth] Downstream MCP-client flow complete for {server_path}; redirecting to client")
             return downstream_redirect
@@ -731,13 +730,12 @@ async def _build_downstream_authorize_redirect(
     if not server:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Server not found for path '{server_path}'")
 
-    client_metadata = await asyncio.to_thread(store.get_client, client_id)
+    client_metadata = await store.get_client(client_id)
     redirect_error = _validate_registered_redirect_uri(client_metadata, redirect_uri)
     if redirect_error is not None:
         if is_safe_unverified_redirect_target(redirect_uri, _trusted_error_redirect_uris()):
             nonce = secrets.token_urlsafe(32)
-            await asyncio.to_thread(
-                pending_store.save,
+            await pending_store.save(
                 nonce,
                 {
                     "flow_type": _DOWNSTREAM_ERROR_FLOW_TYPE,
@@ -758,11 +756,10 @@ async def _build_downstream_authorize_redirect(
 
     grant_id = None
     if client_id != settings.jwt_token_config.registry_client_id:
-        grant_id = await asyncio.to_thread(consent_store.get_client_grant_id, user_id, client_id)
+        grant_id = await consent_store.get_client_grant_id(user_id, client_id)
     if client_id != settings.jwt_token_config.registry_client_id and grant_id is None:
         nonce = secrets.token_urlsafe(32)
-        await asyncio.to_thread(
-            pending_store.save,
+        await pending_store.save(
             nonce,
             {
                 PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.DOWNSTREAM,
@@ -912,7 +909,7 @@ def _downstream_refresh_data(
     return data
 
 
-def _resolve_downstream_consent_grant(
+async def _resolve_downstream_consent_grant(
     consent_store: ConsentStore,
     user_id: str,
     client_id: str,
@@ -921,7 +918,7 @@ def _resolve_downstream_consent_grant(
     """Return ``(grant_id_to_carry, error)``; the registry app is consent-exempt and carries none."""
     if client_id == settings.jwt_token_config.registry_client_id:
         return None, None
-    if not consent_grant_matches(consent_store.get_client_grant_id(user_id, client_id), presented):
+    if not consent_grant_matches(await consent_store.get_client_grant_id(user_id, client_id), presented):
         return None, _oauth_token_error("invalid_grant", "User consent is required. Restart the authorization flow.")
     return effective_consent_grant_id(presented), None
 
@@ -955,7 +952,7 @@ def _downstream_token_response(access_token: str, refresh_token: str) -> JSONRes
     )
 
 
-def _downstream_authorization_code_grant(
+async def _downstream_authorization_code_grant(
     *,
     store: DownstreamOAuthStoreProtocol,
     consent_store: ConsentStore,
@@ -972,10 +969,10 @@ def _downstream_authorization_code_grant(
     if not code or not code_verifier or not redirect_uri:
         return _oauth_token_error("invalid_request", "code, code_verifier and redirect_uri are required")
 
-    if not store.validate_client_credentials(client_id, client_secret):
+    if not await store.validate_client_credentials(client_id, client_secret):
         return _oauth_token_error("invalid_client", "invalid client credentials")
 
-    raw = redis_client.getdel(downstream_mcp_code_key(code))
+    raw = await redis_client.getdel(downstream_mcp_code_key(code))
     if not raw:
         return _oauth_token_error("invalid_grant", "invalid or expired code")
 
@@ -1004,7 +1001,7 @@ def _downstream_authorization_code_grant(
     if user_id != bound_user_id or server_path != bound_server_path:
         return _oauth_token_error("invalid_grant", "code does not match this endpoint")
 
-    effective_grant_id, consent_error = _resolve_downstream_consent_grant(
+    effective_grant_id, consent_error = await _resolve_downstream_consent_grant(
         consent_store, user_id, client_id, entry.get("consent_grant_id")
     )
     if consent_error is not None:
@@ -1012,7 +1009,7 @@ def _downstream_authorization_code_grant(
 
     access_token = _mint_downstream_access_token(bound_user_id, client_id, bound_server_path)
     refresh_token = secrets.token_urlsafe(32)
-    store.save_refresh_token(
+    await store.save_refresh_token(
         refresh_token,
         _downstream_refresh_data(client_id, bound_user_id, bound_server_path, effective_grant_id),
     )
@@ -1021,7 +1018,7 @@ def _downstream_authorization_code_grant(
     return _downstream_token_response(access_token, refresh_token)
 
 
-def _downstream_refresh_token_grant(
+async def _downstream_refresh_token_grant(
     *,
     store: DownstreamOAuthStoreProtocol,
     consent_store: ConsentStore,
@@ -1039,27 +1036,27 @@ def _downstream_refresh_token_grant(
     if not refresh_token:
         return _oauth_token_error("invalid_request", "refresh_token is required")
 
-    token_data = store.get_refresh_token(refresh_token)
+    token_data = await store.get_refresh_token(refresh_token)
     if token_data is None:
         return _oauth_token_error("invalid_grant", "invalid or expired refresh_token")
 
     if token_data.get("client_id") != client_id:
         return _oauth_token_error("invalid_client", "client_id mismatch")
 
-    if not store.validate_client_credentials(client_id, client_secret):
+    if not await store.validate_client_credentials(client_id, client_secret):
         return _oauth_token_error("invalid_client", "invalid client credentials")
 
     if token_data.get("user_id") != user_id or token_data.get("server_path") != server_path:
         return _oauth_token_error("invalid_grant", "refresh_token does not match this endpoint")
 
-    effective_grant_id, consent_error = _resolve_downstream_consent_grant(
+    effective_grant_id, consent_error = await _resolve_downstream_consent_grant(
         consent_store, user_id, client_id, token_data.get("consent_grant_id")
     )
     if consent_error is not None:
         return consent_error
 
     new_refresh_token = secrets.token_urlsafe(32)
-    rotated = store.rotate_refresh_token(
+    rotated = await store.rotate_refresh_token(
         old_token=refresh_token,
         new_token=new_refresh_token,
         new_data=_downstream_refresh_data(client_id, user_id, server_path, effective_grant_id),
@@ -1072,7 +1069,7 @@ def _downstream_refresh_token_grant(
     return _downstream_token_response(access_token, new_refresh_token)
 
 
-def _downstream_device_code_grant(
+async def _downstream_device_code_grant(
     *,
     store: DownstreamOAuthStoreProtocol,
     consent_store: ConsentStore,
@@ -1086,10 +1083,10 @@ def _downstream_device_code_grant(
     if not device_code:
         return _oauth_token_error("invalid_request", "device_code is required")
 
-    if not store.validate_client_credentials(client_id, client_secret):
+    if not await store.validate_client_credentials(client_id, client_secret):
         return _oauth_token_error("invalid_client", "invalid client credentials")
 
-    device_data = store.get_device_code(device_code)
+    device_data = await store.get_device_code(device_code)
     if device_data is None:
         return _oauth_token_error("invalid_grant", "device_code not found")
 
@@ -1121,7 +1118,7 @@ def _downstream_device_code_grant(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    effective_grant_id, consent_error = _resolve_downstream_consent_grant(
+    effective_grant_id, consent_error = await _resolve_downstream_consent_grant(
         consent_store, user_id, client_id, device_data.get("consent_grant_id")
     )
     if consent_error is not None:
@@ -1132,7 +1129,7 @@ def _downstream_device_code_grant(
 
     # Atomically validate/consume the device code and persist the refresh token. A Redis failure
     # leaves the approved device code intact so the client can safely retry.
-    consumed_data = store.consume_device_code_and_save_refresh_token(
+    consumed_data = await store.consume_device_code_and_save_refresh_token(
         device_code,
         refresh_token,
         _downstream_refresh_data(client_id, user_id, server_path, effective_grant_id),
@@ -1171,8 +1168,7 @@ async def downstream_oauth_token(
     """
     try:
         if grant_type == "authorization_code":
-            return await asyncio.to_thread(
-                _downstream_authorization_code_grant,
+            return await _downstream_authorization_code_grant(
                 store=store,
                 consent_store=consent_store,
                 redis_client=redis_client,
@@ -1186,8 +1182,7 @@ async def downstream_oauth_token(
             )
 
         if grant_type == "refresh_token":
-            return await asyncio.to_thread(
-                _downstream_refresh_token_grant,
+            return await _downstream_refresh_token_grant(
                 store=store,
                 consent_store=consent_store,
                 user_id=user_id,
@@ -1198,8 +1193,7 @@ async def downstream_oauth_token(
             )
 
         if grant_type == DEVICE_CODE_GRANT_TYPE:
-            return await asyncio.to_thread(
-                _downstream_device_code_grant,
+            return await _downstream_device_code_grant(
                 store=store,
                 consent_store=consent_store,
                 user_id=user_id,

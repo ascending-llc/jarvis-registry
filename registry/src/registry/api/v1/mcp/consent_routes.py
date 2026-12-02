@@ -1,6 +1,5 @@
 """Consent APIs for MCP direct-connect authorization flows."""
 
-import asyncio
 import logging
 from typing import Any, Literal
 
@@ -93,7 +92,7 @@ def _untagged_pending_consent_flow(pending: dict[str, Any]) -> PendingConsentFlo
     return None
 
 
-def _load_pending_consent(
+async def _load_pending_consent(
     pending_store: PendingConsentStore,
     nonce: str,
     user_id: str | None,
@@ -101,30 +100,30 @@ def _load_pending_consent(
     *,
     consume: bool = False,
 ) -> dict[str, Any]:
-    pending = pending_store.peek(nonce)
+    pending = await pending_store.peek(nonce)
     if not user_id or pending is None or pending.get("user_id") != user_id or _pending_consent_flow(pending) != flow:
         raise HTTPException(status_code=404, detail=_CONSENT_NOT_FOUND)
     # GETDEL chooses a single winner if two decisions race or the link expires.
-    if consume and pending_store.consume(nonce) != pending:
+    if consume and await pending_store.consume(nonce) != pending:
         raise HTTPException(status_code=404, detail=_CONSENT_NOT_FOUND)
     return pending
 
 
-def _peek_downstream_error_consent(
+async def _peek_downstream_error_consent(
     pending_store: PendingConsentStore,
     nonce: str,
 ) -> dict[str, Any] | None:
-    pending = pending_store.peek(nonce)
+    pending = await pending_store.peek(nonce)
     if pending is None or pending.get("flow_type") != _DOWNSTREAM_ERROR_FLOW_TYPE:
         return None
     return pending
 
 
-def _consume_downstream_error_consent(
+async def _consume_downstream_error_consent(
     pending_store: PendingConsentStore,
     nonce: str,
 ) -> dict[str, Any] | None:
-    pending = pending_store.consume(nonce)
+    pending = await pending_store.consume(nonce)
     if pending is None or pending.get("flow_type") != _DOWNSTREAM_ERROR_FLOW_TYPE:
         return None
     return pending
@@ -141,7 +140,7 @@ async def resolve_device_code(
 ) -> dict[str, str]:
     """Resolve a human-entered code to the stable nonce consumed by the existing consent UI."""
     try:
-        return {"nonce": resolve_device_nonce(user_code, store)}
+        return {"nonce": await resolve_device_nonce(user_code, store)}
     except DeviceCodeNotFoundError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -160,11 +159,11 @@ async def get_downstream_consent_context(
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> DownstreamConsentContext:
     try:
-        pending = await asyncio.to_thread(
-            _load_pending_consent, pending_store, nonce, user_context["user_id"], PendingConsentFlow.DOWNSTREAM
+        pending = await _load_pending_consent(
+            pending_store, nonce, user_context["user_id"], PendingConsentFlow.DOWNSTREAM
         )
 
-        client_metadata = store.get_client(pending["client_id"]) or {}
+        client_metadata = await store.get_client(pending["client_id"]) or {}
         return DownstreamConsentContext(
             client_name=client_metadata.get("client_name", "Unknown application"),
             client_uri=client_metadata.get("client_uri"),
@@ -197,8 +196,7 @@ async def approve_downstream_consent(
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> dict[str, str]:
     try:
-        pending = await asyncio.to_thread(
-            _load_pending_consent,
+        pending = await _load_pending_consent(
             pending_store,
             body.nonce,
             user_context["user_id"],
@@ -216,19 +214,18 @@ async def approve_downstream_consent(
                     server_service=server_service,
                 )
             except Exception:
-                if not await asyncio.to_thread(mark_device_failed, pending["device_code"], store):
+                if not await mark_device_failed(pending["device_code"], store):
                     logger.warning("Device authorization expired while recording a Layer A startup failure")
                 raise
             if auth_url is None:
-                if not await asyncio.to_thread(mark_device_failed, pending["device_code"], store):
+                if not await mark_device_failed(pending["device_code"], store):
                     logger.warning("Device authorization expired while recording a Layer A startup failure")
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Failed to initiate downstream OAuth flow",
                 )
             try:
-                await asyncio.to_thread(
-                    persist_device_consent,
+                await persist_device_consent(
                     device_code=pending["device_code"],
                     user_id=pending["user_id"],
                     client_id=pending["client_id"],
@@ -236,13 +233,13 @@ async def approve_downstream_consent(
                     consent_store=consent_store,
                 )
             except Exception:
-                if not await asyncio.to_thread(mark_device_failed, pending["device_code"], store):
+                if not await mark_device_failed(pending["device_code"], store):
                     logger.warning("Device authorization expired while recording a consent persistence failure")
                 raise
             return {"redirect_url": auth_url}
 
         if pending["client_id"] != settings.jwt_token_config.registry_client_id:
-            await asyncio.to_thread(consent_store.grant_client_consent, pending["user_id"], pending["client_id"])
+            await consent_store.grant_client_consent(pending["user_id"], pending["client_id"])
         redirect = await _build_downstream_authorize_redirect(
             user_id=pending["user_id"],
             server_path=pending["server_path"],
@@ -281,11 +278,9 @@ async def get_server_consent_context(
     server_service: ServerServiceV1 = Depends(get_server_service),
 ) -> dict[str, str | int | None]:
     try:
-        pending = await asyncio.to_thread(
-            _load_pending_consent, pending_store, nonce, user_context["user_id"], PendingConsentFlow.SERVER
-        )
+        pending = await _load_pending_consent(pending_store, nonce, user_context["user_id"], PendingConsentFlow.SERVER)
 
-        client_metadata = store.get_client(pending["client_id"]) or {}
+        client_metadata = await store.get_client(pending["client_id"]) or {}
         server = await server_service.get_server_by_path(pending["server_path"])
         return {
             "client_name": client_metadata.get("client_name", "Unknown application"),
@@ -302,7 +297,7 @@ async def get_server_consent_context(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error") from e
 
 
-def _approve_resource_consent(
+async def _approve_resource_consent(
     resource: Literal[PendingConsentFlow.SERVER, PendingConsentFlow.AGENT],
     nonce: str,
     user_id: str | None,
@@ -311,7 +306,7 @@ def _approve_resource_consent(
 ) -> dict[str, str | None]:
     try:
         path_field = f"{resource}_path"
-        pending = _load_pending_consent(pending_store, nonce, user_id, resource, consume=True)
+        pending = await _load_pending_consent(pending_store, nonce, user_id, resource, consume=True)
         client_id = pending["client_id"]
         category = resolve_client_category(client_id, settings.jwt_token_config)
         grant = (
@@ -319,7 +314,7 @@ def _approve_resource_consent(
             if resource == PendingConsentFlow.SERVER
             else consent_store.grant_agent_consent
         )
-        if not grant(
+        if not await grant(
             pending["user_id"], client_id, pending[path_field], require_app_consent=requires_app_consent(category)
         ):
             raise HTTPException(status_code=409, detail=_APP_REVOKED_DETAIL)
@@ -339,8 +334,7 @@ async def approve_server_consent(
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> dict[str, str | None]:
-    return await asyncio.to_thread(
-        _approve_resource_consent,
+    return await _approve_resource_consent(
         PendingConsentFlow.SERVER,
         body.nonce,
         user_context["user_id"],
@@ -358,11 +352,9 @@ async def get_agent_consent_context(
     agent_service: A2AAgentService = Depends(get_a2a_agent_service),
 ) -> dict[str, str | int | None]:
     try:
-        pending = await asyncio.to_thread(
-            _load_pending_consent, pending_store, nonce, user_context["user_id"], PendingConsentFlow.AGENT
-        )
+        pending = await _load_pending_consent(pending_store, nonce, user_context["user_id"], PendingConsentFlow.AGENT)
 
-        client_metadata = store.get_client(pending["client_id"]) or {}
+        client_metadata = await store.get_client(pending["client_id"]) or {}
         agent = await agent_service.get_agent_by_path(pending["agent_path"])
         agent_name = agent.config.title if agent and agent.config else agent.card.name if agent and agent.card else None
         return {
@@ -387,8 +379,7 @@ async def approve_agent_consent(
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> dict[str, str | None]:
-    return await asyncio.to_thread(
-        _approve_resource_consent,
+    return await _approve_resource_consent(
         PendingConsentFlow.AGENT,
         body.nonce,
         user_context["user_id"],
@@ -412,11 +403,9 @@ async def _deny_consent(
     ``access_denied``; other consent flows record nothing new and are gated again on retry.
     """
     try:
-        pending = await asyncio.to_thread(
-            _load_pending_consent, pending_store, nonce, user_context["user_id"], flow, consume=True
-        )
+        pending = await _load_pending_consent(pending_store, nonce, user_context["user_id"], flow, consume=True)
         if pending.get("flow_type") == "device" and store is not None:
-            if not mark_device_denied(pending["device_code"], store):
+            if not await mark_device_denied(pending["device_code"], store):
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
         client_branding = _client_branding_from_meta(pending)
         return {"status": "denied", "client_branding": client_branding}
@@ -450,7 +439,7 @@ async def get_downstream_error_consent_context(
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> dict[str, str | None]:
     try:
-        pending = _peek_downstream_error_consent(pending_store, nonce)
+        pending = await _peek_downstream_error_consent(pending_store, nonce)
         if pending is None or pending["user_id"] != user_context["user_id"]:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
         return {
@@ -473,11 +462,11 @@ async def approve_downstream_error_consent(
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> dict[str, str]:
     try:
-        pending = _peek_downstream_error_consent(pending_store, body.nonce)
+        pending = await _peek_downstream_error_consent(pending_store, body.nonce)
         if pending is None or pending["user_id"] != user_context["user_id"]:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
 
-        consumed = _consume_downstream_error_consent(pending_store, body.nonce)
+        consumed = await _consume_downstream_error_consent(pending_store, body.nonce)
         if consumed is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
 
@@ -502,10 +491,10 @@ async def deny_downstream_error_consent(
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> dict[str, str]:
     try:
-        pending = _peek_downstream_error_consent(pending_store, body.nonce)
+        pending = await _peek_downstream_error_consent(pending_store, body.nonce)
         if pending is None or pending["user_id"] != user_context["user_id"]:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
-        if _consume_downstream_error_consent(pending_store, body.nonce) is None:
+        if await _consume_downstream_error_consent(pending_store, body.nonce) is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
         return {"status": "denied"}
     except HTTPException:

@@ -43,7 +43,7 @@ It solves one of the hardest problems in enterprise AI: giving AI copilots and a
 
 Jarvis Skill Gateway is the private agent skill registry within Jarvis Registry for coding teams that want a customer-operated catalog alongside MCP and agent governance. It manages complete `SKILL.md` packages and individual skill permissions for users and groups. Developers authenticate with the [AI Skills CLI](docs/features/ai-skills-cli.md) to sync accessible packages to Claude Code, Codex, Cursor and GitHub Copilot.
 
-For production planning, use the [documented Helm reference](docs/deployment-guide.md) on an existing Amazon EKS or Azure AKS cluster; Docker Compose is the local starting point. Keep content review in Git, import the reviewed revision into Registry, and verify the installed package in the coding client.
+For production deployment on AWS, start with the [AWS Quickstart (Terraform & EKS)](docs/deploy-aws-quickstart.md) and see the [Deployment Component Reference](docs/deployment-guide.md) (including Azure AKS notes); Docker Compose is the local starting point. Keep content review in Git, import the reviewed revision into Registry, and verify the installed package in the coding client.
 
 | Engineering question | Guide |
 |---|---|
@@ -95,8 +95,8 @@ Full documentation is available at **[jarvisregistry.com](https://jarvisregistry
 
 Cloud-native deployment guides are available for:
 
-- **AWS** — EKS
-- **Azure** — AKS
+- **AWS** — [EKS Quickstart (Terraform)](docs/deploy-aws-quickstart.md) & [Bring Your Own Databases](docs/deploy-databases.md)
+- **Azure** — [AKS Component Reference](docs/deployment-guide.md)
 - **GCP** — GKE
 - **Docker Compose** — Full local stack in under 5 minutes
 

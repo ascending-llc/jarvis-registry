@@ -4,13 +4,14 @@ Pytest configuration and shared fixtures for auth_server tests.
 
 import os
 import secrets
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Generator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from redis.asyncio import Redis
 
 from registry_pkgs.testing.fixtures import disable_dotenv_loading, setup_test_rsa_keys, setup_test_scope_group_ids
 
@@ -36,16 +37,16 @@ class _InMemoryConsentStore:
         self.server_consents: set[tuple[str, str, str]] = set()
         self.default_client_consent = True
 
-    def get_client_grant_id(self, user_id: str, client_id: str) -> str | None:
+    async def get_client_grant_id(self, user_id: str, client_id: str) -> str | None:
         return self.client_consents.get((user_id, client_id), "1" if self.default_client_consent else None)
 
-    def grant_client_consent(self, user_id: str, client_id: str) -> str:
+    async def grant_client_consent(self, user_id: str, client_id: str) -> str:
         return self.client_consents.setdefault((user_id, client_id), secrets.token_urlsafe(16))
 
-    def has_server_consent(self, user_id: str, client_id: str, server_path: str) -> bool:
+    async def has_server_consent(self, user_id: str, client_id: str, server_path: str) -> bool:
         return (user_id, client_id, server_path) in self.server_consents
 
-    def grant_server_consent(self, user_id: str, client_id: str, server_path: str) -> None:
+    async def grant_server_consent(self, user_id: str, client_id: str, server_path: str) -> None:
         self.server_consents.add((user_id, client_id, server_path))
 
 
@@ -53,13 +54,13 @@ class _InMemoryPendingConsentStore:
     def __init__(self) -> None:
         self.pending: dict[str, dict] = {}
 
-    def save(self, nonce: str, data: dict, ttl_seconds: int = 600) -> None:
+    async def save(self, nonce: str, data: dict, ttl_seconds: int = 600) -> None:
         self.pending[nonce] = dict(data)
 
-    def peek(self, nonce: str) -> dict | None:
+    async def peek(self, nonce: str) -> dict | None:
         return self.pending.get(nonce)
 
-    def consume(self, nonce: str) -> dict | None:
+    async def consume(self, nonce: str) -> dict | None:
         return self.pending.pop(nonce, None)
 
 
@@ -67,7 +68,7 @@ test_consent_store = _InMemoryConsentStore()
 test_pending_consent_store = _InMemoryPendingConsentStore()
 
 
-def _seed_default_oauth_state() -> None:
+async def _seed_default_oauth_state() -> None:
     from tests.support.oauth_state_store import test_oauth_state_store
 
     test_oauth_state_store.clear()
@@ -75,7 +76,7 @@ def _seed_default_oauth_state() -> None:
     test_consent_store.server_consents.clear()
     test_consent_store.default_client_consent = True
     test_pending_consent_store.pending.clear()
-    test_oauth_state_store.save_client(
+    await test_oauth_state_store.save_client(
         "mcp-client-test",
         {
             "client_id": "mcp-client-test",
@@ -94,7 +95,7 @@ def _seed_default_oauth_state() -> None:
             "ip_address": "127.0.0.1",
         },
     )
-    test_oauth_state_store.save_client(
+    await test_oauth_state_store.save_client(
         "mcp-client-user-gen",
         {
             "client_id": "mcp-client-user-gen",
@@ -121,7 +122,7 @@ def jwt_rsa_key() -> rsa.RSAPrivateKey:
 @pytest.fixture
 def mock_redis_client() -> Mock:
     """Mock Redis client used by auth-server lifespan tests."""
-    return Mock()
+    return Mock(spec=Redis)
 
 
 @pytest.fixture(autouse=True)
@@ -130,8 +131,8 @@ def mock_auth_server_infra(mock_redis_client: Mock) -> Generator[None, None, Non
     with (
         patch("auth_server.server.init_mongodb", new_callable=AsyncMock),
         patch("auth_server.server.close_mongodb", new_callable=AsyncMock),
-        patch("auth_server.server.create_redis_client", return_value=mock_redis_client),
-        patch("auth_server.server.close_redis_client"),
+        patch("auth_server.server.create_async_redis_client", return_value=mock_redis_client),
+        patch("auth_server.server.close_async_redis_client"),
     ):
         yield
 
@@ -182,9 +183,9 @@ def auth_server_app():
 
 
 @pytest.fixture
-def test_client(auth_server_app) -> Generator[TestClient, None, None]:
+async def test_client(auth_server_app) -> AsyncIterator[TestClient]:
     """Create a test client for the auth server."""
-    _seed_default_oauth_state()
+    await _seed_default_oauth_state()
     with TestClient(auth_server_app) as client:
         yield client
     from tests.support.oauth_state_store import test_oauth_state_store
@@ -209,11 +210,11 @@ def mock_auth_provider():
 
 
 @pytest.fixture
-def clear_device_storage():
+async def clear_device_storage():
     """Clear device flow, client registration, authorization code, and refresh token storage before and after each test."""
     from tests.support.oauth_state_store import test_oauth_state_store
 
-    _seed_default_oauth_state()
+    await _seed_default_oauth_state()
 
     yield
 

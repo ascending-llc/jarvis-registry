@@ -2,9 +2,8 @@
 
 import json
 import logging
-import threading
 import time
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi.responses import JSONResponse
@@ -23,7 +22,7 @@ from registry_pkgs.core.client_categories import (
     DEVICE_CODE_GRANT_TYPE,
     REFRESH_TOKEN_GRANT_TYPE,
 )
-from registry_pkgs.core.consent_store import LEGACY_CONSENT_GRANT_ID
+from registry_pkgs.core.consent_store import LEGACY_CONSENT_GRANT_ID, ConsentStore
 from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken, verify_managed_agent_token
 
 
@@ -31,7 +30,7 @@ from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken, verify_manage
 def service() -> TokenGrantService:
     return TokenGrantService(
         store=InMemoryOAuthStateStore(),
-        consent_store=Mock(),
+        consent_store=Mock(spec=ConsentStore),
     )
 
 
@@ -104,11 +103,11 @@ async def test_exchange_dispatches_supported_grant(
 ) -> None:
     caplog.set_level(logging.INFO, logger="auth_server.services.token_grant_service")
     expected = Mock()
-    with patch.object(service, method_name, new=Mock(return_value=expected)) as grant_method:
+    with patch.object(service, method_name, new=AsyncMock(return_value=expected)) as grant_method:
         response = await service.exchange(grant_request)
 
     assert response is expected
-    grant_method.assert_called_once_with(grant_request)
+    grant_method.assert_awaited_once_with(grant_request)
     assert "client_id: mcp-client-test" in caplog.text
 
 
@@ -129,11 +128,11 @@ def test_validate_request_rejects_non_string_fields() -> None:
 
 async def test_refresh_exchange_returns_invalid_grant_when_rotation_loses_race() -> None:
     store = InMemoryOAuthStateStore()
-    store.save_client(
+    await store.save_client(
         "mcp-client-race",
         {"grant_types": [REFRESH_TOKEN_GRANT_TYPE], "token_endpoint_auth_method": "none"},
     )
-    store.save_refresh_token(
+    await store.save_refresh_token(
         "old-refresh-token",
         {
             "client_id": "mcp-client-race",
@@ -143,7 +142,7 @@ async def test_refresh_exchange_returns_invalid_grant_when_rotation_loses_race()
     )
     service = TokenGrantService(
         store=store,
-        consent_store=Mock(get_client_grant_id=Mock(return_value=LEGACY_CONSENT_GRANT_ID)),
+        consent_store=Mock(spec=ConsentStore, **{"get_client_grant_id.return_value": LEGACY_CONSENT_GRANT_ID}),
     )
     grant_request = RefreshTokenRequest(
         grant_type=REFRESH_TOKEN_GRANT_TYPE,
@@ -163,13 +162,13 @@ async def test_refresh_exchange_returns_invalid_grant_when_rotation_loses_race()
     assert response.status_code == 400
     assert b"refresh token already used" in response.body
     mint.assert_called_once()
-    rotate.assert_called_once()
+    rotate.assert_awaited_once()
 
 
 async def test_refresh_exchange_propagates_unexpected_store_failure() -> None:
-    store = Mock()
+    store = Mock(spec=InMemoryOAuthStateStore)
     store.get_refresh_token.side_effect = RuntimeError("store unavailable")
-    service = TokenGrantService(store=store, consent_store=Mock())
+    service = TokenGrantService(store=store, consent_store=Mock(spec=ConsentStore))
     grant_request = RefreshTokenRequest(
         grant_type=REFRESH_TOKEN_GRANT_TYPE,
         client_id="mcp-client-test",
@@ -180,7 +179,7 @@ async def test_refresh_exchange_propagates_unexpected_store_failure() -> None:
         await service.exchange(grant_request)
 
 
-def _prepare_grant(
+async def _prepare_grant(
     kind: str,
     user_info: dict,
     *,
@@ -189,12 +188,12 @@ def _prepare_grant(
     client_id: str = "mcp-client-identity",
 ) -> tuple[TokenGrantService, OAuthTokenRequest]:
     store = InMemoryOAuthStateStore()
-    store.save_client(client_id, {"grant_types": [kind], "token_endpoint_auth_method": "none"})
+    await store.save_client(client_id, {"grant_types": [kind], "token_endpoint_auth_method": "none"})
     context = {"client_id": client_id, "expires_at": int(time.time()) + 600}
     if presented_grant_id is not None:
         context["consent_grant_id"] = presented_grant_id
     if kind == AUTHORIZATION_CODE_GRANT_TYPE:
-        store.save_authcode(
+        await store.save_authcode(
             "code",
             {
                 **context,
@@ -210,7 +209,7 @@ def _prepare_grant(
             redirect_uri="https://client.example/callback",
         )
     elif kind == DEVICE_CODE_GRANT_TYPE:
-        store.save_device_code(
+        await store.save_device_code(
             "device",
             {
                 **context,
@@ -223,9 +222,11 @@ def _prepare_grant(
         )
         request = DeviceCodeTokenRequest(grant_type=kind, client_id=client_id, device_code="device")
     else:
-        store.save_refresh_token("refresh", {**context, "user_info": user_info, "scope": "mcp-proxy-ops"})
+        await store.save_refresh_token("refresh", {**context, "user_info": user_info, "scope": "mcp-proxy-ops"})
         request = RefreshTokenRequest(grant_type=kind, client_id=client_id, refresh_token="refresh")
-    return TokenGrantService(store, Mock(get_client_grant_id=Mock(return_value=stored_grant_id))), request
+    return TokenGrantService(
+        store, Mock(spec=ConsentStore, **{"get_client_grant_id.return_value": stored_grant_id})
+    ), request
 
 
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE])
@@ -241,7 +242,7 @@ def _prepare_grant(
 async def test_grants_require_the_original_consent_grant(
     kind: str, stored_grant_id: str | None, presented_grant_id: str | None, accepted: bool
 ) -> None:
-    service, request = _prepare_grant(
+    service, request = await _prepare_grant(
         kind,
         {"user_id": "user-123", "username": "user"},
         stored_grant_id=stored_grant_id,
@@ -253,16 +254,16 @@ async def test_grants_require_the_original_consent_grant(
     ):
         response = await service.exchange(request)
 
-    service._consent_store.get_client_grant_id.assert_called_once_with("user-123", request.client_id)
+    service._consent_store.get_client_grant_id.assert_awaited_once_with("user-123", request.client_id)
     if accepted:
         assert not isinstance(response, JSONResponse)
         mint.assert_called_once()
-        assert service._store.get_refresh_token(response.refresh_token)["consent_grant_id"] == stored_grant_id
+        assert (await service._store.get_refresh_token(response.refresh_token))["consent_grant_id"] == stored_grant_id
         claims = verify_managed_agent_token(service._token_config, response.access_token)
         assert "consent_grant_id" not in claims
         if kind == REFRESH_TOKEN_GRANT_TYPE:
-            rotate.assert_called_once()
-            assert service._store.get_refresh_token("refresh") is None
+            rotate.assert_awaited_once()
+            assert await service._store.get_refresh_token("refresh") is None
     else:
         assert response.status_code == 400
         assert json.loads(response.body) == {
@@ -270,7 +271,7 @@ async def test_grants_require_the_original_consent_grant(
             "error_description": "User consent is required. Restart the authorization flow.",
         }
         mint.assert_not_called()
-        rotate.assert_not_called()
+        rotate.assert_not_awaited()
         assert set(service._store.refresh_tokens_storage) == (
             {"refresh"} if kind == REFRESH_TOKEN_GRANT_TYPE else set()
         )
@@ -279,7 +280,7 @@ async def test_grants_require_the_original_consent_grant(
 @pytest.mark.parametrize("presented_grant_id", [None, "grant-1"])
 async def test_refresh_rotations_preserve_consent_grant(presented_grant_id: str | None) -> None:
     expected_grant_id = presented_grant_id if presented_grant_id is not None else LEGACY_CONSENT_GRANT_ID
-    service, request = _prepare_grant(
+    service, request = await _prepare_grant(
         REFRESH_TOKEN_GRANT_TYPE,
         {"user_id": "user-123", "username": "user"},
         stored_grant_id=expected_grant_id,
@@ -290,8 +291,8 @@ async def test_refresh_rotations_preserve_consent_grant(presented_grant_id: str 
         previous_token = request.refresh_token
         response = await service.exchange(request)
         assert not isinstance(response, JSONResponse)
-        assert service._store.get_refresh_token(previous_token) is None
-        assert service._store.get_refresh_token(response.refresh_token)["consent_grant_id"] == expected_grant_id
+        assert await service._store.get_refresh_token(previous_token) is None
+        assert (await service._store.get_refresh_token(response.refresh_token))["consent_grant_id"] == expected_grant_id
         request = RefreshTokenRequest(
             grant_type=REFRESH_TOKEN_GRANT_TYPE,
             client_id=request.client_id,
@@ -301,17 +302,17 @@ async def test_refresh_rotations_preserve_consent_grant(presented_grant_id: str 
 
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE])
 async def test_grants_check_consent_from_consumed_context(kind: str) -> None:
-    service, request = _prepare_grant(
+    service, request = await _prepare_grant(
         kind,
         {"user_id": "user-123", "username": "user"},
         stored_grant_id="current-grant",
         presented_grant_id="current-grant",
     )
     if kind == AUTHORIZATION_CODE_GRANT_TYPE:
-        consumed = {**service._store.get_authcode("code"), "consent_grant_id": "old-grant"}
+        consumed = {**await service._store.get_authcode("code"), "consent_grant_id": "old-grant"}
         consume_method = "consume_authcode"
     else:
-        consumed = {**service._store.get_device_code("device"), "consent_grant_id": "old-grant"}
+        consumed = {**await service._store.get_device_code("device"), "consent_grant_id": "old-grant"}
         consume_method = "consume_device_code"
     with (
         patch.object(service._store, consume_method, return_value=consumed),
@@ -327,7 +328,7 @@ async def test_grants_check_consent_from_consumed_context(kind: str) -> None:
 
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE])
 async def test_registry_client_grants_skip_consent_and_omit_grant_id(kind: str) -> None:
-    service, request = _prepare_grant(
+    service, request = await _prepare_grant(
         kind,
         {"user_id": "user-123", "username": "user"},
         stored_grant_id=None,
@@ -338,24 +339,8 @@ async def test_registry_client_grants_skip_consent_and_omit_grant_id(kind: str) 
     response = await service.exchange(request)
 
     assert not isinstance(response, JSONResponse)
-    service._consent_store.get_client_grant_id.assert_not_called()
-    assert "consent_grant_id" not in service._store.get_refresh_token(response.refresh_token)
-
-
-@pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE])
-async def test_grants_run_sync_consent_io_off_event_loop(kind: str) -> None:
-    service, request = _prepare_grant(kind, {"user_id": "user-123", "username": "user"})
-    event_loop_thread = threading.get_ident()
-
-    def read_grant(user_id: str, client_id: str) -> str:
-        assert threading.get_ident() != event_loop_thread
-        return LEGACY_CONSENT_GRANT_ID
-
-    service._consent_store.get_client_grant_id.side_effect = read_grant
-    response = await service.exchange(request)
-
-    assert not isinstance(response, JSONResponse)
-    service._consent_store.get_client_grant_id.assert_called_once()
+    service._consent_store.get_client_grant_id.assert_not_awaited()
+    assert "consent_grant_id" not in await service._store.get_refresh_token(response.refresh_token)
 
 
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE])
@@ -364,7 +349,7 @@ async def test_grants_reject_missing_or_invalid_stored_user_id(kind: str, user_i
     user_info = {"username": "same-name", "email": "person@example.com", "groups": []}
     if user_id is not None:
         user_info["user_id"] = user_id
-    service, request = _prepare_grant(kind, user_info)
+    service, request = await _prepare_grant(kind, user_info)
     with patch.object(service, "_mint_response") as mint:
         response = await service.exchange(request)
     assert response.status_code == 400
@@ -387,7 +372,7 @@ async def test_grants_preserve_stored_identity_in_access_and_refresh_tokens(kind
     }
     if email is not None:
         user_info["email"] = email
-    service, request = _prepare_grant(kind, user_info)
+    service, request = await _prepare_grant(kind, user_info)
     response = await service.exchange(request)
 
     claims = verify_managed_agent_token(service._token_config, response.access_token)
@@ -401,17 +386,17 @@ async def test_grants_preserve_stored_identity_in_access_and_refresh_tokens(kind
     else:
         assert claims["name"] == user_info["name"]
         assert claims["idp_id"] == user_info["idp_id"]
-    assert service._store.get_refresh_token(response.refresh_token)["user_info"] == user_info
+    assert (await service._store.get_refresh_token(response.refresh_token))["user_info"] == user_info
 
 
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE])
 async def test_grants_validate_identity_from_consumed_context(kind: str) -> None:
-    service, request = _prepare_grant(kind, {"user_id": "user-123", "username": "user"})
+    service, request = await _prepare_grant(kind, {"user_id": "user-123", "username": "user"})
     if kind == AUTHORIZATION_CODE_GRANT_TYPE:
-        consumed = {**service._store.get_authcode("code"), "user_info": {"username": "user"}}
+        consumed = {**await service._store.get_authcode("code"), "user_info": {"username": "user"}}
         consume_method = "consume_authcode"
     else:
-        consumed = {**service._store.get_device_code("device"), "mapped_user": {"username": "user"}}
+        consumed = {**await service._store.get_device_code("device"), "mapped_user": {"username": "user"}}
         consume_method = "consume_device_code"
     with (
         patch.object(service._store, consume_method, return_value=consumed),
@@ -424,20 +409,20 @@ async def test_grants_validate_identity_from_consumed_context(kind: str) -> None
 
 
 async def test_refresh_without_consent_does_not_mint_or_rotate() -> None:
-    service, request = _prepare_grant(REFRESH_TOKEN_GRANT_TYPE, {"user_id": "user-123", "username": "user"})
+    service, request = await _prepare_grant(REFRESH_TOKEN_GRANT_TYPE, {"user_id": "user-123", "username": "user"})
     service._consent_store.get_client_grant_id.return_value = None
     with patch.object(service, "_mint_response") as mint:
         response = await service.exchange(request)
     assert response.status_code == 400
     assert b"User consent is required" in response.body
-    service._consent_store.get_client_grant_id.assert_called_once_with("user-123", request.client_id)
+    service._consent_store.get_client_grant_id.assert_awaited_once_with("user-123", request.client_id)
     mint.assert_not_called()
-    assert service._store.get_refresh_token("refresh") is not None
+    assert await service._store.get_refresh_token("refresh") is not None
 
 
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE])
 async def test_grants_reject_wrong_client_without_minting(kind: str) -> None:
-    service, request = _prepare_grant(kind, {"user_id": "user-123", "username": "user"})
+    service, request = await _prepare_grant(kind, {"user_id": "user-123", "username": "user"})
     request.client_id = "other-client"
     with patch.object(service, "_mint_response") as mint:
         response = await service.exchange(request)

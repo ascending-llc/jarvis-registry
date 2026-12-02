@@ -62,7 +62,7 @@ class ClientRegistrationService:
     def __init__(self, store: OAuthStateStoreProtocol) -> None:
         self._store = store
 
-    def register(
+    async def register(
         self,
         registration: ClientRegistrationRequest,
         *,
@@ -97,7 +97,7 @@ class ClientRegistrationService:
             "registered_at": issued_at,
             "ip_address": ip_address,
         }
-        self._store.save_client(client_id, metadata)
+        await self._store.save_client(client_id, metadata)
         logger.info("Registered new OAuth client: client_id=%s, name=%s", client_id, metadata["client_name"])
         return ClientRegistrationResponse.model_validate(metadata)
 

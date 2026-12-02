@@ -1,6 +1,5 @@
-import asyncio
 import logging
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock
 
 import pytest
 from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams
@@ -83,16 +82,14 @@ async def test_categories_and_registration_metadata(
         )
     }
 
-    with patch("asyncio.to_thread", new=AsyncMock(wraps=asyncio.to_thread)) as to_thread:
-        result = await service.list_clients(USER_ID)
+    result = await service.list_clients(USER_ID)
 
-    to_thread.assert_awaited_once()
-    consents.list_client_ids.assert_called_once_with(USER_ID)
-    consents.get_entries.assert_called_once_with(USER_ID, [*entries, "mcp-client-vanished"])
-    registrations.get_clients_without_ttl_slide.assert_called_once_with(
+    consents.list_client_ids.assert_awaited_once_with(USER_ID)
+    consents.get_entries.assert_awaited_once_with(USER_ID, [*entries, "mcp-client-vanished"])
+    registrations.get_clients_without_ttl_slide.assert_awaited_once_with(
         ["mcp-client-expired", "mcp-client-desktop", "mcp-client-new-protocol", "a2a-client-agent"]
     )
-    info.load_many_for_dcr.assert_called_once_with(
+    info.load_many_for_dcr.assert_awaited_once_with(
         USER_ID, ["mcp-client-expired", "mcp-client-desktop", "mcp-client-new-protocol"]
     )
     clients = {client.clientId: client for client in result.clients}
@@ -136,6 +133,26 @@ async def test_categories_and_registration_metadata(
     )
     assert [r.path for r in interactive.resources] == ["old-field"]
     assert clients["legacy"].category is ClientCategory.UNKNOWN and clients["legacy"].displayName == "legacy"
+
+
+@pytest.mark.parametrize("count", [1, 20])
+async def test_list_batches_redis_reads(
+    service: ConsentManagementService, stores: tuple[Mock, Mock, Mock], count: int
+) -> None:
+    consents, registrations, info = stores
+    client_ids = [f"mcp-client-{i}" for i in range(count)]
+    consents.list_client_ids.return_value = client_ids
+    consents.get_entries.return_value = {client_id: [APP] for client_id in client_ids}
+
+    result = await service.list_clients(USER_ID)
+
+    assert {client.clientId for client in result.clients} == set(client_ids)
+    consents.list_client_ids.assert_awaited_once_with(USER_ID)
+    consents.get_entries.assert_awaited_once_with(USER_ID, client_ids)
+    registrations.get_clients_without_ttl_slide.assert_awaited_once_with(client_ids)
+    info.load_many_for_dcr.assert_awaited_once_with(USER_ID, client_ids)
+    registrations.get_client.assert_not_called()
+    info.load.assert_not_called()
 
 
 async def test_resources_are_batched_across_clients(
@@ -204,7 +221,7 @@ async def test_client_uri_is_returned_only_for_http_urls(
 
 
 @pytest.mark.parametrize("revoke_all", [True, False])
-async def test_batch_revocation_uses_one_worker_and_one_cache_pass(
+async def test_batch_revocation_uses_one_consent_and_one_cache_pass(
     service: ConsentManagementService, stores: tuple[Mock, Mock, Mock], revoke_all: bool
 ) -> None:
     consents, registrations, info = stores
@@ -214,18 +231,16 @@ async def test_batch_revocation_uses_one_worker_and_one_cache_pass(
     consents.delete_clients.return_value = {"mcp-client-a": True, "legacy": False}
     info.delete_for_clients.return_value = 3
 
-    with patch("asyncio.to_thread", new=AsyncMock(wraps=asyncio.to_thread)) as worker:
-        results = await service.revoke_clients(USER_ID, None if revoke_all else ids, revoke_all)
+    results = await service.revoke_clients(USER_ID, None if revoke_all else ids, revoke_all)
 
-    worker.assert_awaited_once()
-    info.delete_for_clients.assert_called_once_with(USER_ID, {"legacy", "mcp-client-a"})
+    info.delete_for_clients.assert_awaited_once_with(USER_ID, {"legacy", "mcp-client-a"})
     if revoke_all:
-        consents.list_client_ids.assert_called_once_with(USER_ID)
-        consents.delete_clients.assert_called_once_with(USER_ID, ["legacy", "mcp-client-a"])
+        consents.list_client_ids.assert_awaited_once_with(USER_ID)
+        consents.delete_clients.assert_awaited_once_with(USER_ID, ["legacy", "mcp-client-a"])
         assert [(r.clientId, r.status) for r in results] == [("legacy", "not_found"), ("mcp-client-a", "revoked")]
     else:
-        consents.list_client_ids.assert_not_called()
-        consents.delete_clients.assert_called_once_with(USER_ID, ["mcp-client-a", "legacy"])
+        consents.list_client_ids.assert_not_awaited()
+        consents.delete_clients.assert_awaited_once_with(USER_ID, ["mcp-client-a", "legacy"])
         assert [r.clientId for r in results] == ids
         assert [r.status for r in results] == ["revoked", "rejected", "not_found", "revoked"]
     assert not registrations.mock_calls
@@ -239,7 +254,7 @@ async def test_revoke_all_can_retry_after_cache_failure(
     info.delete_for_clients.side_effect = RedisError("cache unavailable")
     with pytest.raises(RedisError):
         await service.revoke_clients(USER_ID, None, True)
-    consents.delete_clients.assert_not_called()
+    consents.delete_clients.assert_not_awaited()
 
     info.delete_for_clients.side_effect = None
     info.delete_for_clients.return_value = 0
@@ -254,11 +269,10 @@ async def test_explicit_revoke_cleans_orphaned_cache(
     consents, _, info = stores
     consents.delete_clients.return_value = {"old": False}
     info.delete_for_clients.return_value = 1
-    with patch("asyncio.to_thread", new=AsyncMock(wraps=asyncio.to_thread)) as worker:
-        await service.revoke_client(USER_ID, "old")
-    worker.assert_awaited_once()
-    info.delete_for_clients.assert_called_once_with(USER_ID, {"old"})
-    consents.delete_clients.assert_called_once_with(USER_ID, ["old"])
+    await service.revoke_client(USER_ID, "old")
+
+    info.delete_for_clients.assert_awaited_once_with(USER_ID, {"old"})
+    consents.delete_clients.assert_awaited_once_with(USER_ID, ["old"])
 
 
 async def test_resource_revoke_preserves_order_and_duplicates(
@@ -269,11 +283,10 @@ async def test_resource_revoke_preserves_order_and_duplicates(
     agent = ConsentEntry(ConsentEntryKind.A2A_AGENT, "/shared")
     entries = [server, agent, server]
     consents.delete_entries.return_value = {server: True, agent: False}
-    with patch("asyncio.to_thread", new=AsyncMock(wraps=asyncio.to_thread)) as worker:
-        results = await service.revoke_resources(USER_ID, "old", entries)
-    worker.assert_awaited_once()
-    consents.delete_entries.assert_called_once_with(USER_ID, "old", entries)
-    info.delete_for_clients.assert_not_called()
+    results = await service.revoke_resources(USER_ID, "old", entries)
+
+    consents.delete_entries.assert_awaited_once_with(USER_ID, "old", entries)
+    info.delete_for_clients.assert_not_awaited()
     assert [(r.type, r.path, r.status) for r in results] == [
         ("mcp_server", "/shared", "revoked"),
         ("a2a_agent", "/shared", "not_found"),

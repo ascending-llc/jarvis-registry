@@ -3,7 +3,6 @@ Combined OAuth routes: device flow, dynamic client registration,
 and Authorization Code (PKCE) login/callback endpoints.
 """
 
-import asyncio
 import base64
 import hmac
 import json
@@ -137,51 +136,51 @@ def _trusted_error_redirect_uris() -> frozenset[str]:
     return VENDOR_BROKER_REDIRECT_URIS | {deployment_callback}
 
 
-def _peek_redirect_error_consent(
+async def _peek_redirect_error_consent(
     pending_store: PendingConsentStore,
     nonce: str,
 ) -> dict[str, Any] | None:
     """Return a pending redirect-error request without accepting another consent payload type."""
-    pending = pending_store.peek(nonce)
+    pending = await pending_store.peek(nonce)
     if pending is None or pending.get("flow_type") != _REDIRECT_ERROR_CONSENT_FLOW_TYPE:
         return None
     return pending
 
 
-def _consume_redirect_error_consent(
+async def _consume_redirect_error_consent(
     pending_store: PendingConsentStore,
     nonce: str,
 ) -> dict[str, Any] | None:
     """Atomically consume a redirect-error request after verifying its payload type."""
-    if _peek_redirect_error_consent(pending_store, nonce) is None:
+    if await _peek_redirect_error_consent(pending_store, nonce) is None:
         return None
 
-    consumed = pending_store.consume(nonce)
+    consumed = await pending_store.consume(nonce)
     if consumed is None or consumed.get("flow_type") != _REDIRECT_ERROR_CONSENT_FLOW_TYPE:
         return None
     return consumed
 
 
-def _peek_authorization_consent(
+async def _peek_authorization_consent(
     pending_store: PendingConsentStore,
     nonce: str,
 ) -> dict[str, Any] | None:
     """Return a pending authorization-consent request, rejecting the redirect-error payload type."""
-    pending = pending_store.peek(nonce)
+    pending = await pending_store.peek(nonce)
     if pending is None or pending.get("flow_type") == _REDIRECT_ERROR_CONSENT_FLOW_TYPE:
         return None
     return pending
 
 
-def _consume_authorization_consent(
+async def _consume_authorization_consent(
     pending_store: PendingConsentStore,
     nonce: str,
 ) -> dict[str, Any] | None:
     """Atomically consume a pending authorization-consent request, rejecting the redirect-error payload type."""
-    if _peek_authorization_consent(pending_store, nonce) is None:
+    if await _peek_authorization_consent(pending_store, nonce) is None:
         return None
 
-    consumed = pending_store.consume(nonce)
+    consumed = await pending_store.consume(nonce)
     if consumed is None or consumed.get("flow_type") == _REDIRECT_ERROR_CONSENT_FLOW_TYPE:
         return None
     return consumed
@@ -200,7 +199,7 @@ def _get_unknown_client_response() -> JSONResponse:
     return oauth_error_response("invalid_client", "Unknown client_id")
 
 
-def _validate_known_client_for_redirect(
+async def _validate_known_client_for_redirect(
     client_id: str,
     redirect_uri: str,
     store: OAuthStateStoreProtocol,
@@ -208,7 +207,7 @@ def _validate_known_client_for_redirect(
     if _is_registry_client(client_id):
         return None
 
-    client_metadata = _resolve_client_metadata(client_id, store)
+    client_metadata = await _resolve_client_metadata(client_id, store)
     if client_metadata is None:
         return _RedirectValidationError("invalid_client", "Unknown client_id")
 
@@ -224,14 +223,14 @@ def _validate_known_client_for_redirect(
     return None
 
 
-def _validate_known_client(
+async def _validate_known_client(
     client_id: str,
     store: OAuthStateStoreProtocol,
 ) -> JSONResponse | None:
     if _is_registry_client(client_id):
         return None
 
-    if _resolve_client_metadata(client_id, store) is None:
+    if await _resolve_client_metadata(client_id, store) is None:
         return _get_unknown_client_response()
 
     return None
@@ -286,7 +285,7 @@ def _redirect_to_provider(
     return response
 
 
-def _redirect_to_pending_consent(
+async def _redirect_to_pending_consent(
     pending_payload: dict[str, Any],
     ttl_seconds: int,
     is_https: bool,
@@ -298,7 +297,7 @@ def _redirect_to_pending_consent(
     callers is what they put in pending_payload and how long the detour should live for.
     """
     nonce = secrets.token_urlsafe(32)
-    pending_store.save(nonce, pending_payload, ttl_seconds=ttl_seconds)
+    await pending_store.save(nonce, pending_payload, ttl_seconds=ttl_seconds)
 
     consent_url = f"{_auth_server_external_url(consent_path)}?nonce={nonce}"
     response = RedirectResponse(url=consent_url, status_code=302)
@@ -314,7 +313,7 @@ def _redirect_to_pending_consent(
     return response
 
 
-def _finish_oauth2_callback(
+async def _finish_oauth2_callback(
     token_data: dict[str, Any],
     mapped_user: dict[str, Any],
     session_data: dict[str, Any],
@@ -343,7 +342,7 @@ def _finish_oauth2_callback(
     }
     if consent_grant_id is not None:
         auth_code_data["consent_grant_id"] = consent_grant_id
-    store.save_authcode(authorization_code, auth_code_data)
+    await store.save_authcode(authorization_code, auth_code_data)
 
     redirect_params = {"code": authorization_code}
     client_state = session_data.get("client_state")
@@ -385,7 +384,7 @@ def _redirect_error_to_client(
     )
 
 
-def _finish_device_callback(
+async def _finish_device_callback(
     device_code: str,
     mapped_user: dict[str, Any],
     resolved_scopes: list[str],
@@ -394,7 +393,7 @@ def _finish_device_callback(
     consent_grant_id: str | None,
 ) -> HTMLResponse:
     """Record a verified user's approval; token minting happens when the device polls /oauth2/token."""
-    device_data = store.get_device_code(device_code)
+    device_data = await store.get_device_code(device_code)
     if device_data is None:
         return HTMLResponse(render_device_link_error_page(), status_code=400)
 
@@ -404,12 +403,12 @@ def _finish_device_callback(
     updated["resolved_scope"] = resolved_scopes
     if consent_grant_id is not None:
         updated["consent_grant_id"] = consent_grant_id
-    if not store.update_device_code(device_code, updated):
+    if not await store.update_device_code(device_code, updated):
         return HTMLResponse(render_device_link_error_page(), status_code=400)
     return HTMLResponse(render_device_approved_page())
 
 
-def _finish_device_failure(
+async def _finish_device_failure(
     device_code: str,
     status: str,
     store: OAuthStateStoreProtocol,
@@ -417,7 +416,7 @@ def _finish_device_failure(
     error_description: str | None = None,
 ) -> None:
     """Mark a device code as terminally failed so token polling returns the real error."""
-    device_data = store.get_device_code(device_code)
+    device_data = await store.get_device_code(device_code)
     if device_data is None or device_data["status"] != "pending":
         return
 
@@ -425,15 +424,15 @@ def _finish_device_failure(
     updated["status"] = status
     if error_description is not None:
         updated["error_description"] = error_description
-    store.update_device_code(device_code, updated)
+    await store.update_device_code(device_code, updated)
 
 
-def _finish_device_denial(device_code: str, store: OAuthStateStoreProtocol) -> HTMLResponse:
-    _finish_device_failure(device_code, "denied", store)
+async def _finish_device_denial(device_code: str, store: OAuthStateStoreProtocol) -> HTMLResponse:
+    await _finish_device_failure(device_code, "denied", store)
     return HTMLResponse(render_device_denied_page())
 
 
-def _register_client_common(
+async def _register_client_common(
     registration: ClientRegistrationRequest,
     request: Request,
     client_registration_service: ClientRegistrationService,
@@ -448,7 +447,7 @@ def _register_client_common(
             f"token_endpoint_auth_method: {registration.token_endpoint_auth_method}."
         )
 
-        return client_registration_service.register(
+        return await client_registration_service.register(
             registration,
             category=category,
             default_client_name=default_client_name,
@@ -469,7 +468,7 @@ async def register_client(
     request: Request,
     client_registration_service: ClientRegistrationService = Depends(get_client_registration_service),
 ) -> ClientRegistrationResponse | JSONResponse:
-    return _register_client_common(
+    return await _register_client_common(
         registration,
         request,
         client_registration_service,
@@ -484,7 +483,7 @@ async def register_a2a_client(
     request: Request,
     client_registration_service: ClientRegistrationService = Depends(get_client_registration_service),
 ) -> ClientRegistrationResponse | JSONResponse:
-    return _register_client_common(
+    return await _register_client_common(
         registration,
         request,
         client_registration_service,
@@ -502,11 +501,11 @@ async def device_authorization(
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
 ):
     try:
-        client_error = _validate_known_client(client_id, store)
+        client_error = await _validate_known_client(client_id, store)
         if client_error is not None:
             return client_error
 
-        client_metadata = _resolve_client_metadata(client_id, store) or {}
+        client_metadata = await _resolve_client_metadata(client_id, store) or {}
         if DEVICE_CODE_GRANT_TYPE not in (client_metadata.get("grant_types") or []):
             return oauth_error_response(
                 "unauthorized_client",
@@ -538,7 +537,7 @@ async def device_authorization(
             "resolved_scope": None,
         }
 
-        store.save_device_authorization(
+        await store.save_device_authorization(
             device_code=device_code,
             user_code=user_code,
             data=device_data,
@@ -573,8 +572,8 @@ async def device_verify_entry(
         )
 
     normalized = normalize_user_code(user_code)
-    device_code = store.get_user_code(normalized)
-    device_data = store.get_device_code(device_code) if device_code else None
+    device_code = await store.get_user_code(normalized)
+    device_data = await store.get_device_code(device_code) if device_code else None
     if device_data is None or device_data["status"] != "pending":
         return HTMLResponse(render_device_link_error_page(), status_code=400)
 
@@ -596,8 +595,8 @@ async def device_verify_continue(
 ) -> Response:
     try:
         normalized = normalize_user_code(user_code)
-        device_code = store.get_user_code(normalized)
-        device_data = store.get_device_code(device_code) if device_code else None
+        device_code = await store.get_user_code(normalized)
+        device_data = await store.get_device_code(device_code) if device_code else None
         if device_data is None or device_data["status"] != "pending":
             return HTMLResponse(render_device_link_error_page(), status_code=400)
 
@@ -802,7 +801,7 @@ async def oauth2_login(
             }
             return RedirectResponse(f"{error_url}?{urlencode(params)}", 302)
 
-        client_error = _validate_known_client_for_redirect(client_id, redirect_uri, store)
+        client_error = await _validate_known_client_for_redirect(client_id, redirect_uri, store)
         if client_error is not None:
             logger.warning(
                 "OAuth authorization rejected: client_id=%s error=%s reason=%s redirect_uri=%s",
@@ -812,7 +811,7 @@ async def oauth2_login(
                 redirect_uri,
             )
             if is_safe_unverified_redirect_target(redirect_uri, _trusted_error_redirect_uris()):
-                return _redirect_to_pending_consent(
+                return await _redirect_to_pending_consent(
                     {
                         "flow_type": _REDIRECT_ERROR_CONSENT_FLOW_TYPE,
                         "redirect_uri": redirect_uri,
@@ -875,12 +874,12 @@ async def consent_page(
         if not nonce or not oauth2_consent_nonce or not hmac.compare_digest(oauth2_consent_nonce, nonce):
             return HTMLResponse(render_consent_error_page(), status_code=400)
 
-        pending = _peek_authorization_consent(pending_store, oauth2_consent_nonce)
+        pending = await _peek_authorization_consent(pending_store, oauth2_consent_nonce)
         if pending is None:
             return HTMLResponse(render_consent_error_page(), status_code=400)
 
         client_id = pending["session_data"]["client_id"]
-        client_metadata = _resolve_client_metadata(client_id, store) or {}
+        client_metadata = await _resolve_client_metadata(client_id, store) or {}
         granted_scopes = resolve_granted_scopes(
             client_id,
             pending.get("resolved_scopes") or [],
@@ -909,7 +908,7 @@ async def consent_page(
 
 
 @router.post("/oauth2/consent/approve")
-def approve_consent(
+async def approve_consent(
     nonce: str = Form(...),
     oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
@@ -920,7 +919,7 @@ def approve_consent(
         if not oauth2_consent_nonce or not hmac.compare_digest(oauth2_consent_nonce, nonce):
             return JSONResponse({"detail": "Invalid or expired consent request"}, status_code=400)
 
-        pending = _consume_authorization_consent(pending_store, nonce)
+        pending = await _consume_authorization_consent(pending_store, nonce)
         if pending is None:
             return JSONResponse(
                 {"detail": "This consent link has expired. Please retry from your MCP client."},
@@ -932,10 +931,10 @@ def approve_consent(
         user_id = mapped_user["user_id"]
         client_id = session_data["client_id"]
 
-        grant_id = consent_store.grant_client_consent(user_id, client_id)
+        grant_id = await consent_store.grant_client_consent(user_id, client_id)
 
         if pending.get("flow_type") == "device":
-            response = _finish_device_callback(
+            response = await _finish_device_callback(
                 pending["device_code"],
                 pending["mapped_user"],
                 pending["resolved_scopes"],
@@ -945,7 +944,7 @@ def approve_consent(
             response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
             return response
 
-        response = _finish_oauth2_callback(
+        response = await _finish_oauth2_callback(
             pending["token_data"],
             mapped_user,
             session_data,
@@ -973,9 +972,9 @@ async def deny_consent(
         if not oauth2_consent_nonce or not hmac.compare_digest(oauth2_consent_nonce, nonce):
             return JSONResponse({"detail": "Invalid or expired consent request"}, status_code=400)
 
-        pending = _consume_authorization_consent(pending_store, nonce)
+        pending = await _consume_authorization_consent(pending_store, nonce)
         if pending and pending.get("flow_type") == "device":
-            response = _finish_device_denial(pending["device_code"], store)
+            response = await _finish_device_denial(pending["device_code"], store)
             response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
             return response
 
@@ -1000,7 +999,7 @@ async def redirect_error_consent_page(
         if not nonce or not oauth2_consent_nonce or not hmac.compare_digest(oauth2_consent_nonce, nonce):
             return HTMLResponse(render_consent_error_page(), status_code=400)
 
-        pending = _peek_redirect_error_consent(pending_store, oauth2_consent_nonce)
+        pending = await _peek_redirect_error_consent(pending_store, oauth2_consent_nonce)
         if pending is None:
             return HTMLResponse(render_consent_error_page(), status_code=400)
 
@@ -1031,7 +1030,7 @@ async def approve_redirect_error_consent(
         if not oauth2_consent_nonce or not hmac.compare_digest(oauth2_consent_nonce, nonce):
             return JSONResponse({"detail": "Invalid or expired consent request"}, status_code=400)
 
-        pending = _consume_redirect_error_consent(pending_store, nonce)
+        pending = await _consume_redirect_error_consent(pending_store, nonce)
         if pending is None:
             return JSONResponse(
                 {"detail": "This link has expired. Please retry from your MCP client."},
@@ -1063,7 +1062,7 @@ async def deny_redirect_error_consent(
         if not oauth2_consent_nonce or not hmac.compare_digest(oauth2_consent_nonce, nonce):
             return JSONResponse({"detail": "Invalid or expired consent request"}, status_code=400)
 
-        pending = _consume_redirect_error_consent(pending_store, nonce)
+        pending = await _consume_redirect_error_consent(pending_store, nonce)
         if pending is None:
             return JSONResponse(
                 {"detail": "This link has expired. Please retry from your MCP client."},
@@ -1205,7 +1204,7 @@ async def oauth2_callback(
 
         mapped_user["provider"] = provider
 
-        device_data = store.get_device_code(device_code) if isinstance(device_code, str) else None
+        device_data = await store.get_device_code(device_code) if isinstance(device_code, str) else None
         if is_device_flow and (device_data is None or device_data["status"] != "pending"):
             response = HTMLResponse(render_device_link_error_page(), status_code=400)
             response.delete_cookie(settings.oauth2_temp_session_cookie_name)
@@ -1229,7 +1228,7 @@ async def oauth2_callback(
                 )
                 if is_device_flow:
                     if isinstance(device_code, str):
-                        _finish_device_failure(
+                        await _finish_device_failure(
                             device_code,
                             "scope_denied",
                             store,
@@ -1259,7 +1258,7 @@ async def oauth2_callback(
             if not resolved_scopes:
                 if is_device_flow:
                     if isinstance(device_code, str):
-                        _finish_device_failure(
+                        await _finish_device_failure(
                             device_code,
                             "scope_denied",
                             store,
@@ -1295,14 +1294,9 @@ async def oauth2_callback(
                 return response
             client_id = device_data["client_id"]
             registry_client = _is_registry_client(client_id)
-            grant_id = (
-                None
-                if registry_client
-                else await asyncio.to_thread(consent_store.get_client_grant_id, user_id, client_id)
-            )
+            grant_id = None if registry_client else await consent_store.get_client_grant_id(user_id, client_id)
             if not registry_client and grant_id is None:
-                return await asyncio.to_thread(
-                    _redirect_to_pending_consent,
+                return await _redirect_to_pending_consent(
                     {
                         "flow_type": "device",
                         "device_code": device_code,
@@ -1315,8 +1309,7 @@ async def oauth2_callback(
                     pending_store,
                 )
 
-            response = await asyncio.to_thread(
-                _finish_device_callback,
+            response = await _finish_device_callback(
                 device_code,
                 mapped_user,
                 resolved_scopes,
@@ -1328,12 +1321,9 @@ async def oauth2_callback(
 
         client_id = session_data["client_id"]
         registry_client = _is_registry_client(client_id)
-        grant_id = (
-            None if registry_client else await asyncio.to_thread(consent_store.get_client_grant_id, user_id, client_id)
-        )
+        grant_id = None if registry_client else await consent_store.get_client_grant_id(user_id, client_id)
         if not registry_client and grant_id is None:
-            return await asyncio.to_thread(
-                _redirect_to_pending_consent,
+            return await _redirect_to_pending_consent(
                 {
                     "token_data": token_data,
                     "mapped_user": mapped_user,
@@ -1345,8 +1335,7 @@ async def oauth2_callback(
                 pending_store,
             )
 
-        return await asyncio.to_thread(
-            _finish_oauth2_callback,
+        return await _finish_oauth2_callback(
             token_data,
             mapped_user,
             session_data,
@@ -1358,7 +1347,7 @@ async def oauth2_callback(
     except (IdentityConflictError, UntrustedEmailError) as exc:
         message = IDENTITY_CONFLICT_MESSAGE if isinstance(exc, IdentityConflictError) else UNTRUSTED_EMAIL_MESSAGE
         if is_device_flow and isinstance(device_code, str):
-            _finish_device_failure(device_code, "failed", store, error_description=message)
+            await _finish_device_failure(device_code, "failed", store, error_description=message)
             response = HTMLResponse(render_device_identity_error_page(message), status_code=400)
             response.delete_cookie(settings.oauth2_temp_session_cookie_name)
             return response
@@ -1386,7 +1375,7 @@ async def oauth2_callback(
 
         if is_device_flow and isinstance(device_code, str):
             try:
-                _finish_device_failure(
+                await _finish_device_failure(
                     device_code,
                     "failed",
                     store,

@@ -91,12 +91,34 @@ run "seed_secret_disabled_creates_no_seed_version" {
   }
 }
 
-run "seed_secret_requires_auth_provider" {
+# A later run after the GitHub secret is deleted: the write-once seed ignores app_secrets.
+run "seed_secret_with_empty_app_secrets_plans" {
   command = plan
 
   variables {
     seed_secret = true
     app_secrets = {}
+  }
+
+  assert {
+    condition     = length(aws_secretsmanager_secret_version.seed) == 1
+    error_message = "Expected one aws_secretsmanager_secret_version.seed instance when seed_secret is true, even with empty app_secrets."
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.registry.values[0]).registry.extraEnv.AUTH_SERVER_URL == "http://auth-server:8888"
+    error_message = "Expected registry.extraEnv to still render when seed_secret is true and app_secrets is empty."
+  }
+}
+
+run "seed_secret_non_empty_app_secrets_requires_auth_provider" {
+  command = plan
+
+  variables {
+    seed_secret = true
+    app_secrets = {
+      ENTRA_CLIENT_ID = "x"
+    }
   }
 
   expect_failures = [

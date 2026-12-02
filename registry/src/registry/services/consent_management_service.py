@@ -105,17 +105,17 @@ class ConsentManagementService:
         self._servers = server_service
         self._agents = a2a_agent_service
 
-    def _read_clients(self, user_id: str) -> list[ConsentClientOutput]:
+    async def _read_clients(self, user_id: str) -> list[ConsentClientOutput]:
         categories = {}
-        for client_id in self._consents.list_client_ids(user_id):
+        for client_id in await self._consents.list_client_ids(user_id):
             category = resolve_client_category(client_id, self._jwt_config)
             if is_consent_revocable(category):
                 categories[client_id] = category
 
-        entries = self._consents.get_entries(user_id, list(categories))
+        entries = await self._consents.get_entries(user_id, list(categories))
         dcr_ids = [cid for cid in entries if categories[cid] in _DCR_CATEGORIES]
-        registrations = self._registrations.get_clients_without_ttl_slide(dcr_ids)
-        client_info = self._client_info.load_many_for_dcr(
+        registrations = await self._registrations.get_clients_without_ttl_slide(dcr_ids)
+        client_info = await self._client_info.load_many_for_dcr(
             user_id, [cid for cid in dcr_ids if categories[cid] is ClientCategory.MCP_DCR]
         )
         return [
@@ -124,7 +124,7 @@ class ConsentManagementService:
         ]
 
     async def list_clients(self, user_id: str) -> ConsentClientListResponse:
-        clients = await asyncio.to_thread(self._read_clients, user_id)
+        clients = await self._read_clients(user_id)
         resources = [resource for client in clients for resource in client.resources]
         servers, agents = await asyncio.gather(
             self._servers.get_names_by_paths({r.path for r in resources if r.type == ConsentEntryKind.MCP_SERVER}),
@@ -144,12 +144,12 @@ class ConsentManagementService:
         if not self._is_revocable(client_id):
             raise ValueError("Consent cannot be revoked for this client category")
 
-    def _delete_clients(self, user_id: str, client_ids: list[str]) -> dict[str, bool]:
+    async def _delete_clients(self, user_id: str, client_ids: list[str]) -> dict[str, bool]:
         if not client_ids:
             return {}
         # Keep the hashes discoverable for a revoke-all retry if cache cleanup fails.
-        cache_count = self._client_info.delete_for_clients(user_id, set(client_ids))
-        deleted = self._consents.delete_clients(user_id, client_ids)
+        cache_count = await self._client_info.delete_for_clients(user_id, set(client_ids))
+        deleted = await self._consents.delete_clients(user_id, client_ids)
         logger.info(
             "Revoked app consents user_id=%s client_ids=%s hashes_deleted=%d cache_keys_deleted=%d",
             user_id,
@@ -161,17 +161,14 @@ class ConsentManagementService:
 
     async def revoke_client(self, user_id: str, client_id: str) -> None:
         self._require_revocable(client_id)
-        await asyncio.to_thread(self._delete_clients, user_id, [client_id])
+        await self._delete_clients(user_id, [client_id])
 
     async def revoke_clients(
         self, user_id: str, client_ids: list[str] | None, revoke_all: bool
     ) -> list[ClientRevokeResult]:
-        return await asyncio.to_thread(self._revoke_clients, user_id, client_ids, revoke_all)
-
-    def _revoke_clients(self, user_id: str, client_ids: list[str] | None, revoke_all: bool) -> list[ClientRevokeResult]:
-        requested = self._consents.list_client_ids(user_id) if revoke_all else (client_ids or [])
+        requested = await self._consents.list_client_ids(user_id) if revoke_all else (client_ids or [])
         eligible = [cid for cid in dict.fromkeys(requested) if self._is_revocable(cid)]
-        deleted = self._delete_clients(user_id, eligible)
+        deleted = await self._delete_clients(user_id, eligible)
         results = []
         for cid in eligible if revoke_all else requested:
             if cid not in deleted:
@@ -185,7 +182,7 @@ class ConsentManagementService:
         self, user_id: str, client_id: str, entries: list[ConsentEntry]
     ) -> list[ResourceRevokeResult]:
         self._require_revocable(client_id)
-        deleted = await asyncio.to_thread(self._consents.delete_entries, user_id, client_id, entries)
+        deleted = await self._consents.delete_entries(user_id, client_id, entries)
         logger.info(
             "Revoked resource consents user_id=%s client_id=%r fields_deleted=%d",
             user_id,

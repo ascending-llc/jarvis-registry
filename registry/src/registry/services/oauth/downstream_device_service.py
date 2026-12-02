@@ -3,8 +3,10 @@
 import logging
 import secrets
 import time
+from asyncio import CancelledError
 from dataclasses import dataclass
 
+import anyio
 from bson import ObjectId
 from fastapi import status
 
@@ -23,6 +25,8 @@ from ..server_service import ServerServiceV1
 from .mcp_service import MCPService
 
 logger = logging.getLogger(__name__)
+
+_CODE_DELETE_TIMEOUT_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -61,7 +65,7 @@ async def create_device_authorization(
             status.HTTP_404_NOT_FOUND,
         )
 
-    client_metadata = store.get_client(client_id)
+    client_metadata = await store.get_client(client_id)
     if client_metadata is None:
         raise DeviceAuthorizationError("invalid_client", "unknown client_id")
     if DEVICE_CODE_GRANT_TYPE not in (client_metadata.get("grant_types") or []):
@@ -76,7 +80,7 @@ async def create_device_authorization(
     current_time = int(time.time())
     expires_at = current_time + DownstreamOAuthConstants.DEVICE_CODE_TTL_SECONDS
 
-    store.save_device_authorization(
+    await store.save_device_authorization(
         device_code=device_code,
         user_code=user_code,
         data={
@@ -95,7 +99,7 @@ async def create_device_authorization(
         + DownstreamOAuthConstants.DEVICE_CODE_GRACE_PERIOD_SECONDS,
     )
     try:
-        pending_store.save(
+        await pending_store.save(
             nonce,
             {
                 PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.DOWNSTREAM,
@@ -107,13 +111,16 @@ async def create_device_authorization(
             },
             ttl_seconds=DownstreamOAuthConstants.DEVICE_CODE_TTL_SECONDS,
         )
-    except Exception:
+    except (Exception, CancelledError):
+        # Give each code a bounded cleanup attempt even inside a cancelled request scope.
         try:
-            store.consume_device_code(device_code)
+            with anyio.fail_after(_CODE_DELETE_TIMEOUT_SECONDS, shield=True):
+                await store.consume_device_code(device_code)
         except Exception:
             logger.exception("Failed to clean up device code after pending-consent persistence failed")
         try:
-            store.delete_user_code(user_code)
+            with anyio.fail_after(_CODE_DELETE_TIMEOUT_SECONDS, shield=True):
+                await store.delete_user_code(user_code)
         except Exception:
             logger.exception("Failed to clean up user code after pending-consent persistence failed")
         raise
@@ -129,13 +136,13 @@ async def create_device_authorization(
     )
 
 
-def resolve_device_nonce(
+async def resolve_device_nonce(
     user_code: str,
     store: DownstreamOAuthStoreProtocol,
 ) -> str:
     """Resolve a human-entered code to the stable pending-consent nonce."""
-    device_code = store.get_user_code(normalize_user_code(user_code))
-    device_data = store.get_device_code(device_code) if device_code else None
+    device_code = await store.get_user_code(normalize_user_code(user_code))
+    device_data = await store.get_device_code(device_code) if device_code else None
     if device_data is None or device_data.get("status") != "pending":
         raise DeviceCodeNotFoundError
 
@@ -167,7 +174,7 @@ async def initiate_device_layer_a(
     return None if error else auth_url
 
 
-def persist_device_consent(
+async def persist_device_consent(
     *,
     device_code: str,
     user_id: str,
@@ -178,44 +185,46 @@ def persist_device_consent(
     """Bind a device authorization to the consent granted before its Layer A redirect."""
     if client_id == settings.jwt_token_config.registry_client_id:
         return
-    grant_id = consent_store.grant_client_consent(user_id, client_id)
-    device_data = store.get_device_code(device_code)
-    if device_data is None or not store.update_device_code(device_code, {**device_data, "consent_grant_id": grant_id}):
+    grant_id = await consent_store.grant_client_consent(user_id, client_id)
+    device_data = await store.get_device_code(device_code)
+    if device_data is None or not await store.update_device_code(
+        device_code, {**device_data, "consent_grant_id": grant_id}
+    ):
         raise RuntimeError("Device authorization expired while recording consent")
 
 
-def mark_device_denied(
+async def mark_device_denied(
     device_code: str,
     store: DownstreamOAuthStoreProtocol,
 ) -> bool:
     """Make a consent denial immediately visible to the polling client."""
-    device_data = store.get_device_code(device_code)
+    device_data = await store.get_device_code(device_code)
     if device_data is None:
         return False
-    return store.update_device_code(device_code, {**device_data, "status": "denied"})
+    return await store.update_device_code(device_code, {**device_data, "status": "denied"})
 
 
-def mark_device_failed(
+async def mark_device_failed(
     device_code: str,
     store: DownstreamOAuthStoreProtocol,
 ) -> bool:
     """Move an authorization to a terminal error state when Layer A cannot start."""
-    device_data = store.get_device_code(device_code)
+    device_data = await store.get_device_code(device_code)
     if device_data is None:
         return False
-    return store.update_device_code(device_code, {**device_data, "status": "failed"})
+    return await store.update_device_code(device_code, {**device_data, "status": "failed"})
 
 
-def mark_device_approved(
+async def mark_device_approved(
     device_code: str,
     user_id: str,
     store: DownstreamOAuthStoreProtocol,
 ) -> bool:
     """Approve a device code only after the real downstream OAuth flow completes."""
-    device_data = store.get_device_code(device_code)
+    device_data = await store.get_device_code(device_code)
     if device_data is None:
         return False
-    return store.update_device_code(
+    return await store.update_device_code(
         device_code,
         {**device_data, "status": "approved", "user_id": user_id},
     )

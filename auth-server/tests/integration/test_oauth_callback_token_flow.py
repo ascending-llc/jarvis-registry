@@ -441,7 +441,7 @@ class TestOAuth2CallbackStandardFlow:
             }
         }
 
-    def _drive_google_callback(
+    async def _drive_google_callback(
         self,
         mock_google_provider: MagicMock,
         mock_identity_service: MagicMock,
@@ -490,7 +490,7 @@ class TestOAuth2CallbackStandardFlow:
             }
             if flow == "device":
                 device_code = "google-device-code"
-                test_oauth_state_store.save_device_code(
+                await test_oauth_state_store.save_device_code(
                     device_code,
                     {"status": "pending", "client_id": "mock-client-id", "scope": requested_scope},
                     ttl_seconds=600,
@@ -510,7 +510,7 @@ class TestOAuth2CallbackStandardFlow:
                 mock_get_user_info.assert_not_awaited()
             return response
 
-    def test_oauth_callback_zero_scope_browser_login_rejected(self, clear_device_storage, mock_identity_service):
+    async def test_oauth_callback_zero_scope_browser_login_rejected(self, clear_device_storage, mock_identity_service):
         """A browser login that resolves zero scopes must be rejected with a human-readable
         message and must never mint a session cookie."""
         mock_google_provider = MagicMock()
@@ -528,7 +528,7 @@ class TestOAuth2CallbackStandardFlow:
             }
         )
 
-        response = self._drive_google_callback(mock_google_provider, mock_identity_service)
+        response = await self._drive_google_callback(mock_google_provider, mock_identity_service)
 
         assert response.status_code == 302
         assert "no+permissions+are+currently+assigned" in response.headers["location"]
@@ -540,14 +540,16 @@ class TestOAuth2CallbackStandardFlow:
         # The single-use temp OAuth session cookie must be cleared on this terminal failure.
         assert settings.oauth2_temp_session_cookie_name in response.headers.get("set-cookie", "")
 
-    def test_oauth_callback_google_fallback_enforces_email_verified(self, clear_device_storage, mock_identity_service):
+    async def test_oauth_callback_google_fallback_enforces_email_verified(
+        self, clear_device_storage, mock_identity_service
+    ):
         """When the generic userinfo fallback is taken for Google, an unverified-email userinfo
         response must raise GoogleEmailNotVerifiedError instead of bypassing the login gate."""
         mock_google_provider = MagicMock()
         # A bare ValueError is not one of the six re-raised types → hits the userinfo fallback.
         mock_google_provider.get_user_info = AsyncMock(side_effect=ValueError("JWKS unavailable"))
 
-        response = self._drive_google_callback(
+        response = await self._drive_google_callback(
             mock_google_provider,
             mock_identity_service,
             module_get_user_info={"sub": "google-subject", "email": "user@corp.example", "email_verified": False},
@@ -556,13 +558,13 @@ class TestOAuth2CallbackStandardFlow:
         assert response.status_code == 302
         assert "Your+Google+email+address+is+not+verified" in response.headers["location"]
 
-    def test_oauth_callback_google_fallback_enforces_hd(self, clear_device_storage, mock_identity_service):
+    async def test_oauth_callback_google_fallback_enforces_hd(self, clear_device_storage, mock_identity_service):
         """When the generic userinfo fallback is taken for Google, a mismatched hd must raise
         GoogleDomainNotAllowedError when allowed_hd is configured."""
         mock_google_provider = MagicMock()
         mock_google_provider.get_user_info = AsyncMock(side_effect=ValueError("JWKS unavailable"))
 
-        response = self._drive_google_callback(
+        response = await self._drive_google_callback(
             mock_google_provider,
             mock_identity_service,
             module_get_user_info={
@@ -578,7 +580,7 @@ class TestOAuth2CallbackStandardFlow:
 
     @pytest.mark.parametrize("flow", ["browser", "device"])
     @pytest.mark.parametrize("requested_scope", [None, "servers-read"])
-    def test_google_userinfo_fallback_without_groups_rejects_login(
+    async def test_google_userinfo_fallback_without_groups_rejects_login(
         self,
         clear_device_storage,
         mock_identity_service: MagicMock,
@@ -590,7 +592,7 @@ class TestOAuth2CallbackStandardFlow:
         provider.get_user_info = AsyncMock(side_effect=ValueError("JWKS unavailable"))
         test_consent_store.default_client_consent = False
 
-        response = self._drive_google_callback(
+        response = await self._drive_google_callback(
             provider,
             mock_identity_service,
             module_get_user_info={
@@ -616,7 +618,7 @@ class TestOAuth2CallbackStandardFlow:
 
         if flow == "device":
             assert response.status_code == 400
-            device = test_oauth_state_store.get_device_code("google-device-code")
+            device = await test_oauth_state_store.get_device_code("google-device-code")
             assert device["status"] == "scope_denied"
             assert device["error_description"] == (
                 "Requested scopes are not available for this user"
@@ -638,14 +640,14 @@ class TestOAuth2CallbackStandardFlow:
                 assert location.path == "/login"
                 assert "no permissions are currently assigned" in params["error"][0]
 
-    def test_google_userinfo_fallback_maps_identity_with_synthetic_groups(
+    async def test_google_userinfo_fallback_maps_identity_with_synthetic_groups(
         self, clear_device_storage, mock_identity_service: MagicMock, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Synthetic groups isolate identity mapping; they do not model a real Google response."""
         sensitive = "private-fallback@example.com bearer-credential"
         provider = MagicMock()
         provider.get_user_info = AsyncMock(side_effect=ValueError(sensitive))
-        response = self._drive_google_callback(
+        response = await self._drive_google_callback(
             provider,
             mock_identity_service,
             module_get_user_info={
@@ -674,7 +676,7 @@ class TestOAuth2CallbackStandardFlow:
 
     @pytest.mark.parametrize("field", ["sub", "email"])
     @pytest.mark.parametrize("invalid", [None, "", "   ", 42])
-    def test_google_userinfo_fallback_rejects_invalid_identity(
+    async def test_google_userinfo_fallback_rejects_invalid_identity(
         self, clear_device_storage, mock_identity_service: MagicMock, field: str, invalid: str | int | None
     ) -> None:
         provider = MagicMock()
@@ -686,7 +688,7 @@ class TestOAuth2CallbackStandardFlow:
             "hd": "corp.example",
             field: invalid,
         }
-        response = self._drive_google_callback(provider, mock_identity_service, module_get_user_info=userinfo)
+        response = await self._drive_google_callback(provider, mock_identity_service, module_get_user_info=userinfo)
         assert response.status_code == 302
         location = urlparse(response.headers["location"])
         assert location.path == "/login"
@@ -698,14 +700,14 @@ class TestOAuth2CallbackStandardFlow:
         mock_identity_service.resolve_or_provision.assert_not_awaited()
         assert not authorization_codes_storage
 
-    def test_google_userinfo_fallback_preserves_opaque_subject_with_synthetic_groups(
+    async def test_google_userinfo_fallback_preserves_opaque_subject_with_synthetic_groups(
         self, clear_device_storage, mock_identity_service: MagicMock
     ) -> None:
         """Synthetic groups allow the opaque subject to reach the identity service."""
         provider = MagicMock()
         provider.get_user_info = AsyncMock(side_effect=ValueError("JWKS unavailable"))
         subject = " Google-Subject-With-Case "
-        response = self._drive_google_callback(
+        response = await self._drive_google_callback(
             provider,
             mock_identity_service,
             module_get_user_info={
@@ -877,10 +879,10 @@ class TestOAuth2TokenEndpoint:
         assert claims["auth_provider"] is not None
         assert auth_code not in authorization_codes_storage
 
-    def test_token_endpoint_rejects_invalid_client_secret(self, clear_device_storage, mock_identity_service):
+    async def test_token_endpoint_rejects_invalid_client_secret(self, clear_device_storage, mock_identity_service):
         """Test client_secret_post DCR clients must provide the registered secret."""
         client_id = "secret-client"
-        test_oauth_state_store.save_client(
+        await test_oauth_state_store.save_client(
             client_id,
             {
                 "client_id": client_id,

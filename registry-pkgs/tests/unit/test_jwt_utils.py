@@ -2,6 +2,7 @@
 
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -85,6 +86,26 @@ def _make_payload(
 
 class TestEncodeJwt:
     """Tests for encode_jwt."""
+
+    def test_signing_keys_are_reused_and_rotate_with_the_same_kid(self) -> None:
+        first_pem, second_pem = (
+            key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            ).decode()
+            for key in (_RSA_KEY, _RSA_KEY_ALT)
+        )
+        payload = _make_payload()
+        with patch("jwt.algorithms.load_pem_private_key", wraps=serialization.load_pem_private_key) as load_key:
+            first = encode_jwt(payload, first_pem, kid=_KID)
+            rotated = encode_jwt(payload, second_pem, kid=_KID)
+            again = encode_jwt(payload, first_pem, kid=_KID)
+            assert load_key.call_count == 2
+
+        for token, public_key in ((first, _PUBLIC_KEY), (rotated, _PUBLIC_KEY_ALT), (again, _PUBLIC_KEY)):
+            assert get_token_kid(token) == _KID
+            assert decode_jwt(token, public_key, issuer=_ISSUER, audience=_AUDIENCE) == payload
+        with pytest.raises(InvalidSignatureError):
+            decode_jwt(rotated, _PUBLIC_KEY, issuer=_ISSUER, audience=_AUDIENCE)
 
     def test_produces_decodable_token(self):
         """encode_jwt output can be decoded by decode_jwt with matching params."""
