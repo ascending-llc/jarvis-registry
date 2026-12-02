@@ -42,6 +42,12 @@ histograms:
     description: Request duration in seconds
     unit: "s"
     capture: true
+
+up_down_counters:
+  - name: requests_active
+    description: Requests being handled right now
+    unit: "1"
+    capture: true
 ```
 
 The `capture` flag controls whether the metric is registered:
@@ -235,8 +241,10 @@ The `OTelMetricsClient` provides only generic methods:
 | Method | Description |
 |--------|-------------|
 | `create_counter(name, description, unit)` | Register a counter metric |
+| `create_up_down_counter(name, description, unit)` | Register an up-down counter metric: a counter that can go down, exposed as a gauge |
 | `create_histogram(name, description, unit)` | Register a histogram metric |
 | `record_counter(name, value, attributes)` | Record a counter value |
+| `record_up_down_counter(name, value, attributes)` | Raise (positive `value`) or lower (negative) an up-down counter |
 | `record_histogram(name, value, attributes)` | Record a histogram value |
 | `record_metric(name, value, attributes)` | Auto-detect type and record |
 | `get_counter(name)` | Get a registered counter |
