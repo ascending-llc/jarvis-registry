@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-02T06:47:04Z
+Last updated: 2026-12-02T06:56:56Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -1212,7 +1212,7 @@ terraform destroy
 
 ## Changing Secrets Later
 
-After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline), in the secret `<name>/registry-env` (or your `secret_name` override). No `terraform apply` is needed: `app_secrets` and `TF_VAR_APP_SECRETS` are not read after the first apply. Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
+After the initial install, **edit application secrets directly in AWS Secrets Manager** (Console, CLI, or your secret-rotation pipeline), in the secret named by `terraform output -raw secret_name` (`<name>/registry-env` unless `existing-cluster` overrides `secret_name`). No `terraform apply` is needed: `app_secrets` and `TF_VAR_APP_SECRETS` are not read after the first apply. Do **not** increment `secret_string_wo_version` in Terraform—doing so regenerates all ephemeral keys (`SECRET_KEY`, `CREDS_KEY`, JWT keys, database passwords) and overwrites the entire secret.
 
 External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInterval` (default `1h`), and the bundled **Reloader** automatically performs a rolling restart of Registry workloads whenever `registry-env` changes. To sync immediately:
 
@@ -1220,7 +1220,7 @@ External Secrets Operator polls AWS Secrets Manager on `registry.env.refreshInte
 kubectl -n <namespace> annotate externalsecret registry-env force-sync=$(date +%s) --overwrite
 ```
 
-**If the first apply ran without `app_secrets`:** the plan succeeds (Terraform cannot tell a first apply from a later one), but the backend and auth-server pods crash-loop on startup validation because the identity-provider keys are missing, and the apply times out after `helm_timeout_seconds` (default `1200`). To recover, add the identity-provider keys from [Step 3](#3-supply-identity-provider-settings) to `<name>/registry-env` and force a sync as above, then re-run the apply.
+**If the first apply ran without `app_secrets`:** the plan succeeds (Terraform cannot tell a first apply from a later one), but the backend and auth-server pods crash-loop on startup validation because the identity-provider keys are missing, and the apply times out after `helm_timeout_seconds` (default `1200`). To recover, add the identity-provider keys from [Step 3](#3-supply-identity-provider-settings) to that secret (`terraform output -raw secret_name`) and force a sync as above, then re-run the apply.
 
 ---
 
