@@ -34,7 +34,7 @@ from registry.api.proxy_routes import (
     managed_agent_card_well_known_alias,
     router,
 )
-from registry.constants import ProxyOutcome, UrlElicitationInputKey
+from registry.constants import ProxyOutcome, SseStreamEnd, UrlElicitationInputKey
 from registry.core.config import settings
 from registry.core.proxy_call import ProxyCall
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
@@ -2062,11 +2062,15 @@ class _Clock:
 
 @pytest.fixture
 def recorded(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """The direct proxy's metric recorders as mocks: ``request``, ``tool_call``, ``server_request``."""
-    mocks = SimpleNamespace(request=Mock(), tool_call=Mock(), server_request=Mock())
+    """The direct proxy's metric recorders as mocks: ``request``, ``tool_call``, ``server_request``, ``stream_opened``, ``stream_closed``."""
+    mocks = SimpleNamespace(
+        request=Mock(), tool_call=Mock(), server_request=Mock(), stream_opened=Mock(), stream_closed=Mock()
+    )
     monkeypatch.setattr(proxy_routes, "record_proxy_request", mocks.request)
     monkeypatch.setattr(proxy_routes, "record_proxy_tool_call", mocks.tool_call)
     monkeypatch.setattr(proxy_routes, "record_server_request", mocks.server_request)
+    monkeypatch.setattr(proxy_routes, "record_sse_stream_opened", mocks.stream_opened)
+    monkeypatch.setattr(proxy_routes, "record_sse_stream_closed", mocks.stream_closed)
     return mocks
 
 
@@ -2132,6 +2136,7 @@ class TestPostProxyMetrics:
 
         assert response.status_code == status
         assert recorded.request.call_args.args == ("github", "POST", "tools/list", outcome, ANY)
+        recorded.stream_opened.assert_not_called()  # a buffered answer is not a stream
 
     @pytest.mark.parametrize(
         "error",
@@ -2378,6 +2383,7 @@ class TestGetProxyMetrics:
 
         assert response.status_code == 500
         assert recorded.request.call_args.args[:4] == ("github", "GET", "none", ProxyOutcome.FAILURE)
+        recorded.stream_opened.assert_not_called()  # nothing was ever relayed
 
     @pytest.mark.parametrize("token", ["rejected", "expired"])
     async def test_token_problem_is_recorded_as_input_required(self, recorded, monkeypatch, token):
@@ -2439,3 +2445,126 @@ class TestGetProxyMetrics:
 
         recorded.request.assert_called_once()
         recorded.server_request.assert_not_called()
+
+
+async def _sse_stream(handler: str, downstream) -> Response:
+    """An SSE response from the POST or the GET handler against a stand-in downstream."""
+    if handler == "POST":
+        return await _post(downstream, _rpc("tools/call"))
+    return await _get(downstream, _make_server(), Mock())
+
+
+_STREAM_LABELS = {"POST": ("github", "POST", "tools/call"), "GET": ("github", "GET", "none")}
+
+
+class TestSseStreamMetrics:
+    """What the direct proxy records for the SSE responses it relays: a POST's answer, a GET stream."""
+
+    @pytest.fixture(autouse=True)
+    def downstream_authorization(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _token_header_builder(monkeypatch, ["t1"])
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    async def test_stream_is_active_from_its_first_chunk_until_the_body_ends(self, recorded, monkeypatch, handler):
+        clock = _Clock()
+        monkeypatch.setattr(proxy_routes, "perf_counter", clock)
+
+        async def body() -> AsyncIterator[bytes]:
+            clock.advance(2.0)  # the server takes this long to start answering
+            yield _SSE_EVENT
+            clock.advance(7.0)  # and this long to produce the rest
+            yield _SSE_EVENT * 2
+
+        response = await _sse_stream(handler, _FakeDownstream(200, sse=True, body=body))
+        stream = response.body_iterator
+
+        # The headers are back, but the proxy has not begun relaying the body.
+        recorded.stream_opened.assert_not_called()
+
+        assert await stream.__anext__() == _SSE_EVENT
+        assert recorded.stream_opened.call_args.args == _STREAM_LABELS[handler]
+        recorded.stream_closed.assert_not_called()
+
+        assert [chunk async for chunk in stream] == [_SSE_EVENT * 2]
+        # (how it ended, seconds since the send, seconds until the first byte, bytes relayed)
+        assert recorded.stream_closed.call_args.args == (
+            *_STREAM_LABELS[handler],
+            SseStreamEnd.EOF,
+            9.0,
+            2.0,
+            3 * len(_SSE_EVENT),
+        )
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    @pytest.mark.parametrize("disconnect", ["closed", "cancelled"])
+    async def test_client_disconnect_ends_the_stream(self, recorded, handler, disconnect):
+        waiting = asyncio.Event()
+
+        async def body() -> AsyncIterator[bytes]:
+            yield _SSE_EVENT
+            waiting.set()  # first chunk out; the proxy is back to waiting on the server
+            await asyncio.Event().wait()
+            yield _SSE_EVENT
+
+        response = await _sse_stream(handler, _FakeDownstream(200, sse=True, body=body))
+        if disconnect == "closed":  # the response body is dropped while the server has more to send
+            stream = response.body_iterator
+            assert await stream.__anext__() == _SSE_EVENT
+            await stream.aclose()
+        else:  # the request task is cancelled while it waits on the server
+            reader = asyncio.create_task(_drain(response.body_iterator))
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+
+        # What went up as active came back down.
+        assert recorded.stream_opened.call_count == 1
+        assert recorded.stream_closed.call_args.args[:4] == (*_STREAM_LABELS[handler], SseStreamEnd.CLIENT_DISCONNECT)
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    @pytest.mark.parametrize(
+        ("error", "end"),
+        [
+            (httpx2.ReadTimeout("timed out"), SseStreamEnd.IDLE_TIMEOUT),
+            (httpx2.ReadError("connection reset"), SseStreamEnd.ERROR),
+        ],
+    )
+    async def test_failed_read_ends_the_stream(self, recorded, handler, error, end):
+        async def body() -> AsyncIterator[bytes]:
+            yield _SSE_EVENT
+            raise error
+
+        response = await _sse_stream(handler, _FakeDownstream(200, sse=True, body=body))
+
+        with pytest.raises(type(error)):
+            await _drain(response.body_iterator)
+
+        assert recorded.stream_opened.call_count == 1
+        assert recorded.stream_closed.call_args.args[:4] == (*_STREAM_LABELS[handler], end)
+
+    async def test_silent_server_is_not_logged_as_an_error(self, recorded, caplog):
+        """A read timeout is a known way for a stream to end, not a failed read."""
+
+        async def body() -> AsyncIterator[bytes]:
+            yield _SSE_EVENT
+            raise httpx2.ReadTimeout("timed out")
+
+        response = await _sse_stream("POST", _FakeDownstream(200, sse=True, body=body))
+
+        with caplog.at_level(logging.INFO, logger="registry.api.proxy_routes"):
+            with pytest.raises(httpx2.ReadTimeout):
+                await _drain(response.body_iterator)
+
+        timeouts = [record for record in caplog.records if "Disconnecting" in record.getMessage()]
+        assert [(record.levelname, record.getMessage()) for record in timeouts] == [
+            ("INFO", "No data from downstream before the read timeout. Disconnecting.")
+        ]
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    async def test_stream_the_client_never_reads_is_not_counted(self, recorded, handler):
+        await _sse_stream(handler, _FakeDownstream(200, sse=True))
+
+        # Never relayed, so never active either: nothing is left to come back down.
+        recorded.stream_opened.assert_not_called()
+        recorded.stream_closed.assert_not_called()

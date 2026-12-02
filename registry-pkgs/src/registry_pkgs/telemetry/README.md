@@ -307,6 +307,8 @@ Below are the standard metrics currently defined for the core services, includin
 | `mcp_prompt_get_total` | Counter | `prompt_name`, `server_name`, `status` | Counts retrievals of pre-defined prompts on MCP servers. |
 | `mcp_proxy_requests_total` | Counter | `server_name`, `http_method` (`POST` or `GET`), `mcp_method` (an MCP spec client method, `other`, or `none` for GET), `status` (`success`, `failure`, `input_required` or `cancelled`) | Counts requests the direct MCP proxy handled for a server, by outcome. Requests that need downstream authorization first are counted as `input_required`, and outbound-auth errors as `failure`. Other refusals before forwarding (ACL, consent, transport, Accept header) are not counted. |
 | `mcp_proxy_tool_calls_total` | Counter | `tool_name` (a tool registered on the server, else `other`), `server_name`, `status` (same values as `mcp_proxy_requests_total`) | Counts `tools/call` requests the direct MCP proxy sent to a server, by outcome. |
+| `mcp_proxy_sse_streams_total` | Counter | `server_name`, `http_method`, `mcp_method` (same as `mcp_proxy_requests_total`), `end` (`eof`, `client_disconnect`, `idle_timeout` or `error`) | Counts SSE responses the direct MCP proxy relayed for a server (a POST's answer or the GET event stream), by how the body ended: the server closed it, the client went away, the proxy's read timeout ran out because the server stopped sending, or the read failed. |
+| `mcp_proxy_sse_response_bytes_total` | Counter | `server_name`, `http_method`, `mcp_method` | Body bytes the direct proxy relayed on those SSE streams, recorded when each one ends. |
 | `auth_requests_total` | Counter | `mechanism`, `status` | Tracks authentication attempts handled by the registry middleware. |
 | `registry_operation_duration_seconds` | Histogram | *Same as above* | Latency distribution of registry operations. |
 | `mcp_tool_execution_duration_seconds` | Histogram | *Same as above* | Latency distribution of tool executions. |
@@ -314,6 +316,9 @@ Below are the standard metrics currently defined for the core services, includin
 | `mcp_resource_access_duration_seconds` | Histogram | *Same as above* | Latency distribution of resource access operations. |
 | `mcp_prompt_get_duration_seconds` | Histogram | *Same as above* | Latency distribution of prompt retrievals. |
 | `mcp_proxy_request_duration_seconds` | Histogram | *Same as `mcp_proxy_requests_total`* | Latency distribution of direct proxy requests. For POST it lasts until the response is complete (for SSE, until the body has been read); for `http_method="GET"` it lasts until the server sends its response headers. |
+| `mcp_proxy_sse_stream_seconds` | Histogram | `server_name`, `http_method`, `mcp_method`, `end` (same values as `mcp_proxy_sse_streams_total`) | How long an SSE stream stayed open, from sending the request until its body ended. Buckets from 0.25s to 1h. |
+| `mcp_proxy_sse_first_byte_duration_seconds` | Histogram | `server_name`, `http_method`, `mcp_method` | Time from sending the request until the first body byte of an SSE stream. Left out when no byte arrived. |
+| `mcp_proxy_sse_streams_active` | Up-Down Counter (gauge) | `server_name`, `http_method`, `mcp_method` | SSE streams the direct MCP proxy is relaying right now, one per stream whose body is being read. |
 
 ### Auth Server
 

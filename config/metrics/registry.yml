@@ -51,6 +51,20 @@ counters:
     unit: "1"
     capture: true
 
+  # Direct MCP proxy: SSE responses it relayed, by how the body ended
+  # (labels: server_name, http_method, mcp_method, end = eof | client_disconnect | idle_timeout | error)
+  - name: mcp_proxy_sse_streams_total
+    description: SSE streams the direct MCP proxy relayed from a server, by how they ended
+    unit: "1"
+    capture: true
+
+  # Direct MCP proxy: response body bytes it relayed on those SSE streams
+  # (labels: server_name, http_method, mcp_method)
+  - name: mcp_proxy_sse_response_bytes_total
+    description: Response body bytes the direct MCP proxy relayed on an SSE stream
+    unit: "1"
+    capture: true
+
   # Auth requests (for middleware)
   - name: auth_requests_total
     description: Total number of authentication attempts
@@ -134,6 +148,23 @@ histograms:
     unit: "s"
     capture: true
 
+  # Direct MCP proxy: how long an SSE stream stayed open, by how it ended: from sending the
+  # request until the body ended. Buckets: SSE_STREAM_BUCKETS in registry_pkgs.telemetry.
+  # (labels: server_name, http_method, mcp_method, end)
+  - name: mcp_proxy_sse_stream_seconds
+    description: >-
+      Direct MCP proxy SSE stream duration in seconds, from sending the request until the body
+      ended, for a POST's SSE answer or the GET event stream.
+    unit: "s"
+    capture: true
+
+  # Direct MCP proxy: time from sending the request until the first body byte of an SSE stream
+  # (labels: server_name, http_method, mcp_method)
+  - name: mcp_proxy_sse_first_byte_duration_seconds
+    description: Time until the first byte of an SSE response the direct MCP proxy relayed
+    unit: "s"
+    capture: true
+
   # Auth request latency (for middleware)
   - name: auth_request_duration_seconds
     description: Authentication request duration in seconds
@@ -162,4 +193,12 @@ histograms:
   - name: skill_scan_tool_duration_seconds
     description: Skill-scan tool run duration in seconds
     unit: "s"
+    capture: true
+
+up_down_counters:
+  # Direct MCP proxy: SSE streams it is relaying right now, one per stream whose body is being read
+  # (labels: server_name, http_method, mcp_method)
+  - name: mcp_proxy_sse_streams_active
+    description: SSE streams the direct MCP proxy is relaying
+    unit: "1"
     capture: true
