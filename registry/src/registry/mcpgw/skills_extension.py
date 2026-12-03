@@ -30,6 +30,8 @@ from .core.types import McpAppContext
 
 SKILLS_EXTENSION_ID = "io.modelcontextprotocol/skills"
 SKILL_URI_PREFIX = "skill://"
+BUILTIN_GATEWAY_SKILL_NAME = "jarvis-gateway-guide"
+BUILTIN_GATEWAY_SKILL_URI = f"{SKILL_URI_PREFIX}{BUILTIN_GATEWAY_SKILL_NAME}/SKILL.md"
 _MAX_NATIVE_SKILLS = 100
 _MAX_SKILL_NAME_CHARS = 64
 _MAX_DESCRIPTION_CHARS = 200
@@ -144,10 +146,46 @@ def synthesize_server_instructions_skill(
     return _SynthesizedSkill(entry=entry, content=content)
 
 
+def build_builtin_gateway_skill() -> _SynthesizedSkill:
+    """Build the always-available built-in Jarvis Registry gateway usage skill (SEP-2640)."""
+    frontmatter: dict[str, Any] = {
+        "name": BUILTIN_GATEWAY_SKILL_NAME,
+        "description": (
+            "Usage guide for Jarvis Registry MCP gateway (discover_servers, native resources/prompts, "
+            "and optional global direct-connect upgrade)."
+        ),
+        "metadata": {
+            "source": "jarvis_gateway_builtin",
+            "version": "1.0.0",
+        },
+    }
+    body = (
+        "# Jarvis Registry MCP Gateway Usage Guide\n\n"
+        "Use Jarvis Registry (`mcpgw`) as the single stateless entry point for enterprise MCP servers and A2A agents.\n\n"
+        "## Standard Workflow\n"
+        "1. Call `discover_servers` with concise keywords (default `top_n=3`) before claiming an external capability is unavailable.\n"
+        "2. For one-off or simple read-only calls, execute directly through `mcpgw` (`execute_tool`, `read_resource`, `get_prompt`).\n"
+        "3. Native MCP `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, and `prompts/get` are served directly by `mcpgw` with full ACL, consent, and OAuth enforcement.\n"
+        "4. When a browser consent or OAuth URL is returned, show the URL verbatim to the user and retry once authorization completes.\n"
+        "5. For multi-step/frequent downstream servers or when native tool annotations and fine-grained approvals are required, call `get_direct_connect_guide` to register a `jarvis-<server_name>` entry in the client's global MCP configuration.\n"
+    )
+    rendered_frontmatter = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+    content = f"---\n{rendered_frontmatter}\n---\n\n{body}"
+    raw_bytes = content.encode("utf-8")
+    digest = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+    entry = SkillEntry(
+        uri=BUILTIN_GATEWAY_SKILL_URI,
+        frontmatter=frontmatter,
+        resources=[SkillResourceManifest(uri=BUILTIN_GATEWAY_SKILL_URI, digest=digest, size=len(raw_bytes))],
+    )
+    return _SynthesizedSkill(entry=entry, content=content)
+
+
 def build_accessible_skills(servers: list[ExtendedMCPServer]) -> dict[str, _SynthesizedSkill]:
-    """Build URI-indexed synthesized skills for accessible servers, bounded by ``_MAX_NATIVE_SKILLS``."""
-    skills_by_uri: dict[str, _SynthesizedSkill] = {}
-    seen_names: set[str] = set()
+    """Build URI-indexed skills (built-in gateway guide + accessible server guides), bounded by ``_MAX_NATIVE_SKILLS``."""
+    builtin = build_builtin_gateway_skill()
+    skills_by_uri: dict[str, _SynthesizedSkill] = {builtin.entry.uri: builtin}
+    seen_names: set[str] = {BUILTIN_GATEWAY_SKILL_NAME}
     for server in servers:
         if len(skills_by_uri) >= _MAX_NATIVE_SKILLS:
             break

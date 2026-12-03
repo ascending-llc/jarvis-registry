@@ -18,6 +18,7 @@ from mcp.types import INVALID_PARAMS, DiscoverRequest, DiscoverResult, Request, 
 from registry.core.proxy_call import CONSENT_EXEMPT_METHODS
 from registry.mcpgw import server as gateway
 from registry.mcpgw.skills_extension import (
+    BUILTIN_GATEWAY_SKILL_URI,
     SKILLS_EXTENSION_ID,
     GetSkillResult,
     ListSkillsResult,
@@ -147,6 +148,7 @@ def test_build_accessible_skills_skips_empty_and_disambiguates_collisions() -> N
 
     skills = build_accessible_skills([s1, s2, s3])
     assert set(skills.keys()) == {
+        BUILTIN_GATEWAY_SKILL_URI,
         "skill://demo-guide/SKILL.md",
         "skill://demo-000102-guide/SKILL.md",
     }
@@ -167,8 +169,11 @@ async def test_sep2640_negotiation_and_full_skill_read_on_2026_07_28() -> None:
         assert discovered.capabilities.extensions == {SKILLS_EXTENSION_ID: {}}
 
         listed = await client.session.send_request(_ListSkillsRequest(), ListSkillsResult)
-        assert len(listed.skills) == 1
-        entry = listed.skills[0]
+        assert [s.uri for s in listed.skills] == [
+            BUILTIN_GATEWAY_SKILL_URI,
+            "skill://servereverything-guide/SKILL.md",
+        ]
+        entry = listed.skills[1]
         assert entry.uri == "skill://servereverything-guide/SKILL.md"
 
         fetched = await client.session.send_request(_GetSkillRequest(params={"uri": entry.uri}), GetSkillResult)
