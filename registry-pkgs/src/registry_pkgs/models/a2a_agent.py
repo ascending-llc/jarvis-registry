@@ -124,6 +124,24 @@ def strip_grpc_and_select_preferred_transport(card: AgentCard) -> tuple[str, lis
     return preferred, filtered_interfaces
 
 
+def pin_interface_urls(card: AgentCard) -> AgentCard:
+    """Return a copy of the card whose additional interfaces all use the card's main URL.
+
+    Federated agents are reached only through their provider endpoint, which serves every
+    transport at ``card.url``. Interface URLs in a runtime's own card can name addresses that
+    are reachable only from inside the runtime. The transports are kept.
+    """
+    if not card.additional_interfaces:
+        return card
+    return card.model_copy(
+        update={
+            "additional_interfaces": [
+                interface.model_copy(update={"url": card.url}) for interface in card.additional_interfaces
+            ]
+        }
+    )
+
+
 def normalize_a2a_agent_path(value: Any) -> str:
     """Normalize user-provided A2A agent path input into a slash-free SEO slug."""
     if value is None:

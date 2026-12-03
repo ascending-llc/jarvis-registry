@@ -643,6 +643,9 @@ Response 201:
 ```
 
 **4. Update Server**
+
+Federation-managed servers return `409` with `detail.error = "federated_resource_read_only"` for this operation. Capability refresh, tool enablement, toggling and ACL sharing remain available.
+
 ```http
 PATCH /api/v1/servers/{server_id}
 Authorization: Bearer <token>
@@ -696,6 +699,9 @@ Response 409 (Conflict):
 ```
 
 **5. Delete Server**
+
+Federation-managed servers return `409` with `detail.error = "federated_resource_read_only"` for this operation. Capability refresh, tool enablement, toggling and ACL sharing remain available.
+
 ```http
 DELETE /api/v1/servers/{server_id}
 Authorization: Bearer <token>

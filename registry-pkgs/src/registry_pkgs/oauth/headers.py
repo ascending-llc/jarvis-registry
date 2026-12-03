@@ -7,6 +7,7 @@ from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.core.crypto_utils import decrypt_auth_fields
 from registry_pkgs.core.exceptions import InternalServerException, UrlElicitationRequiredException
 from registry_pkgs.core.header_utils import normalize_headers
+from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError, require_agentcore_runtime_url
 from registry_pkgs.models import ExtendedMCPServer
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode
 from registry_pkgs.types import UserContextDict
@@ -88,6 +89,7 @@ async def build_complete_headers_for_server(
 
             # Only handle JWT mode for now (IAM support can be added later if needed)
             if access_config.mode == AgentCoreRuntimeAccessMode.JWT:
+                require_agentcore_runtime_url(str(decrypted_config.get("url") or ""))
                 logger.info(f"Building JWT token for AgentCore Runtime server {server.serverName}")
 
                 token = sign_agentcore_jwt(
@@ -106,7 +108,7 @@ async def build_complete_headers_for_server(
                 )
             else:
                 logger.warning(f"Unknown runtime access mode '{access_config.mode}' for server {server.serverName}")
-        except NotImplementedError:
+        except (AgentCoreHostNotAllowedError, NotImplementedError):
             raise
         except Exception as exc:
             logger.exception(f"Failed to build AgentCore Runtime authentication for {server.serverName}")

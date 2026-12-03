@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from beanie import PydanticObjectId
@@ -287,18 +287,36 @@ def test_validate_provider_config_azure_rejects_partial_sp_credentials():
     with pytest.raises(ValueError, match="all service principal fields"):
         service.validate_provider_config(
             FederationProviderType.AZURE_AI_FOUNDRY,
-            {"projectEndpoint": "https://x", "tenantId": "t"},
+            {"projectEndpoint": "https://acc.services.ai.azure.com/api/projects/p", "tenantId": "t"},
         )
 
 
 def test_validate_provider_config_azure_accepts_project_endpoint_only():
     service = FederationCrudService()
+    endpoint = "https://acc.services.ai.azure.com/api/projects/p"
     normalized = service.validate_provider_config(
         FederationProviderType.AZURE_AI_FOUNDRY,
-        {"projectEndpoint": "https://acc.services.ai.azure.com/api/projects/p"},
+        {"projectEndpoint": f" {endpoint} "},
     )
-    assert normalized["projectEndpoint"].startswith("https://")
+    assert normalized["projectEndpoint"] == endpoint
     assert normalized.get("tenantId") is None
+
+
+@pytest.mark.parametrize("draft_config", [{}, {"projectEndpoint": ""}])
+async def test_create_azure_draft_without_endpoint(draft_config):
+    service = FederationCrudService()
+    with patch("registry.services.federation_crud_service.Federation") as model:
+        model.return_value.insert = AsyncMock()
+        await service.create_federation(
+            provider_type=FederationProviderType.AZURE_AI_FOUNDRY,
+            display_name="Foundry draft",
+            description=None,
+            tags=[],
+            provider_config=draft_config,
+            created_by=None,
+        )
+    assert not model.call_args.kwargs["providerConfig"].get("projectEndpoint")
+    model.return_value.insert.assert_awaited_once()
 
 
 def test_validate_provider_config_azure_accepts_full_config(monkeypatch):

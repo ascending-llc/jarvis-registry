@@ -7,6 +7,7 @@ import { FiClock, FiTag } from 'react-icons/fi';
 import { useNavigate } from 'react-router-dom';
 
 import IconButton from '@/components/IconButton';
+import { useAuth } from '@/contexts/AuthContext';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import { GITHUB_SYNC_NEEDS_AUTHORIZATION_MESSAGE, useExternalProviderSync } from '@/hooks/useExternalProviderSync';
@@ -22,6 +23,7 @@ interface FederationCardProps {
 
 const FederationCard: React.FC<FederationCardProps> = ({ externalProvider }) => {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const { showToast } = useGlobal();
   const { refreshFederationData } = useServer();
   const [isGithubAuthorizationOpen, setIsGithubAuthorizationOpen] = useState(false);
@@ -31,7 +33,7 @@ const FederationCard: React.FC<FederationCardProps> = ({ externalProvider }) => 
   const isAws = provider.providerType === 'aws_agentcore';
   const isAzure = provider.providerType === 'azure_ai_foundry';
   const lastSync = provider.lastSync;
-  const canEdit = provider.permissions.EDIT;
+  const canEdit = provider.permissions.EDIT && (isGithub || user?.scopes?.includes('federations-write') === true);
 
   const refreshProviders = useCallback(() => {
     void refreshFederationData();
@@ -167,16 +169,18 @@ const FederationCard: React.FC<FederationCardProps> = ({ externalProvider }) => 
               <PencilSquareIcon className='h-3.5 w-3.5' />
             </IconButton>
           )}
-          <IconButton
-            ariaLabel='Sync external provider'
-            tooltip={canEdit ? syncView.actionLabel : 'No edit permission'}
-            onClick={handleSyncClick}
-            disabled={!canEdit || syncView.action === 'none'}
-            size='card'
-            className='text-[var(--jarvis-icon)] hover:bg-[var(--jarvis-primary-soft)] hover:text-[var(--jarvis-icon-hover)]'
-          >
-            <ArrowPathIcon className={`h-3.5 w-3.5 ${syncView.isBusy ? 'animate-spin' : ''}`} />
-          </IconButton>
+          {(isGithub || canEdit) && (
+            <IconButton
+              ariaLabel='Sync external provider'
+              tooltip={canEdit ? syncView.actionLabel : 'No edit permission'}
+              onClick={handleSyncClick}
+              disabled={!canEdit || syncView.action === 'none'}
+              size='card'
+              className='text-[var(--jarvis-icon)] hover:bg-[var(--jarvis-primary-soft)] hover:text-[var(--jarvis-icon-hover)]'
+            >
+              <ArrowPathIcon className={`h-3.5 w-3.5 ${syncView.isBusy ? 'animate-spin' : ''}`} />
+            </IconButton>
+          )}
         </div>
       </div>
 

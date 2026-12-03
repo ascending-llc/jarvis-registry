@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-02T06:56:56Z
+Last updated: 2026-12-03T01:55:05Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -3535,8 +3535,8 @@ The scope system is configured entirely in `registry-pkgs/src/registry_pkgs/scop
 | Role | Description |
 |---|---|
 | `jarvis-registry-admin` | Full access including system ops |
-| `jarvis-registry-power-user` | Full CRUD + ACL sharing; no system ops |
-| `jarvis-registry-user` | CRUD on resources; no sharing |
+| `jarvis-registry-power-user` | Manage and share servers and agents, read federations |
+| `jarvis-registry-user` | Create, update and delete native servers and agents, read federations |
 | `jarvis-registry-read-only` | Read-only |
 
 Scopes are resolved from the JWT: explicit `scope` claims take precedence; otherwise IdP group membership is expanded via `group_mappings`. This prevents down-scoped tokens from being silently upgraded.
@@ -3610,8 +3610,8 @@ Four built-in roles are defined via IdP group mappings in `scopes.yml` under `gr
 | Role | Group Name | Description |
 |---|---|---|
 | Admin | `jarvis-registry-admin` | Full access including system ops and ACL management |
-| Power User | `jarvis-registry-power-user` | Full CRUD on all resources + share; no system ops |
-| User | `jarvis-registry-user` | CRUD on servers/agents/federations; no sharing or ACL write |
+| Power User | `jarvis-registry-power-user` | Manage and share servers and agents, read federations |
+| User | `jarvis-registry-user` | Create, update and delete native servers and agents, read federations |
 | Read-Only | `jarvis-registry-read-only` | Read-only access to servers, agents, federations |
 
 Role-to-scope mapping is defined entirely in `scopes.yml` — no code changes needed to adjust which scopes a role carries.
@@ -3629,8 +3629,8 @@ Each scope maps to one or more API endpoints. `ScopePermissionMiddleware` compil
 | `agents-read` | List/get A2A agents, skills, health, well-known card |
 | `agents-write` | Create, update, delete, toggle A2A agents, sync well-known |
 | `federations-read` | List/get federations |
-| `federations-write` | Create, update, delete, sync federations |
-| `federations-share` | Manage ACL on federation resources |
+| `federations-write` | Manage and sync federations (admin only) |
+| `federations-share` | Manage ACLs on federations (admin only) |
 | `servers-share` | Manage ACL on MCP server resources |
 | `agents-share` | Manage ACL on A2A agent resources |
 | `acl-read` | Search principals, read resource permissions |
@@ -4411,6 +4411,8 @@ The `wellKnown` object contains sync status only (no URL):
 
 ### 5. Update Agent
 
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
+
 **Endpoint**: `PATCH /api/v1/agents/{agent_id}`
 
 **Description**: Update an existing agent. Multiple fields can be updated via this endpoint. When the `url` field is updated, all other agent information is automatically fetched from the new URL's `.well-known/agent-card.json` endpoint and stored as-is in the `card` field.
@@ -4518,6 +4520,8 @@ The `wellKnown` object contains sync status only (no URL):
 
 ### 6. Delete Agent
 
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
+
 **Endpoint**: `DELETE /api/v1/agents/{agent_id}`
 
 **Response**: `204 No Content`
@@ -4620,6 +4624,8 @@ The `wellKnown` object contains sync status only (no URL):
 ---
 
 ### 9. Refresh Agent Capabilities
+
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
 
 **Endpoint**: `POST /api/v1/agents/{agent_id}/refresh`
 
@@ -4727,6 +4733,8 @@ The `wellKnown` object contains sync status only (no URL):
 ---
 
 ### 10. Sync Well-Known
+
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
 
 **Endpoint**: `POST /api/v1/agents/{agent_id}/wellknown`
 
@@ -6397,7 +6405,9 @@ Content type:
 - `PUT /federations/{federation_id}`
 - `DELETE /federations/{federation_id}`
 - `POST /federations/{federation_id}/sync`
-  - Requires `federations-write`
+  - Requires the admin-only `federations-write` scope
+- `PUT /permissions/federation/{resource_id}`
+  - Requires the admin-only `federations-share` scope and the resource SHARE permission
 - `POST /federation/agentcore/runtime/sync`
   - Requires `system-ops`
 
@@ -6410,9 +6420,11 @@ aws_agentcore
 azure_ai_foundry
 ```
 
-Current implementation note:
-- `aws_agentcore` is the only supported federation provider in this version
-- `azure_ai_foundry` is still reserved in the enum for compatibility, but create, update, and sync currently return `501 Not Implemented`
+AWS AgentCore imports MCP servers and A2A agents. Azure AI Foundry imports A2A agents.
+
+### Managed resources
+
+Federation sync owns the imported resource configuration. Resource updates and deletes return `409` with `detail.error = "federated_resource_read_only"`, including for admins. Refreshing a managed A2A agent or syncing its well-known card returns the same error. Resource toggles, ACL sharing, MCP tool management and MCP capability refresh use their usual permissions.
 
 ### federation status
 
@@ -6509,6 +6521,19 @@ Passing `runtimeAccess` inside `providerConfig` will be rejected:
   "detail": {
     "error": "invalid_request",
     "message": "providerConfig.runtimeAccess is not supported"
+  }
+}
+```
+
+### Invalid Foundry project endpoint
+
+A Foundry endpoint such as `https://contoso.services.ai.azure.com` omits the project path. Create, update and sync return `400 Bad Request` for this URL.
+
+```json
+{
+  "detail": {
+    "error": "invalid_request",
+    "message": "providerConfig.projectEndpoint must be https://<account>.services.ai.azure.com/api/projects/<project>"
   }
 }
 ```
@@ -6626,11 +6651,13 @@ AWS `resourceTagsFilter` API shape example:
 
 | Field | Type | Required | Description |
 |---|---|---:|---|
-| `providerType` | `string` | Yes | `aws_agentcore` is supported. `azure_ai_foundry` currently returns `501 Not Implemented`. |
+| `providerType` | `string` | Yes | `aws_agentcore` or `azure_ai_foundry`. |
 | `displayName` | `string` | Yes | 1-200 chars |
 | `description` | `string \| null` | No | Federation description |
 | `tags` | `string[]` | No | UI classification tags |
-| `providerConfig` | `object` | No | Federation-level control-plane config only. For `aws_agentcore`, create may omit `region` and `assumeRoleArn`. Those fields become required during update and sync. `resourceTagsFilter` is optional; when provided, sync only imports runtimes whose AWS tags fully match every key:value pair. `providerConfig.runtimeAccess` is not supported and will be rejected. |
+| `providerConfig` | `object` | No | Foundry accepts an empty project endpoint at creation. A supplied endpoint must meet the project URL requirements below. For `aws_agentcore`, create may omit `region` and `assumeRoleArn`. Those fields become required during update and sync. `resourceTagsFilter` is optional; when provided, sync only imports runtimes whose AWS tags fully match every key:value pair. `providerConfig.runtimeAccess` is not supported and will be rejected. |
+
+Azure project URLs have the form `https://{account}.services.ai.azure.com/api/projects/{project}`. Use one DNS label for the account and one path segment for the project. An optional trailing slash and port 443 are accepted. User information, query strings and fragments are rejected. Updates and syncs, including dry runs, require a valid endpoint.
 
 UI note for AWS:
 - The form may let users type `env:production, team:platform`
@@ -6674,6 +6701,8 @@ Create only stores the federation definition. It does not trigger a sync job.
 ```
 
 ### Error Responses
+
+Creating a Foundry federation with a non-empty, invalid endpoint returns the [Foundry `400 Bad Request` response](#invalid-foundry-project-endpoint).
 
 `400 Bad Request`
 
@@ -6858,7 +6887,7 @@ AWS `resourceTagsFilter` API shape example:
 | `displayName` | `string` | Yes | 1-200 chars |
 | `description` | `string \| null` | No | Description |
 | `tags` | `string[]` | No | UI tags |
-| `providerConfig` | `object` | No | Provider-level control-plane config. For `aws_agentcore`, both `region` and `assumeRoleArn` are required. `providerConfig.runtimeAccess` is not supported and will be rejected. |
+| `providerConfig` | `object` | No | Azure requires a valid `projectEndpoint` as defined under Create Federation. For `aws_agentcore`, both `region` and `assumeRoleArn` are required. `providerConfig.runtimeAccess` is not supported and will be rejected. |
 | `syncAfterUpdate` | `boolean` | No | Default `false`. When `true` and `providerConfig` changed, a full sync is triggered after the update. |
 
 ### Success Response
@@ -6868,6 +6897,8 @@ Status: `200 OK`
 Response shape is the same as `POST /federations`.
 
 ### Error Responses
+
+Updating a Foundry federation with a malformed endpoint returns the [Foundry `400 Bad Request` response](#invalid-foundry-project-endpoint).
 
 `400 Bad Request`
 
@@ -6898,17 +6929,6 @@ Response shape is the same as `POST /federations`.
   "detail": {
     "error": "conflict",
     "message": "Federation in status 'deleting' cannot be updated"
-  }
-}
-```
-
-`501 Not Implemented`
-
-```json
-{
-  "detail": {
-    "error": "not_implemented",
-    "message": "Azure AI Foundry federation sync is not implemented yet"
   }
 }
 ```
@@ -7130,6 +7150,8 @@ When `dryRun=true`:
 
 ### Error Responses
 
+Syncing a Foundry federation with a malformed stored endpoint returns the [Foundry `400 Bad Request` response](#invalid-foundry-project-endpoint), including for dry runs.
+
 `400 Bad Request`
 
 ```json
@@ -7178,17 +7200,6 @@ When `dryRun=true`:
   "detail": {
     "error": "conflict",
     "message": "Federation in status 'disabled' cannot be synced"
-  }
-}
-```
-
-`501 Not Implemented`
-
-```json
-{
-  "detail": {
-    "error": "not_implemented",
-    "message": "Azure AI Foundry federation sync is not implemented yet"
   }
 }
 ```
@@ -7369,7 +7380,6 @@ Status: `200 OK`
   resources are not persisted or vector-synced. If at least one resource is fully imported, the
   overall job remains `success` while `job.error`, `syncMessage`, and `summary.errorMessages` retain
   the failures.
-- `azure_ai_foundry` remains in the provider enum for compatibility but is not yet implemented.
 
 ---
 
@@ -8023,6 +8033,9 @@ Response 201:
 ```
 
 **4. Update Server**
+
+Federation-managed servers return `409` with `detail.error = "federated_resource_read_only"` for this operation. Capability refresh, tool enablement, toggling and ACL sharing remain available.
+
 ```http
 PATCH /api/v1/servers/{server_id}
 Authorization: Bearer <token>
@@ -8076,6 +8089,9 @@ Response 409 (Conflict):
 ```
 
 **5. Delete Server**
+
+Federation-managed servers return `409` with `detail.error = "federated_resource_read_only"` for this operation. Capability refresh, tool enablement, toggling and ACL sharing remain available.
+
 ```http
 DELETE /api/v1/servers/{server_id}
 Authorization: Bearer <token>
@@ -12698,6 +12714,7 @@ Release notes for every version of Jarvis Registry.
 
 | Version | Date | Type | Description |
 | ------- | ---- | ---- | ----------- |
+| [asc0.5.23](asc0.5.23.md) | December 02, 2026 | Release | The asc0.5.23 release of Jarvis Registry |
 | [asc0.5.22](asc0.5.22.md) | December 01, 2026 | Release | The asc0.5.22 release of Jarvis Registry |
 | [asc0.5.21](asc0.5.21.md) | November 25, 2026 | Release | The asc0.5.21 release of Jarvis Registry |
 | [asc0.5.20](asc0.5.20.md) | November 19, 2026 | Release | The asc0.5.20 release of Jarvis Registry |
@@ -12722,6 +12739,37 @@ Release notes for every version of Jarvis Registry.
 | [asc0.5.1](asc0.5.1.md) | July 06, 2026 | Release | The asc0.5.1 release of Jarvis Registry |
 | [asc0.3.1](asc0.3.1.md) | May 26, 2026 | Release | ✨ Features |
 | [asc0.2.12](asc0.2.12.md) | May 13, 2025 | Release | JWT security hardening, AgentCore federation auth, workflow refactor, and docs expansion |
+
+---
+
+# Changelog: asc0.5.23
+
+Published URL: https://jarvisregistry.com/changelog/asc0.5.23/
+Source Markdown: docs/changelog/asc0.5.23.md
+
+---
+title: "🚀 Jarvis Registry asc0.5.23"
+description: "The asc0.5.23 release of Jarvis Registry"
+date: 2026-12-02
+tags:
+  - Release
+---
+
+[← Back to changelog](index.md)
+
+# 🚀 Jarvis Registry asc0.5.23
+
+_December 02, 2026_ · [asc0.5.23 on GitHub](https://github.com/ascending-llc/jarvis-registry/releases/tag/asc0.5.23)
+
+---
+
+### 🐛 Bug Fixes
+
+- Sets the HTTPS:443 listener on the Registry Ingress when joining an existing shared ALB group, so the Registry's routes are served on the HTTPS listener again. (#720)
+
+### 🔧 Refactoring & Performance
+
+- Makes `app_secrets` optional after the first install: validation now accepts an empty map, quickstart defaults it to `{}`, and the deployment docs say it is needed only on the first apply. (#718)
 
 ---
 

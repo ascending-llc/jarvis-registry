@@ -6,6 +6,8 @@ from registry.services.federation.agentcore_runtime_auth import AgentCoreRuntime
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
 from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig
 
+_RUNTIME_URL = "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/demo/invocations"
+
 
 class _FakeProvider(AgentCoreClientProvider):
     async def get_runtime_client(self, _region: str, assume_role_arn: str | None = None):
@@ -31,6 +33,7 @@ async def test_build_runtime_http_auth_iam_returns_sigv4_when_modes_match():
     runtime_access = _make_runtime_access("iam")
 
     headers, auth = await service.build_runtime_http_auth(
+        target_url=_RUNTIME_URL,
         runtime_access=runtime_access,
         metadata={"runtimeArn": "arn:aws:bedrock-agentcore:us-east-1:account-id:runtime/demo"},
         runtime_detail={},
@@ -51,6 +54,7 @@ async def test_build_runtime_http_auth_trusts_explicit_runtime_access_over_detec
     runtime_access = _make_runtime_access("iam")
 
     headers, auth = await service.build_runtime_http_auth(
+        target_url=_RUNTIME_URL,
         runtime_access=runtime_access,
         metadata={
             "runtimeArn": "arn:aws:bedrock-agentcore:us-east-1:account-id:runtime/demo",
@@ -103,6 +107,7 @@ async def test_build_runtime_http_auth_jwt_signs_bearer_token_with_expected_clai
     )
 
     headers, auth = await service.build_runtime_http_auth(
+        target_url=_RUNTIME_URL,
         runtime_access=runtime_access,
         metadata={"authorizerConfiguration": {"customJWTAuthorizerConfiguration": {"discoveryUrl": "x"}}},
         runtime_detail=None,
@@ -133,6 +138,7 @@ async def test_build_runtime_http_auth_jwt_uses_global_audience():
     )
 
     headers, _ = await service.build_runtime_http_auth(
+        target_url=_RUNTIME_URL,
         runtime_access=runtime_access,
         metadata={"authorizerConfiguration": {"customJWTAuthorizerConfiguration": {"discoveryUrl": "x"}}},
         runtime_detail=None,
@@ -154,6 +160,7 @@ async def test_build_runtime_http_auth_jwt_requires_federation_context():
 
     with pytest.raises(ValueError, match="resource-level runtimeAccess.jwt configuration"):
         await service.build_runtime_http_auth(
+            target_url=_RUNTIME_URL,
             runtime_access={"mode": "jwt", "iam": {}},
             metadata={"authorizerConfiguration": {"customJWTAuthorizerConfiguration": {"discoveryUrl": "x"}}},
             runtime_detail=None,

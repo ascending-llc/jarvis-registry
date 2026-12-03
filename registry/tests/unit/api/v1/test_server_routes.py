@@ -22,6 +22,7 @@ from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import RoleBits
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
+from registry_pkgs.testing.federation_metadata import make_agentcore_mcp_metadata
 
 
 @pytest.fixture
@@ -909,3 +910,44 @@ async def test_update_server_tools_server_not_found():
 
     assert exc_info.value.status_code == 404
     assert "not_found" in str(exc_info.value.detail)
+
+
+@pytest.mark.parametrize(
+    ("route", "kwargs"),
+    [
+        (update_server, {"data": ServerUpdateRequest(title="New title")}),
+        (delete_server, {}),
+    ],
+)
+@pytest.mark.parametrize("has_ref", [True, False], ids=["federation-id", "federation-metadata"])
+async def test_federation_managed_server_actions_return_conflict(route, kwargs, has_ref, sample_user_context):
+    server = SimpleNamespace(
+        id=PydanticObjectId(),
+        federationRefId=PydanticObjectId() if has_ref else None,
+        federationMetadata=None if has_ref else make_agentcore_mcp_metadata(),
+        save=AsyncMock(),
+        delete=AsyncMock(),
+    )
+    service = ServerServiceV1(
+        user_service=MagicMock(), token_service=MagicMock(), oauth_service=MagicMock(), mcp_server_repo=MagicMock()
+    )
+    acl = AsyncMock()
+    with (
+        patch.object(server_routes.MongoDB, "get_client") as client,
+        patch.object(ExtendedMCPServer, "get", AsyncMock(return_value=server)),
+    ):
+        _mock_mongo_transaction(client)
+        with pytest.raises(HTTPException) as exc:
+            await route(
+                server_id=str(server.id),
+                user_context=sample_user_context,
+                acl_service=acl,
+                server_service=service,
+                **kwargs,
+            )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "federated_resource_read_only"
+    server.save.assert_not_awaited()
+    server.delete.assert_not_awaited()
+    acl.delete_acl_entries_for_resource.assert_not_awaited()

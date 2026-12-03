@@ -8,6 +8,7 @@ import IconButton from '@/components/IconButton';
 import SemanticSearchResults from '@/components/SemanticSearchResults';
 import ServerCard from '@/components/ServerCard';
 import WorkflowCard from '@/components/WorkflowCard';
+import { useAuth } from '@/contexts/AuthContext';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
@@ -22,6 +23,8 @@ const RefreshGlyph: React.FC<{ className?: string }> = ({ className = '' }) => (
 const Dashboard: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { user } = useAuth();
+  const canRegisterExternal = user?.scopes?.includes('federations-write') || user?.scopes?.includes('skills-write');
   const { showToast } = useGlobal();
   const {
     viewMode,
@@ -371,7 +374,7 @@ const Dashboard: React.FC = () => {
                     ? 'Connect AWS AgentCore, Azure AI Foundry, or GitHub to automatically sync resources.'
                     : 'Try adjusting your search terms.'}
                 </p>
-                {externalProviders.length === 0 && (
+                {externalProviders.length === 0 && canRegisterExternal && (
                   <button
                     onClick={handleRegister}
                     className='mt-4 inline-flex items-center space-x-2 rounded-lg bg-[var(--jarvis-primary)] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[var(--jarvis-primary-hover)]'
@@ -431,23 +434,25 @@ const Dashboard: React.FC = () => {
             <RefreshGlyph className='h-4 w-4' />
           </IconButton>
 
-          <IconButton
-            ariaLabel='Register'
-            tooltip={
-              viewMode === 'agents'
-                ? 'Register Agent'
-                : viewMode === 'external'
-                  ? 'Register Provider'
-                  : viewMode === 'workflow'
-                    ? 'New Workflow'
-                    : 'Register Server'
-            }
-            onClick={handleRegister}
-            variant='solid'
-            className='rounded-lg h-10 w-10 flex items-center justify-center bg-[var(--jarvis-primary)] text-white hover:bg-[var(--jarvis-primary-hover)] shadow-sm transition-colors'
-          >
-            <PlusIcon className='h-5 w-5' />
-          </IconButton>
+          {(viewMode !== 'external' || canRegisterExternal) && (
+            <IconButton
+              ariaLabel='Register'
+              tooltip={
+                viewMode === 'agents'
+                  ? 'Register Agent'
+                  : viewMode === 'external'
+                    ? 'Register Provider'
+                    : viewMode === 'workflow'
+                      ? 'New Workflow'
+                      : 'Register Server'
+              }
+              onClick={handleRegister}
+              variant='solid'
+              className='rounded-lg h-10 w-10 flex items-center justify-center bg-[var(--jarvis-primary)] text-white hover:bg-[var(--jarvis-primary-hover)] shadow-sm transition-colors'
+            >
+              <PlusIcon className='h-5 w-5' />
+            </IconButton>
+          )}
         </div>
       </div>
 

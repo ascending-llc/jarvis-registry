@@ -15,10 +15,7 @@ from registry.services.a2a_agent_service import A2AAgentService, _normalize_conf
 from registry.services.background_task_tracker import TrackerShutdownError
 from registry_pkgs.core.exceptions import A2AAgentCardNotFoundException, EmbeddingReindexInProgressException
 from registry_pkgs.models.a2a_agent import A2AAgent, AgentConfig, NoSupportedTransportError
-from registry_pkgs.testing.federation_metadata import (
-    make_agentcore_a2a_metadata,
-    make_azure_foundry_metadata,
-)
+from registry_pkgs.testing.federation_metadata import make_agentcore_a2a_metadata
 
 _SENTINEL_SESSION = object()
 
@@ -38,7 +35,7 @@ class _AsyncCM:
 
 def _service() -> A2AAgentService:
     # No repo -> the _schedule_* helpers return early (no asyncio.create_task).
-    return A2AAgentService(a2a_agent_repo=None, azure_client_cache=MagicMock())
+    return A2AAgentService(a2a_agent_repo=None)
 
 
 def _managed_card_agent(
@@ -250,7 +247,7 @@ async def test_create_agent_passes_session_to_insert():
 @pytest.mark.asyncio
 async def test_update_agent_passes_session_to_save():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="old", url="https://agent.example.com")
     fake_agent.vectorSyncPendingAt = None
@@ -272,18 +269,18 @@ async def test_update_agent_passes_session_to_save():
 @pytest.mark.asyncio
 async def test_update_agent_uses_card_url_fallback_to_skip_unchanged_url_fetch():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="Old Title", description="desc", url=None, type="jsonrpc")
     fake_agent.card = SimpleNamespace(
         name="Test Agent",
         description="card desc",
-        url="https://agentcore.example.com",
+        url="https://agent.example.com",
     )
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorContentHash = "hash"
 
-    data = AgentUpdateRequest(title="New Title", url="https://agentcore.example.com/")
+    data = AgentUpdateRequest(title="New Title", url="https://agent.example.com/")
     fetch = AsyncMock()
 
     with (
@@ -305,7 +302,7 @@ async def test_update_agent_uses_card_url_fallback_to_skip_unchanged_url_fetch()
 @pytest.mark.asyncio
 async def test_update_agent_normalizes_existing_config_url_when_unchanged():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(
         title="Old Title", description="desc", url="https://agent.example.com/", type="jsonrpc"
@@ -335,69 +332,20 @@ async def test_update_agent_normalizes_existing_config_url_when_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_refetches_changed_card_url_with_auth_headers():
-    service = A2AAgentService(a2a_agent_repo=None, jwt_config=SimpleNamespace(), azure_client_cache=MagicMock())
+async def test_update_agent_refetches_changed_card_url():
+    service = _service()
     old_card = SimpleNamespace(
         name="Test Agent",
         description="old desc",
-        url="https://agentcore.example.com",
+        url="https://agent.example.com",
     )
     updated_card = SimpleNamespace(
         name="Updated Agent",
         description="new desc",
-        url="https://new-agentcore.example.com",
+        url="https://new-agent.example.com",
         version="2.0.0",
     )
-    fake_agent = MagicMock()
-    fake_agent.save = AsyncMock()
-    fake_agent.config = SimpleNamespace(title="Old Title", description="old desc", url=None, type="jsonrpc")
-    fake_agent.card = old_card
-    fake_agent.wellKnown = SimpleNamespace(
-        enabled=True,
-        lastSyncAt=datetime.now(UTC),
-        lastSyncStatus="success",
-        lastSyncVersion="1.0.0",
-    )
-    fake_agent.vectorSyncPendingAt = None
-    fake_agent.vectorContentHash = "hash"
-
-    headers = {"Authorization": "Bearer agentcore-jwt"}
-    fetch = AsyncMock(return_value=updated_card)
-
-    with (
-        patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
-        patch("registry.services.a2a_agent_service.build_headers", return_value=headers),
-        patch.object(service, "_fetch_agent_card_from_url", fetch),
-    ):
-        MockAgent.get = AsyncMock(return_value=fake_agent)
-
-        await service.update_agent(agent_id=str(PydanticObjectId()), data=AgentUpdateRequest(url=updated_card.url))
-
-    fetch.assert_awaited_once_with(
-        "https://new-agentcore.example.com",
-        auth_headers=headers,
-        agent_card_path_override=None,
-    )
-    assert fake_agent.card is updated_card
-    assert fake_agent.config.url == "https://new-agentcore.example.com"
-    fake_agent.save.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_update_agent_refetches_without_auth_headers_when_header_build_fails():
-    service = A2AAgentService(a2a_agent_repo=None, jwt_config=SimpleNamespace(), azure_client_cache=MagicMock())
-    old_card = SimpleNamespace(
-        name="Test Agent",
-        description="old desc",
-        url="https://agentcore.example.com",
-    )
-    updated_card = SimpleNamespace(
-        name="Updated Agent",
-        description="new desc",
-        url="https://new-agentcore.example.com",
-        version="2.0.0",
-    )
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="Old Title", description="old desc", url=None, type="jsonrpc")
     fake_agent.card = old_card
@@ -414,27 +362,22 @@ async def test_update_agent_refetches_without_auth_headers_when_header_build_fai
 
     with (
         patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
-        patch("registry.services.a2a_agent_service.build_headers", side_effect=RuntimeError("jwt config invalid")),
         patch.object(service, "_fetch_agent_card_from_url", fetch),
     ):
         MockAgent.get = AsyncMock(return_value=fake_agent)
 
         await service.update_agent(agent_id=str(PydanticObjectId()), data=AgentUpdateRequest(url=updated_card.url))
 
-    fetch.assert_awaited_once_with(
-        "https://new-agentcore.example.com",
-        auth_headers=None,
-        agent_card_path_override=None,
-    )
+    fetch.assert_awaited_once_with("https://new-agent.example.com")
     assert fake_agent.card is updated_card
-    assert fake_agent.config.url == "https://new-agentcore.example.com"
+    assert fake_agent.config.url == "https://new-agent.example.com"
     fake_agent.save.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_delete_agent_passes_session_to_delete():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.delete = AsyncMock()
     fake_agent.card = SimpleNamespace(name="Test Agent")
 
@@ -452,8 +395,8 @@ async def test_delete_agent_no_longer_deletes_vectors():
     """delete_agent returns the name but schedules no vector delete; the route does that post-commit."""
     repo = MagicMock()
     repo.delete_by_agent_id = AsyncMock()
-    service = A2AAgentService(a2a_agent_repo=repo, azure_client_cache=MagicMock())
-    fake_agent = MagicMock()
+    service = A2AAgentService(a2a_agent_repo=repo)
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.delete = AsyncMock()
     fake_agent.card = SimpleNamespace(name="Test Agent")
 
@@ -484,7 +427,7 @@ async def test_schedule_vector_delete_goes_through_tracker():
     repo = MagicMock()
     repo.delete_by_agent_id = AsyncMock(return_value=1)
     tracker = _RunningTracker()
-    service = A2AAgentService(a2a_agent_repo=repo, azure_client_cache=MagicMock(), background_task_tracker=tracker)
+    service = A2AAgentService(a2a_agent_repo=repo, background_task_tracker=tracker)
 
     service.schedule_vector_delete("agent-1", "Agent One")
     await tracker.task
@@ -498,7 +441,7 @@ async def test_schedule_vector_delete_logs_warning_on_repo_failure(caplog):
     repo = MagicMock()
     repo.delete_by_agent_id = AsyncMock(side_effect=RuntimeError("weaviate down"))
     tracker = _RunningTracker()
-    service = A2AAgentService(a2a_agent_repo=repo, azure_client_cache=MagicMock(), background_task_tracker=tracker)
+    service = A2AAgentService(a2a_agent_repo=repo, background_task_tracker=tracker)
 
     with caplog.at_level(logging.WARNING):
         service.schedule_vector_delete("agent-1", "Agent One")
@@ -518,7 +461,7 @@ async def test_schedule_vector_delete_returns_when_tracker_refuses(caplog):
 
     tracker = MagicMock()
     tracker.spawn = _refuse
-    service = A2AAgentService(a2a_agent_repo=repo, azure_client_cache=MagicMock(), background_task_tracker=tracker)
+    service = A2AAgentService(a2a_agent_repo=repo, background_task_tracker=tracker)
 
     # Returns normally; the Mongo delete already committed, the sweep heals the orphan.
     with caplog.at_level(logging.INFO, logger="registry.services.a2a_agent_service"):
@@ -530,9 +473,10 @@ async def test_schedule_vector_delete_returns_when_tracker_refuses(caplog):
 
 
 @pytest.mark.asyncio
-async def test_toggle_agent_status_passes_session_to_save():
+@pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
+async def test_toggle_agent_status_passes_session_to_save(federation_id):
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=federation_id, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.card = SimpleNamespace(name="Test Agent")
     fake_agent.vectorSyncPendingAt = None
@@ -613,7 +557,7 @@ async def test_create_agent_maps_duplicate_key_to_path_conflict():
 @pytest.mark.asyncio
 async def test_update_agent_propagates_database_error():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock(side_effect=PyMongoError("connection reset"))
     fake_agent.config = SimpleNamespace(title="old", url="https://agent.example.com")
     fake_agent.vectorSyncPendingAt = None
@@ -629,7 +573,7 @@ async def test_update_agent_propagates_database_error():
 @pytest.mark.asyncio
 async def test_delete_agent_propagates_database_error():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.delete = AsyncMock(side_effect=PyMongoError("connection reset"))
     fake_agent.card = SimpleNamespace(name="Test Agent")
 
@@ -643,7 +587,7 @@ async def test_delete_agent_propagates_database_error():
 @pytest.mark.asyncio
 async def test_toggle_agent_status_propagates_database_error():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock(side_effect=PyMongoError("connection reset"))
     fake_agent.card = SimpleNamespace(name="Test Agent")
     fake_agent.vectorSyncPendingAt = None
@@ -662,7 +606,7 @@ async def test_sync_wellknown_passes_session_to_save():
     old_card = SimpleNamespace(version="1.0.0", description="old", skills=[], capabilities={}, name="Test Agent")
     updated_card = SimpleNamespace(version="2.0.0", description="new", skills=[], capabilities={}, name="Test Agent")
 
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.card = old_card
     fake_agent.config = SimpleNamespace(url="https://agent.example.com")
@@ -743,7 +687,7 @@ async def test_create_agent_normalizes_config_url():
 
 
 # ---------------------------------------------------------------------------
-# Change 5 / 6: three-attempt fallback + auth header injection
+# Three-attempt agent card fallback
 # ---------------------------------------------------------------------------
 
 
@@ -776,291 +720,12 @@ async def test_resolve_card_succeeds_on_third_base_url_attempt():
 
 
 @pytest.mark.asyncio
-async def test_resolve_card_passes_auth_headers_to_httpx_client():
-    service = _service()
-    card = SimpleNamespace(name="Test Agent", version="1.0.0")
-    resolver = MagicMock()
-    resolver.get_agent_card = AsyncMock(return_value=card)
-    headers = {"Authorization": "Bearer token-123"}
-
-    with (
-        patch(
-            "registry.services.a2a_agent_service.a2a_http.AsyncClient", return_value=_AsyncCM(object())
-        ) as MockClient,
-        patch("registry.services.a2a_agent_service.A2ACardResolver", return_value=resolver),
-    ):
-        await service._resolve_agent_card_with_fallback(
-            base_url="https://agent.example.com", timeout_seconds=5.0, auth_headers=headers
-        )
-
-    assert MockClient.call_args.kwargs["headers"] == headers
-
-
-@pytest.mark.asyncio
-async def test_sync_wellknown_builds_and_passes_auth_headers():
-    service = A2AAgentService(a2a_agent_repo=None, jwt_config=SimpleNamespace(), azure_client_cache=MagicMock())
-    old_card = SimpleNamespace(version="1.0.0", description="old", skills=[], capabilities={}, name="Test Agent")
-    updated_card = SimpleNamespace(version="2.0.0", description="new", skills=[], capabilities={}, name="Test Agent")
-
-    fake_agent = MagicMock()
-    fake_agent.save = AsyncMock()
-    fake_agent.card = old_card
-    fake_agent.config = SimpleNamespace(url="https://agent.example.com")
-    fake_agent.wellKnown = SimpleNamespace(
-        enabled=True, lastSyncAt=datetime.now(UTC), lastSyncStatus="success", lastSyncVersion="1.0.0", syncError=None
-    )
-
-    headers = {"Authorization": "Bearer agentcore-jwt"}
-    resolve = AsyncMock(return_value=updated_card)
-
-    with (
-        patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
-        patch("registry.services.a2a_agent_service.build_headers", return_value=headers),
-        patch.object(service, "_resolve_agent_card_with_fallback", resolve),
-    ):
-        MockAgent.get = AsyncMock(return_value=fake_agent)
-
-        await service.sync_wellknown(agent_id=str(PydanticObjectId()))
-
-    assert resolve.await_args.kwargs["auth_headers"] == headers
-
-
-def _service_with_cache(cache: MagicMock) -> A2AAgentService:
-    return A2AAgentService(a2a_agent_repo=None, jwt_config=SimpleNamespace(), azure_client_cache=cache)
-
-
-@pytest.mark.asyncio
-async def test_build_best_effort_auth_headers_builds_azure_entra_headers_for_foundry_agent():
-    federation_id = PydanticObjectId()
-    agent = SimpleNamespace(
-        federationMetadata=make_azure_foundry_metadata(),
-        federationRefId=federation_id,
-        card=SimpleNamespace(),
-    )
-    headers = {"Authorization": "Bearer entra-token"}
-    auth = SimpleNamespace(build_headers=AsyncMock(return_value=headers))
-    cache = MagicMock()
-    cache.get_auth_service = AsyncMock(return_value=auth)
-    service = _service_with_cache(cache)
-
-    with patch("registry.services.a2a_agent_service.build_headers") as agentcore_headers:
-        result = await service._build_best_effort_auth_headers(agent, "agent-id")
-
-    assert result == headers
-    cache.get_auth_service.assert_awaited_once_with(federation_id)
-    auth.build_headers.assert_awaited_once_with()
-    agentcore_headers.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_build_best_effort_auth_headers_returns_none_when_federation_missing():
-    federation_id = PydanticObjectId()
-    agent = SimpleNamespace(
-        federationMetadata=make_azure_foundry_metadata(),
-        federationRefId=federation_id,
-        card=SimpleNamespace(),
-    )
-    cache = MagicMock()
-    # get_auth_service raises the same ValueError the inlined code used to (fed not found).
-    cache.get_auth_service = AsyncMock(side_effect=ValueError(f"Federation {federation_id} not found"))
-    service = _service_with_cache(cache)
-
-    result = await service._build_best_effort_auth_headers(agent, "agent-id")
-
-    assert result is None
-    cache.get_auth_service.assert_awaited_once_with(federation_id)
-
-
-@pytest.mark.asyncio
-async def test_build_best_effort_auth_headers_returns_none_without_federation_ref_id():
-    agent = SimpleNamespace(
-        federationMetadata=make_azure_foundry_metadata(),
-        federationRefId=None,
-        card=SimpleNamespace(),
-    )
-    cache = MagicMock()
-    cache.get_auth_service = AsyncMock()
-    service = _service_with_cache(cache)
-
-    result = await service._build_best_effort_auth_headers(agent, "agent-id")
-
-    assert result is None
-    cache.get_auth_service.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_build_best_effort_auth_headers_rejects_non_azure_federation():
-    federation_id = PydanticObjectId()
-    agent = SimpleNamespace(
-        federationMetadata=make_azure_foundry_metadata(),
-        federationRefId=federation_id,
-        card=SimpleNamespace(),
-    )
-    cache = MagicMock()
-    cache.get_auth_service = AsyncMock(side_effect=ValueError("is not azure_ai_foundry"))
-    service = _service_with_cache(cache)
-
-    result = await service._build_best_effort_auth_headers(agent, "agent-id")
-
-    assert result is None
-    cache.get_auth_service.assert_awaited_once_with(federation_id)
-
-
-@pytest.mark.asyncio
-async def test_build_best_effort_auth_headers_keeps_agentcore_path():
-    cache = MagicMock()
-    cache.get_auth_service = AsyncMock()
-    service = _service_with_cache(cache)
-    agent = SimpleNamespace(
-        federationMetadata=make_agentcore_a2a_metadata(),
-        federationRefId=PydanticObjectId(),
-        card=SimpleNamespace(),
-    )
-    headers = {"Authorization": "Bearer agentcore-token"}
-
-    with patch("registry.services.a2a_agent_service.build_headers", return_value=headers) as build:
-        result = await service._build_best_effort_auth_headers(agent, "agent-id")
-
-    assert result == headers
-    build.assert_called_once_with(agent, jwt_config=service._jwt_config)
-    cache.get_auth_service.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_build_best_effort_auth_headers_does_not_load_federation_for_manual_agent():
-    cache = MagicMock()
-    cache.get_auth_service = AsyncMock()
-    service = _service_with_cache(cache)
-    agent = SimpleNamespace(
-        federationMetadata=None,
-        federationRefId=None,
-        card=SimpleNamespace(),
-    )
-
-    with patch("registry.services.a2a_agent_service.build_headers", return_value={}):
-        result = await service._build_best_effort_auth_headers(agent, "agent-id")
-
-    assert result == {}
-    cache.get_auth_service.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_sync_wellknown_passes_foundry_agent_card_path_override():
-    service = _service()
-    old_card = SimpleNamespace(version="1.0.0", description="old", skills=[], capabilities={}, name="Test Agent")
-    updated_card = SimpleNamespace(version="2.0.0", description="new", skills=[], capabilities={}, name="Test Agent")
-    fake_agent = SimpleNamespace(
-        save=AsyncMock(),
-        card=old_card,
-        config=SimpleNamespace(url="https://foundry.example.com/agents/test"),
-        wellKnown=SimpleNamespace(
-            enabled=True,
-            lastSyncAt=None,
-            lastSyncStatus="pending",
-            lastSyncVersion="1.0.0",
-            syncError=None,
-        ),
-        federationMetadata=make_azure_foundry_metadata(agentCardPath="agentCard/v0.3"),
-        federationRefId=PydanticObjectId(),
-        updatedAt=None,
-    )
-    resolve = AsyncMock(return_value=updated_card)
-
-    with (
-        patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
-        patch.object(service, "_build_best_effort_auth_headers", AsyncMock(return_value={})),
-        patch.object(service, "_resolve_agent_card_with_fallback", resolve),
-    ):
-        MockAgent.get = AsyncMock(return_value=fake_agent)
-        await service.sync_wellknown(agent_id=str(PydanticObjectId()))
-
-    assert resolve.await_args.kwargs["agent_card_path_override"] == "agentCard/v0.3"
-
-
-@pytest.mark.asyncio
-async def test_update_agent_passes_foundry_agent_card_path_override():
-    service = _service()
-    old_card = SimpleNamespace(name="Test Agent", description="old", url="https://foundry.example.com/old")
-    updated_card = SimpleNamespace(
-        name="Test Agent",
-        description="new",
-        url="https://foundry.example.com/new",
-        version="2.0.0",
-    )
-    fake_agent = SimpleNamespace(
-        save=AsyncMock(),
-        card=old_card,
-        config=SimpleNamespace(title="Test Agent", description="old", url=old_card.url, type="jsonrpc"),
-        wellKnown=SimpleNamespace(
-            enabled=True,
-            lastSyncAt=None,
-            lastSyncStatus="success",
-            lastSyncVersion="1.0.0",
-        ),
-        federationMetadata=make_azure_foundry_metadata(agentCardPath="agentCard/v0.3"),
-        federationRefId=PydanticObjectId(),
-        vectorSyncPendingAt=None,
-        vectorContentHash="hash",
-        updatedAt=None,
-    )
-    fetch = AsyncMock(return_value=updated_card)
-
-    with (
-        patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
-        patch.object(service, "_build_best_effort_auth_headers", AsyncMock(return_value={})),
-        patch.object(service, "_fetch_agent_card_from_url", fetch),
-    ):
-        MockAgent.get = AsyncMock(return_value=fake_agent)
-        await service.update_agent(
-            agent_id=str(PydanticObjectId()),
-            data=AgentUpdateRequest(url=updated_card.url),
-        )
-
-    fetch.assert_awaited_once_with(
-        "https://foundry.example.com/new",
-        auth_headers={},
-        agent_card_path_override="agentCard/v0.3",
-    )
-
-
-@pytest.mark.asyncio
-async def test_resolve_card_with_path_override_skips_generic_well_known_paths():
-    service = _service()
-    card = SimpleNamespace(name="Test Agent", version="1.0.0")
-    resolver = MagicMock()
-    resolver.get_agent_card = AsyncMock(return_value=card)
-
-    with (
-        patch("registry.services.a2a_agent_service.a2a_http.AsyncClient", return_value=_AsyncCM(object())),
-        patch("registry.services.a2a_agent_service.A2ACardResolver", return_value=resolver) as MockResolver,
-    ):
-        result = await service._resolve_agent_card_with_fallback(
-            base_url="https://foundry.example.com/agents/test",
-            timeout_seconds=5.0,
-            agent_card_path_override="agentCard/v0.3",
-        )
-
-    assert result is card
-    MockResolver.assert_called_once()
-    assert MockResolver.call_args.kwargs["agent_card_path"] == "agentCard/v0.3"
-
-
-def test_resolve_agent_card_path_override_falls_back_when_metadata_path_is_missing():
-    agent = SimpleNamespace(
-        federationMetadata=make_azure_foundry_metadata(),
-    )
-
-    assert A2AAgentService._resolve_agent_card_path_override(agent) is None
-
-
-@pytest.mark.asyncio
 class TestA2AReindexGate:
     """create/update/delete/toggle/refresh must refuse to write while a reindex is active."""
 
     def _service(self, *, reindex_active: bool) -> A2AAgentService:
         return A2AAgentService(
             a2a_agent_repo=None,
-            azure_client_cache=MagicMock(),
             embedding_maintenance_watcher=SimpleNamespace(is_active=lambda: reindex_active),
         )
 
@@ -1137,7 +802,7 @@ async def test_create_agent_marks_pending_and_returns_full_resync_plan():
 async def test_update_agent_marks_pending_and_returns_plan():
     """update stamps the marker; unchanged content -> metadata-only (full_resync False)."""
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="old", url="https://agent.example.com")
     fake_agent.vectorSyncPendingAt = None
@@ -1169,7 +834,7 @@ def _record_marker_at_save(doc) -> list[tuple]:
 @pytest.mark.asyncio
 async def test_toggle_agent_persists_marker_in_same_save_and_resets_attempts():
     service = _service()
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.card = SimpleNamespace(name="Test Agent")
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorSyncAttempts = 5
@@ -1193,7 +858,7 @@ async def test_sync_wellknown_persists_marker_in_same_save_and_schedules_full_re
     service = _service()
     old_card = SimpleNamespace(version="1.0.0", description="old", skills=[], capabilities={}, name="Test Agent")
     updated_card = SimpleNamespace(version="2.0.0", description="new", skills=[], capabilities={}, name="Test Agent")
-    fake_agent = MagicMock()
+    fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.card = old_card
     fake_agent.config = SimpleNamespace(url="https://agent.example.com")
     fake_agent.wellKnown = SimpleNamespace(

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
+from beanie import PydanticObjectId
 from pydantic import TypeAdapter, ValidationError
 
 from registry_pkgs.models.enums import FederationProviderType
@@ -16,7 +18,9 @@ from registry_pkgs.models.federation_metadata import (
     detect_runtime_version_change,
     extract_runtime_arn,
     extract_runtime_version,
+    is_federated_resource,
 )
+from registry_pkgs.testing.federation_metadata import make_agentcore_a2a_metadata
 
 _A2A_ADAPTER = TypeAdapter(A2AFederationMetadata)
 
@@ -264,6 +268,19 @@ class TestA2AFederationMetadataDiscriminator:
 
 
 class TestHelperFunctions:
+    @pytest.mark.parametrize(
+        ("ref", "metadata", "expected"),
+        [
+            (None, None, False),
+            (PydanticObjectId(), None, True),
+            (None, make_agentcore_a2a_metadata(), True),
+            (PydanticObjectId(), make_agentcore_a2a_metadata(), True),
+        ],
+    )
+    def test_is_federated_resource(self, ref, metadata, expected):
+        resource = SimpleNamespace(federationRefId=ref, federationMetadata=metadata)
+        assert is_federated_resource(resource) is expected
+
     def test_extract_helpers_return_none_for_missing_metadata(self):
         assert extract_runtime_arn(None) is None
         assert extract_runtime_version(None) is None

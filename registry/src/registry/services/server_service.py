@@ -19,13 +19,14 @@ from typing import Any
 from beanie import PydanticObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 
-from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException
+from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException, FederatedResourceReadOnlyException
 from registry_pkgs.models import (
     ExtendedMCPServer,
     Token,
 )
 from registry_pkgs.models.enums import McpAuthMode
 from registry_pkgs.models.extended_mcp_server import normalize_server_name
+from registry_pkgs.models.federation_metadata import is_federated_resource
 from registry_pkgs.models.mcp_resource_capture import (
     RESOURCE_CAPTURE_KEY,
     create_resource_capture,
@@ -822,6 +823,10 @@ class ServerServiceV1:
 
         if not server:
             raise ValueError("Server not found")
+        if is_federated_resource(server):
+            raise FederatedResourceReadOnlyException(
+                "This MCP server is managed by its federation and cannot be updated"
+            )
 
         # Get current config
         config = server.config or {}
@@ -904,6 +909,10 @@ class ServerServiceV1:
 
         if not server:
             raise ValueError("Server not found")
+        if is_federated_resource(server):
+            raise FederatedResourceReadOnlyException(
+                "This MCP server is managed by its federation and cannot be deleted"
+            )
 
         # The vector delete is scheduled by the route after the transaction commits, so a rolled-back
         # delete (ACL or commit failure) removes no vectors. A lost delete leaves an orphan for the sweep.
