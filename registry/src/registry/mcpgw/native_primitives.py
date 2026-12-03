@@ -45,6 +45,11 @@ from .prompts import (
     is_server_already_mounted,
     parse_mounted_servers_header,
 )
+from .skills_extension import (
+    SKILL_URI_PREFIX,
+    read_gateway_skill_resource,
+    register_skills_extension_handlers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +181,12 @@ async def _execute_native_resource_read(
 ) -> ReadResourceResult | InputRequiredResult:
     from .tools.server import execute_native_resource_read_impl
 
-    decoded = decode_gateway_resource_uri(str(params.uri))
+    uri_str = str(params.uri)
+    if uri_str.startswith(SKILL_URI_PREFIX):
+        servers = await _load_accessible_enabled_servers(ctx)
+        return await read_gateway_skill_resource(servers, uri_str)
+
+    decoded = decode_gateway_resource_uri(uri_str)
     if decoded is None:
         raise MCPError(code=INVALID_PARAMS, message=f"Unknown resource: {params.uri}")
     server_id, downstream_uri = decoded
@@ -324,6 +334,7 @@ def register_native_primitive_handlers(mcp: MCPServer[McpAppContext]) -> None:
     lowlevel.add_request_handler("resources/read", ReadResourceRequestParams, handle_read_resource)
     lowlevel.add_request_handler("prompts/list", PaginatedRequestParams, handle_list_prompts)
     lowlevel.add_request_handler("prompts/get", GetPromptRequestParams, handle_get_prompt)
+    register_skills_extension_handlers(mcp, load_accessible_servers=_load_accessible_enabled_servers)
 
 
 __all__ = [

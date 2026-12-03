@@ -12,7 +12,12 @@ from registry.constants import UrlElicitationInputKey
 
 # tools/list retains the historical pre-tool-call OAuth discovery behavior.
 HANDSHAKE_METHODS = frozenset({"initialize", "server/discover", "tools/list"})
-CONSENT_EXEMPT_METHODS = HANDSHAKE_METHODS | {"resources/list", "resources/templates/list", "prompts/list"}
+CONSENT_EXEMPT_METHODS = HANDSHAKE_METHODS | {
+    "resources/list",
+    "resources/templates/list",
+    "prompts/list",
+    "skills/list",
+}
 INPUT_REQUIRED_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 
 UrlAnswer = Literal["accept", "decline", "cancel"]
