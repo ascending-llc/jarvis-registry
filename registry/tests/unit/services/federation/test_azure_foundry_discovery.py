@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from a2a.types import AgentCard
 from azure.ai.projects.models import AgentEndpointProtocol
 from beanie import PydanticObjectId
 
@@ -210,6 +211,7 @@ def _make_fake_agent_card(card_data: dict, registry_fields: dict) -> SimpleNames
         description=card_attrs.get("description"),
         version=card_attrs.get("version", "0"),
         preferred_transport=preferred,
+        additional_interfaces=None,
         model_dump=lambda **_: dict(card_attrs),
     )
 
@@ -457,6 +459,49 @@ async def test_discover_filters_to_a2a_enabled_agents_only(fake_a2a_agent_factor
     assert agent.wellKnown.lastSyncStatus == "success"
     assert agent.path == "/with-a2a"
     assert agent.federationMetadata.enrichmentError is None
+
+
+@pytest.mark.asyncio
+async def test_discover_routes_card_interfaces_to_the_a2a_endpoint(monkeypatch):
+    def _from_a2a_agent_card(*, card_data, path, **registry_fields):
+        fake = _make_fake_agent_card(card_data, {**registry_fields, "path": path})
+        fake.card = AgentCard.model_validate(card_data)
+        return fake
+
+    monkeypatch.setattr(A2AAgent, "from_a2a_agent_card", staticmethod(_from_a2a_agent_card))
+    agents_fake = _FakeAgents(
+        summaries=[_agent_summary("with-a2a")],
+        details_map={"with-a2a": _agent_detail("with-a2a", a2a=True, version="3")},
+    )
+    served_card = _fake_card_payload("with-a2a").model_dump() | {
+        "url": "http://127.0.0.1:8088/",
+        "capabilities": {},
+        "additionalInterfaces": [
+            {"url": "http://127.0.0.1:8088/", "transport": "JSONRPC"},
+            {"url": "http://127.0.0.1:8088/rest", "transport": "HTTP+JSON"},
+        ],
+    }
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(return_value=SimpleNamespace(model_dump=lambda **_: dict(served_card)))
+
+    with (
+        _patch_project(agents_fake),
+        _patch_httpx(),
+        patch("registry.services.federation.azure_foundry_discovery.A2ACardResolver", return_value=resolver),
+    ):
+        result, _ = await AzureFoundryDiscoveryClient().discover_a2a_agents(
+            provider_config=_provider_config(),
+            auth=_make_auth_stub(),
+            author_id=AUTHOR_ID,
+        )
+
+    card = result[0].card
+    endpoint = "https://acc.services.ai.azure.com/api/projects/p/agents/with-a2a/endpoint/protocols/a2a"
+    assert str(card.url) == endpoint
+    assert [(i.url, i.transport) for i in card.additional_interfaces] == [
+        (endpoint, "JSONRPC"),
+        (endpoint, "HTTP+JSON"),
+    ]
 
 
 @pytest.mark.asyncio

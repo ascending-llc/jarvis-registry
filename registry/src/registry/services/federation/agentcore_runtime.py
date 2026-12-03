@@ -18,6 +18,7 @@ from registry_pkgs.models import A2AAgent, ExtendedMCPServer
 from registry_pkgs.models.a2a_agent import (
     TRANSPORT_JSONRPC,
     AgentConfig,
+    pin_interface_urls,
     preferred_transport_to_config_type,
 )
 from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig, Federation
@@ -240,7 +241,7 @@ class AgentCoreRuntimeInvoker:
             wellKnown=agent.wellKnown.model_dump(mode="json") if agent.wellKnown else None,
         )
 
-        agent.card = refreshed.card
+        agent.card = pin_interface_urls(refreshed.card)
         if agent.config:
             if is_agentcore_runtime(agent):
                 agent.config.type = TRANSPORT_JSONRPC

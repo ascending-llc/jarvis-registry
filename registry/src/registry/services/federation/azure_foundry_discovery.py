@@ -16,6 +16,7 @@ from registry_pkgs.models import A2AAgent
 from registry_pkgs.models.a2a_agent import (
     TRANSPORT_JSONRPC,
     AgentConfig,
+    pin_interface_urls,
 )
 from registry_pkgs.models.enums import FederationProviderType
 from registry_pkgs.models.federation import AzureAiFoundryProviderConfig
@@ -319,7 +320,7 @@ class AzureFoundryDiscoveryClient:
             wellKnown=agent.wellKnown.model_dump(mode="json") if agent.wellKnown else None,
         )
 
-        agent.card = refreshed.card
+        agent.card = pin_interface_urls(refreshed.card)
         if agent.config is not None:
             # No transport derivation needed: a Foundry A2A endpoint serves both
             # JSONRPC and HTTP+JSON at the same URL, so config.type stays as set in

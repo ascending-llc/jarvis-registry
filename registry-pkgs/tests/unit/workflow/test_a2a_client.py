@@ -766,38 +766,68 @@ def test_is_azure_foundry_runtime_false_for_unknown_provider():
     assert is_azure_foundry_runtime(agent) is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("metadata", "host", "exception"),
-    [
-        (make_agentcore_a2a_metadata, "bedrock-agentcore.us-east-1.amazonaws.com", AgentCoreHostNotAllowedError),
-        (make_azure_foundry_metadata, "acc.services.ai.azure.com", FoundryHostNotAllowedError),
-    ],
-)
-@pytest.mark.parametrize("location", ["primary", "additional", "valid"])
-async def test_call_a2a_checks_card_endpoints_before_building_headers(metadata, host, exception, location):
-    provider_url = f"https://{host}/runtime"
-    other_url = "https://other.example.com/runtime"
-    agent = _make_agent(url=other_url if location == "primary" else provider_url)
-    agent.federationMetadata = metadata()
+_FEDERATED_PROVIDERS = [
+    (make_agentcore_a2a_metadata, "bedrock-agentcore.us-east-1.amazonaws.com", AgentCoreHostNotAllowedError),
+    (make_azure_foundry_metadata, "acc.services.ai.azure.com", FoundryHostNotAllowedError),
+]
+
+
+def _with_interfaces(agent: A2AAgent, *urls: str) -> A2AAgent:
+    transports = (TransportProtocol.jsonrpc.value, TransportProtocol.http_json.value, TransportProtocol.grpc.value)
     agent.card.additional_interfaces = [
-        AgentInterface(url=provider_url, transport=TransportProtocol.jsonrpc.value),
-        AgentInterface(
-            url=other_url if location == "additional" else provider_url, transport=TransportProtocol.http_json.value
-        ),
+        AgentInterface(url=url, transport=transport) for url, transport in zip(urls, transports, strict=False)
     ]
+    return agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("metadata", "host", "exception"), _FEDERATED_PROVIDERS)
+async def test_call_a2a_checks_card_url_before_building_headers(metadata, host, exception):
+    agent = _with_interfaces(_make_agent(url="https://other.example.com/runtime"), f"https://{host}/runtime")
+    agent.federationMetadata = metadata()
+    headers = AsyncMock(return_value={})
+    factory, _ = _mock_client([_msg("ok")])
+    with (
+        patch("registry_pkgs.workflows.a2a_client.ClientFactory", return_value=factory),
+        pytest.raises(exception, match="other.example.com"),
+    ):
+        await call_a2a(agent, "test", headers_provider=headers)
+    headers.assert_not_awaited()
+    factory.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("metadata", "host"), [(metadata, host) for metadata, host, _ in _FEDERATED_PROVIDERS])
+async def test_call_a2a_routes_every_federated_interface_to_the_card_url(metadata, host):
+    provider_url = f"https://{host}/runtime"
+    local_urls = ("http://127.0.0.1:9000/", "http://127.0.0.1:9000/rest", "http://127.0.0.1:9001/")
+    agent = _with_interfaces(_make_agent(url=provider_url), *local_urls)
+    agent.federationMetadata = metadata()
     headers = AsyncMock(return_value={})
     factory, _ = _mock_client([_msg("ok")])
     with patch("registry_pkgs.workflows.a2a_client.ClientFactory", return_value=factory):
-        if location == "valid":
-            result = await call_a2a(agent, "test", headers_provider=headers)
-            assert result.success
-            headers.assert_awaited_once_with(agent)
-        else:
-            with pytest.raises(exception, match="other.example.com"):
-                await call_a2a(agent, "test", headers_provider=headers)
-            headers.assert_not_awaited()
-            factory.create.assert_not_called()
+        result = await call_a2a(agent, "test", headers_provider=headers)
+
+    assert result.success
+    headers.assert_awaited_once_with(agent)
+    called_card = factory.create.call_args.args[0]
+    assert [(i.url, i.transport) for i in called_card.additional_interfaces] == [
+        (provider_url, TransportProtocol.jsonrpc.value),
+        (provider_url, TransportProtocol.http_json.value),
+        (provider_url, TransportProtocol.grpc.value),
+    ]
+    assert [i.url for i in agent.card.additional_interfaces] == list(local_urls)
+
+
+@pytest.mark.asyncio
+async def test_call_a2a_passes_a_non_federated_card_unchanged():
+    agent = _with_interfaces(_make_agent(), "http://127.0.0.1:9000/")
+    factory, _ = _mock_client([_msg("ok")])
+    with patch("registry_pkgs.workflows.a2a_client.ClientFactory", return_value=factory):
+        result = await call_a2a(agent, "test")
+
+    assert result.success
+    assert factory.create.call_args.args[0] is agent.card
 
 
 @pytest.mark.asyncio

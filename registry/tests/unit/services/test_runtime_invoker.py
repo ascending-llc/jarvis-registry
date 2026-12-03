@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from a2a.types import AgentCard
 
 from registry.core.mcp_client import MCPServerData
 from registry.services.federation.agentcore_clients import AgentCoreClientProvider
@@ -317,7 +318,9 @@ class TestAgentCoreRuntimeInvoker:
         monkeypatch.setattr(
             A2AAgent,
             "from_a2a_agent_card",
-            lambda **_kwargs: SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2")),
+            lambda **_kwargs: SimpleNamespace(
+                card=SimpleNamespace(name="demo-a2a", version="2", additional_interfaces=None)
+            ),
         )
 
         await invoker.enrich_a2a_agent(
@@ -362,7 +365,7 @@ class TestAgentCoreRuntimeInvoker:
 
         def _fake_from_a2a_agent_card(**kwargs):
             captured["card_data"] = kwargs["card_data"]
-            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2"))
+            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2", additional_interfaces=None))
 
         monkeypatch.setattr(A2AAgent, "from_a2a_agent_card", _fake_from_a2a_agent_card)
 
@@ -388,7 +391,7 @@ class TestAgentCoreRuntimeInvoker:
 
         def _fake_from_a2a_agent_card(**kwargs):
             captured["config"] = kwargs["config"]
-            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2"))
+            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2", additional_interfaces=None))
 
         monkeypatch.setattr(A2AAgent, "from_a2a_agent_card", _fake_from_a2a_agent_card)
 
@@ -399,6 +402,50 @@ class TestAgentCoreRuntimeInvoker:
         )
 
         assert captured["config"] == agent.config
+
+    @pytest.mark.asyncio
+    async def test_enrich_a2a_agent_routes_card_interfaces_to_the_runtime_url(self, monkeypatch):
+        invoker = _build_invoker()
+        agent = _build_fake_a2a_agent(runtime_arn="arn:aws:bedrock-agentcore:us-east-1:account-id:runtime/runtime-demo")
+        runtime_url = "https://example.com"
+        monkeypatch.setattr(
+            invoker,
+            "fetch_a2a_agent_card",
+            AsyncMock(
+                return_value={
+                    "name": "demo-a2a",
+                    "description": "demo",
+                    "url": "http://127.0.0.1:9000/",
+                    "version": "2",
+                    "capabilities": {},
+                    "defaultInputModes": ["text"],
+                    "defaultOutputModes": ["text"],
+                    "skills": [],
+                    "additionalInterfaces": [
+                        {"url": "http://127.0.0.1:9000/", "transport": "JSONRPC"},
+                        {"url": "http://127.0.0.1:9000/rest", "transport": "HTTP+JSON"},
+                    ],
+                }
+            ),
+        )
+
+        monkeypatch.setattr(
+            A2AAgent,
+            "from_a2a_agent_card",
+            lambda **kwargs: SimpleNamespace(card=AgentCard.model_validate(kwargs["card_data"])),
+        )
+
+        await invoker.enrich_a2a_agent(
+            agent=agent,
+            runtime_detail=agent.federationMetadata.model_dump(mode="json"),
+            region="us-east-1",
+        )
+
+        assert str(agent.card.url) == runtime_url
+        assert [(i.url, i.transport) for i in agent.card.additional_interfaces] == [
+            (runtime_url, "JSONRPC"),
+            (runtime_url, "HTTP+JSON"),
+        ]
 
     @pytest.mark.asyncio
     async def test_enrich_a2a_agent_skips_when_runtime_arn_missing(self):
