@@ -3,10 +3,11 @@ import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FiServer } from 'react-icons/fi';
 import { HiOutlineShare } from 'react-icons/hi2';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 
 import GithubAuthorizationDialog from '@/components/FederationCard/GithubAuthorizationDialog';
 import ShareModal from '@/components/ShareModal';
+import { useAuth } from '@/contexts/AuthContext';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import { GITHUB_SYNC_NEEDS_AUTHORIZATION_MESSAGE, useExternalProviderSync } from '@/hooks/useExternalProviderSync';
@@ -63,9 +64,10 @@ const INIT_DATA: FederationFormConfig = {
   githubAppClientSecret: '',
 };
 
+const INIT_GITHUB_DATA: FederationFormConfig = { ...INIT_DATA, providerType: 'github' };
+
 const getGithubFormData = (data: SkillSyncSourceDetail): FederationFormConfig => ({
-  ...INIT_DATA,
-  providerType: 'github',
+  ...INIT_GITHUB_DATA,
   displayName: data.displayName,
   description: data.description || '',
   tags: [...data.tags],
@@ -82,6 +84,11 @@ const FederationRegistryOrEdit: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const id = searchParams.get('id');
   const isGithubSource = searchParams.get('provider') === 'github';
+  const { user } = useAuth();
+  const canWriteFederations = user?.scopes?.includes('federations-write') === true;
+  const canShareFederations = user?.scopes?.includes('federations-share') === true;
+  const canWriteSkills = user?.scopes?.includes('skills-write') === true;
+  const initialForm = canWriteFederations ? INIT_DATA : INIT_GITHUB_DATA;
   const { showToast } = useGlobal();
   const { refreshFederationData, handleFederationUpdate } = useServer();
 
@@ -96,7 +103,7 @@ const FederationRegistryOrEdit: React.FC = () => {
   const oauthCallbackHandledRef = useRef(false);
   currentProviderIdRef.current = id;
 
-  const [formData, setFormData] = useState<FederationFormConfig>(INIT_DATA);
+  const [formData, setFormData] = useState<FederationFormConfig>(initialForm);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
   const [testConnectionLoading, setTestConnectionLoading] = useState(false);
   const [testConnectionResult, setTestConnectionResult] = useState<{
@@ -105,9 +112,16 @@ const FederationRegistryOrEdit: React.FC = () => {
   } | null>(null);
 
   const isEditMode = Boolean(id);
-  const isReadOnly = searchParams.get('isReadOnly') === 'true';
   const activeProvider = isGithubSource ? skillSyncSource : federation;
+  const permissions = activeProvider?.id === id ? activeProvider.permissions : undefined;
+  const canManageProvider = isGithubSource || canWriteFederations;
+  const canEditProvider = canManageProvider && !!permissions?.EDIT;
+  const canDeleteProvider = canManageProvider && !!permissions?.DELETE;
+  const canShareProvider = (isGithubSource || canShareFederations) && !!permissions?.SHARE;
+  const viewRequested = searchParams.get('isReadOnly') === 'true';
+  const isReadOnly = viewRequested || (isEditMode && !canEditProvider);
   const isGithubForm = formData.providerType === 'github';
+  const canSave = !isReadOnly && (isEditMode || (isGithubForm ? canWriteSkills : canWriteFederations));
   const githubCallbackUrl = getSkillSyncSourceCallbackUrl();
   const hasUnsavedGithubChanges =
     isGithubSource && skillSyncSource !== null && hasGithubFormChanges(skillSyncSource, formData);
@@ -199,7 +213,6 @@ const FederationRegistryOrEdit: React.FC = () => {
   const activeJobId = isGithubSource
     ? sourceActiveJob?.id || skillSyncSource?.lastSync?.jobId
     : federation?.lastSync?.jobId;
-  const canEditProvider = activeProvider?.permissions.EDIT ?? false;
   const lastFinishedGithubJob = skillSyncSource ? getLatestFinishedSyncJob(skillSyncSource.recentJobs) : null;
 
   const { syncView, startSync, runSyncAction, stopPolling } = useExternalProviderSync({
@@ -227,9 +240,9 @@ const FederationRegistryOrEdit: React.FC = () => {
       void getDetail();
       return;
     }
-    setFormData(INIT_DATA);
+    setFormData(initialForm);
     setLoadingDetail(false);
-  }, [getDetail, id, stopPolling]);
+  }, [getDetail, id, initialForm, stopPolling]);
 
   const validate = (data: FederationFormConfig): boolean => {
     if (data.providerType === 'github') {
@@ -285,7 +298,7 @@ const FederationRegistryOrEdit: React.FC = () => {
   };
 
   const handleDelete = async () => {
-    if (!id || !window.confirm('Are you sure you want to delete this external provider?')) return;
+    if (!id || !canDeleteProvider || !window.confirm('Are you sure you want to delete this external provider?')) return;
     setLoading(true);
     try {
       if (isGithubSource) {
@@ -366,7 +379,7 @@ const FederationRegistryOrEdit: React.FC = () => {
   );
 
   const handleTestConnection = async () => {
-    if (!id || !validate(formData)) return;
+    if (!id || !canEditProvider || !validate(formData)) return;
 
     if (isGithubForm) {
       if (skillSyncSource === null || hasUnsavedGithubChanges) return;
@@ -444,6 +457,7 @@ const FederationRegistryOrEdit: React.FC = () => {
   }, [getDetail, id, isGithubSource, runGithubConnectionTest, searchParams, setSearchParams, showToast, startSync]);
 
   const handleSave = async () => {
+    if (!canSave) return;
     const preparedForm = isGithubForm
       ? {
           ...formData,
@@ -520,9 +534,13 @@ const FederationRegistryOrEdit: React.FC = () => {
     }
   };
 
+  if (!isEditMode && !canWriteFederations && !canWriteSkills) {
+    return <Navigate to={EXTERNAL_PROVIDERS_LIST_PATH} replace />;
+  }
+
   return (
     <>
-      {shareOpen && id && (
+      {shareOpen && id && canShareProvider && (
         <ShareModal
           itemName={formData.displayName || activeProvider?.displayName || 'External Provider'}
           resourceId={id}
@@ -591,6 +609,8 @@ const FederationRegistryOrEdit: React.FC = () => {
                   errors={errors}
                   isEditMode={isEditMode}
                   isReadOnly={isReadOnly}
+                  canWriteFederations={canWriteFederations}
+                  canWriteSkills={canWriteSkills}
                   hasGithubClientSecret={skillSyncSource?.hasClientSecret}
                   githubCallbackUrl={githubCallbackUrl}
                   onCopyGithubCallbackUrl={() => void handleCopyGithubCallbackUrl()}
@@ -655,9 +675,10 @@ const FederationRegistryOrEdit: React.FC = () => {
 
           <div className='flex flex-wrap items-center justify-between gap-4 border-t border-[color:var(--jarvis-border)] px-6 py-4'>
             <div className='flex items-center gap-3'>
-              {isEditMode && !isReadOnly && activeProvider?.permissions.DELETE && (
+              {!viewRequested && canDeleteProvider && (
                 <button
                   type='button'
+                  aria-label='Delete external provider'
                   onClick={() => void handleDelete()}
                   disabled={loading}
                   className='inline-flex items-center rounded-md border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] px-4 py-2 text-sm font-medium text-[var(--jarvis-danger-text)] shadow-sm hover:bg-[var(--jarvis-danger-soft)] disabled:cursor-not-allowed disabled:opacity-50'
@@ -665,9 +686,10 @@ const FederationRegistryOrEdit: React.FC = () => {
                   <TrashIcon className='h-4 w-4' />
                 </button>
               )}
-              {isEditMode && id && activeProvider?.permissions.SHARE && (
+              {isEditMode && canShareProvider && (
                 <button
                   type='button'
+                  aria-label='Share external provider'
                   onClick={() => setShareOpen(true)}
                   disabled={loading || loadingDetail}
                   className='inline-flex items-center rounded-md border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] px-4 py-2 text-sm font-medium text-[var(--jarvis-primary)] shadow-sm hover:bg-[var(--jarvis-primary-soft)] disabled:cursor-not-allowed disabled:opacity-50'
@@ -712,7 +734,7 @@ const FederationRegistryOrEdit: React.FC = () => {
                 </>
               )}
 
-              {!isReadOnly && (
+              {canSave && (
                 <button
                   type='button'
                   onClick={() => void handleSave()}

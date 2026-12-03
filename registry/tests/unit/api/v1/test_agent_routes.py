@@ -7,13 +7,22 @@ from beanie import PydanticObjectId
 from fastapi import HTTPException
 from pymongo.errors import PyMongoError
 
-from registry.api.v1.a2a.agent_routes import create_agent, delete_agent, get_agent_stats, list_agents, update_agent
+from registry.api.v1.a2a.agent_routes import (
+    create_agent,
+    delete_agent,
+    get_agent_stats,
+    list_agents,
+    refresh_agent_capabilities,
+    sync_wellknown,
+    update_agent,
+)
 from registry.schemas.a2a_agent_api_schemas import (
     AgentCreateRequest,
     AgentUpdateRequest,
     convert_to_detail,
     convert_to_list_item,
 )
+from registry.services.a2a_agent_service import A2AAgentService
 from registry_pkgs.core.exceptions import (
     A2AAgentCardNotFoundException,
     A2AAgentCardParseException,
@@ -22,7 +31,9 @@ from registry_pkgs.core.exceptions import (
     EmbeddingReindexInProgressException,
 )
 from registry_pkgs.models import PrincipalType, ResourceType
+from registry_pkgs.models.a2a_agent import A2AAgent
 from registry_pkgs.models.enums import RoleBits
+from registry_pkgs.testing.federation_metadata import make_azure_foundry_metadata
 
 
 class _RecordingTxnCtx:
@@ -931,3 +942,46 @@ async def test_update_agent_route_does_not_schedule_when_commit_fails(sample_use
 
     a2a_agent_service.update_agent.assert_awaited_once()
     a2a_agent_service.schedule_vector_sync.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("route", "kwargs"),
+    [
+        (update_agent, {"data": AgentUpdateRequest(title="New title")}),
+        (update_agent, {"data": AgentUpdateRequest(url="https://agent.example.com/updated")}),
+        (delete_agent, {}),
+        (refresh_agent_capabilities, {}),
+        (sync_wellknown, {}),
+    ],
+)
+@pytest.mark.parametrize("has_ref", [True, False], ids=["federation-id", "federation-metadata"])
+async def test_federation_managed_agent_actions_return_conflict(route, kwargs, has_ref, sample_user_context):
+    agent = _build_agent()
+    agent.federationRefId = PydanticObjectId() if has_ref else None
+    agent.federationMetadata = None if has_ref else make_azure_foundry_metadata()
+    agent.save = AsyncMock()
+    agent.delete = AsyncMock()
+    service = A2AAgentService()
+    acl = AsyncMock()
+    with (
+        patch("registry.api.v1.a2a.agent_routes.MongoDB.get_client") as client,
+        patch.object(A2AAgent, "get", AsyncMock(return_value=agent)),
+        patch.object(service, "_resolve_agent_card_with_fallback", AsyncMock()) as fetch,
+    ):
+        _agent_route_mongo(client)
+        with pytest.raises(HTTPException) as exc:
+            await route(
+                agent_id=str(agent.id),
+                user_context=sample_user_context,
+                acl_service=acl,
+                a2a_agent_service=service,
+                **kwargs,
+            )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "federated_resource_read_only"
+    assert agent.wellKnown.lastSyncStatus is None
+    agent.save.assert_not_awaited()
+    agent.delete.assert_not_awaited()
+    fetch.assert_not_awaited()
+    acl.delete_acl_entries_for_resource.assert_not_awaited()

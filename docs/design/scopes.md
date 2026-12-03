@@ -27,8 +27,8 @@ Four built-in roles are defined via IdP group mappings in `scopes.yml` under `gr
 | Role | Group Name | Description |
 |---|---|---|
 | Admin | `jarvis-registry-admin` | Full access including system ops and ACL management |
-| Power User | `jarvis-registry-power-user` | Full CRUD on all resources + share; no system ops |
-| User | `jarvis-registry-user` | CRUD on servers/agents/federations; no sharing or ACL write |
+| Power User | `jarvis-registry-power-user` | Manage and share servers and agents, read federations |
+| User | `jarvis-registry-user` | Create, update and delete native servers and agents, read federations |
 | Read-Only | `jarvis-registry-read-only` | Read-only access to servers, agents, federations |
 
 Role-to-scope mapping is defined entirely in `scopes.yml` — no code changes needed to adjust which scopes a role carries.
@@ -46,8 +46,8 @@ Each scope maps to one or more API endpoints. `ScopePermissionMiddleware` compil
 | `agents-read` | List/get A2A agents, skills, health, well-known card |
 | `agents-write` | Create, update, delete, toggle A2A agents, sync well-known |
 | `federations-read` | List/get federations |
-| `federations-write` | Create, update, delete, sync federations |
-| `federations-share` | Manage ACL on federation resources |
+| `federations-write` | Manage and sync federations (admin only) |
+| `federations-share` | Manage ACLs on federations (admin only) |
 | `servers-share` | Manage ACL on MCP server resources |
 | `agents-share` | Manage ACL on A2A agent resources |
 | `acl-read` | Search principals, read resource permissions |

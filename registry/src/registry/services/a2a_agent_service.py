@@ -17,23 +17,21 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
 from registry_pkgs.core import a2a_http
-from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.core.exceptions import (
     A2AAgentCardNotFoundException,
     A2AAgentCardParseException,
     A2AAgentCardTransportException,
     A2AAgentCardUpstreamException,
+    FederatedResourceReadOnlyException,
 )
-from registry_pkgs.federation.azure_foundry_client_cache import AzureFoundryClientCache
 from registry_pkgs.models.a2a_agent import (
     A2AAgent,
     AgentConfig,
     normalize_a2a_agent_path,
     strip_grpc_and_select_preferred_transport,
 )
-from registry_pkgs.models.federation_metadata import AzureFoundryFederationMetadata
+from registry_pkgs.models.federation_metadata import is_federated_resource
 from registry_pkgs.vector.repositories.a2a_agent_repository import A2AAgentRepository
-from registry_pkgs.workflows.a2a_client import build_headers, is_azure_foundry_runtime
 
 from ..constants import VECTOR_DELETE_SKIPPED_FALLBACK, VECTOR_SYNC_SKIPPED_FALLBACK
 from ..core.config import settings
@@ -80,16 +78,12 @@ class A2AAgentService:
     def __init__(
         self,
         a2a_agent_repo: A2AAgentRepository | None = None,
-        jwt_config: JwtSigningConfig | None = None,
         *,
-        azure_client_cache: AzureFoundryClientCache,
         embedding_maintenance_watcher: EmbeddingMaintenanceWatcher | None = None,
         background_task_tracker: BackgroundTaskTracker | None = None,
         lease_owner: str = "registry-unowned",
     ):
         self._a2a_agent_repo = a2a_agent_repo
-        self._jwt_config = jwt_config
-        self._azure_client_cache = azure_client_cache
         self._embedding_maintenance_watcher = embedding_maintenance_watcher
         self._task_tracker = background_task_tracker
         self._lease_owner = lease_owner
@@ -186,27 +180,17 @@ class A2AAgentService:
             )
         return agent.config
 
-    async def _resolve_agent_card_with_fallback(
-        self,
-        base_url: str,
-        timeout_seconds: float,
-        auth_headers: dict[str, str] | None = None,
-        agent_card_path_override: str | None = None,
-    ) -> AgentCard:
-        """Fetch an agent card from an explicit or known path with deterministic errors."""
+    async def _resolve_agent_card_with_fallback(self, base_url: str, timeout_seconds: float) -> AgentCard:
+        """Fetch the card from a standard well-known path or the service root."""
         timeout = a2a_http.Timeout(timeout_seconds)
         last_404_error: Exception | None = None
         first_non_404_http_error: Exception | None = None
         first_transport_error: Exception | None = None
         first_parse_error: Exception | None = None
 
-        well_known_paths = (
-            [agent_card_path_override]
-            if agent_card_path_override is not None
-            else [".well-known/agent-card.json", ".well-known/agent.json", ""]
-        )
+        well_known_paths = (".well-known/agent-card.json", ".well-known/agent.json", "")
 
-        async with a2a_http.AsyncClient(timeout=timeout, headers=auth_headers or {}) as client:
+        async with a2a_http.AsyncClient(timeout=timeout) as client:
             for path in well_known_paths:
                 try:
                     resolver = A2ACardResolver(
@@ -252,19 +236,12 @@ class A2AAgentService:
 
         raise A2AAgentCardUpstreamException(f"Failed to fetch agent card from {base_url} for unknown reason")
 
-    async def _fetch_agent_card_from_url(
-        self,
-        url: str,
-        auth_headers: dict[str, str] | None = None,
-        agent_card_path_override: str | None = None,
-    ) -> AgentCard:
+    async def _fetch_agent_card_from_url(self, url: str) -> AgentCard:
         """
         Fetch and validate agent card from URL using SDK.
 
         Args:
             url: Agent endpoint URL
-            auth_headers: Optional HTTP headers for authenticated card discovery
-            agent_card_path_override: Optional provider-specific agent-card path
 
         Returns:
             Validated AgentCard from remote endpoint
@@ -277,12 +254,7 @@ class A2AAgentService:
         """
         try:
             logger.info(f"Fetching agent card from {url} using SDK")
-            return await self._resolve_agent_card_with_fallback(
-                base_url=url,
-                timeout_seconds=15.0,
-                auth_headers=auth_headers,
-                agent_card_path_override=agent_card_path_override,
-            )
+            return await self._resolve_agent_card_with_fallback(base_url=url, timeout_seconds=15.0)
         except (
             A2AAgentCardNotFoundException,
             A2AAgentCardTransportException,
@@ -299,7 +271,7 @@ class A2AAgentService:
         """Return the agent's known discovery URL.
 
         `config.url` is the canonical source; `card.url` (normalized) is a fallback for
-        agents that never had `config.url` populated (e.g. AgentCore federation discovery).
+        agents that never had `config.url` populated.
         Returns None if neither is set.
         """
         if agent.config and agent.config.url:
@@ -307,63 +279,6 @@ class A2AAgentService:
         if agent.card and agent.card.url:
             return _normalize_config_url(str(agent.card.url))
         return None
-
-    @staticmethod
-    def _resolve_agent_card_path_override(agent: A2AAgent) -> str | None:
-        """Return a provider-specific card path when one is available."""
-        if not is_azure_foundry_runtime(agent):
-            return None
-
-        metadata = agent.federationMetadata
-        if not isinstance(metadata, AzureFoundryFederationMetadata):
-            return None
-        return metadata.agentCardPath or None
-
-    async def _build_azure_foundry_auth_headers(
-        self,
-        agent: A2AAgent,
-        agent_id: str,
-    ) -> dict[str, str] | None:
-        """Build Entra headers from the agent's Azure Foundry federation."""
-        if agent.federationRefId is None:
-            logger.warning(f"Azure Foundry agent {agent_id} has no federationRefId; cannot build Entra auth headers")
-            return None
-
-        try:
-            auth = await self._azure_client_cache.get_auth_service(agent.federationRefId)
-            return await auth.build_headers()
-        except Exception as e:
-            logger.warning(
-                f"Could not build Azure Entra auth headers for agent {agent_id} "
-                f"({type(e).__name__}: {e}); retrying discovery without auth.",
-                exc_info=True,
-            )
-            return None
-
-    async def _build_best_effort_auth_headers(
-        self,
-        agent: A2AAgent,
-        agent_id: str,
-    ) -> dict[str, str] | None:
-        """Build per-call auth headers for agent card discovery, tolerating build failures.
-
-        Header construction failures do not mask the existing upstream error semantics.
-        """
-        if is_azure_foundry_runtime(agent):
-            return await self._build_azure_foundry_auth_headers(agent, agent_id)
-
-        if not (self._jwt_config and agent.card):
-            return None
-        try:
-            return build_headers(agent, jwt_config=self._jwt_config)
-        except Exception as e:
-            logger.warning(
-                f"Could not build auth headers for agent {agent_id} "
-                f"({type(e).__name__}: {e}); retrying discovery without auth. "
-                "If discovery fails with HTTP 401, check jwt_config / runtimeAccess settings.",
-                exc_info=True,
-            )
-            return None
 
     async def list_agents(
         self,
@@ -676,6 +591,10 @@ class A2AAgentService:
             agent = await A2AAgent.get(PydanticObjectId(agent_id), session=session)
             if not agent:
                 raise ValueError(f"Agent not found: {agent_id}")
+            if is_federated_resource(agent):
+                raise FederatedResourceReadOnlyException(
+                    "This agent is managed by its federation and cannot be updated"
+                )
 
             # Check what fields are being updated
             update_data = data.model_dump(exclude_unset=True, by_alias=False)
@@ -703,15 +622,7 @@ class A2AAgentService:
                 if new_url_normalized != current_url_normalized:
                     logger.info(f"URL changed from {current_url} to {new_url}, fetching new agent card")
 
-                    auth_headers = await self._build_best_effort_auth_headers(agent, agent_id)
-                    agent_card_path_override = self._resolve_agent_card_path_override(agent)
-
-                    # Fetch new agent card from URL - KEEP ORIGINAL DATA
-                    agent_card = await self._fetch_agent_card_from_url(
-                        new_url,
-                        auth_headers=auth_headers,
-                        agent_card_path_override=agent_card_path_override,
-                    )
+                    agent_card = await self._fetch_agent_card_from_url(new_url)
 
                     # DO NOT modify the agent_card - store it as-is
                     agent.card = agent_card
@@ -840,6 +751,8 @@ class A2AAgentService:
         agent = await A2AAgent.get(PydanticObjectId(agent_id), session=session)
         if not agent:
             raise ValueError(f"Agent not found: {agent_id}")
+        if is_federated_resource(agent):
+            raise FederatedResourceReadOnlyException("This agent is managed by its federation and cannot be deleted")
 
         agent_name = agent.card.name
         # The vector delete is scheduled by the route after the transaction commits, so a rolled-back
@@ -953,6 +866,10 @@ class A2AAgentService:
             agent = await A2AAgent.get(PydanticObjectId(agent_id), session=session)
             if not agent:
                 raise ValueError(f"Agent not found: {agent_id}")
+            if is_federated_resource(agent):
+                raise FederatedResourceReadOnlyException(
+                    "This agent is managed by its federation and cannot be refreshed; run a federation sync instead"
+                )
 
             # Check if well-known is enabled
             if not agent.wellKnown or not agent.wellKnown.enabled:
@@ -972,18 +889,8 @@ class A2AAgentService:
                     f"(normalized to {agent_url!r}). Consider updating the agent to set config.url."
                 )
 
-            base_url = agent_url
-
-            auth_headers = await self._build_best_effort_auth_headers(agent, agent_id)
-            agent_card_path_override = self._resolve_agent_card_path_override(agent)
-
-            logger.info(f"Fetching agent card from {base_url} using SDK")
-            updated_card = await self._resolve_agent_card_with_fallback(
-                base_url=base_url,
-                timeout_seconds=10.0,
-                auth_headers=auth_headers,
-                agent_card_path_override=agent_card_path_override,
-            )
+            logger.info(f"Fetching agent card from {agent_url} using SDK")
+            updated_card = await self._resolve_agent_card_with_fallback(base_url=agent_url, timeout_seconds=10.0)
 
             # Track changes
             changes = []
@@ -1054,7 +961,7 @@ class A2AAgentService:
             logger.error(f"Error syncing agent {agent_id}: {e}", exc_info=True)
             raise
 
-        except ValueError:
+        except (ValueError, FederatedResourceReadOnlyException):
             raise
         except Exception as e:
             # Update sync error status

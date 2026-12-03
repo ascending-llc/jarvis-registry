@@ -11,6 +11,7 @@ from beanie import PydanticObjectId
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.federation.azure_foundry_auth import AzureFoundryAuthService
+from registry_pkgs.federation.provider_endpoints import validate_foundry_project_endpoint
 from registry_pkgs.models import A2AAgent
 from registry_pkgs.models.a2a_agent import (
     TRANSPORT_JSONRPC,
@@ -44,9 +45,7 @@ class AzureFoundryDiscoveryClient:
         auth: AzureFoundryAuthService,
         author_id: PydanticObjectId,
     ) -> tuple[list[A2AAgent], list[dict[str, Any]]]:
-        project_endpoint = provider_config.projectEndpoint
-        if not project_endpoint:
-            raise ValueError("Azure AI Foundry providerConfig.projectEndpoint is required")
+        project_endpoint = validate_foundry_project_endpoint(provider_config.projectEndpoint or "")
 
         async with AIProjectClient(endpoint=project_endpoint, credential=auth) as project:
             names = await self._collect_agent_names(project, provider_config)

@@ -450,6 +450,27 @@ class TestIntegrationScenarios:
 
         return _AuthMiddleware
 
+    @pytest.mark.parametrize("role, expected", [("user", 403), ("power-user", 403), ("admin", 200)])
+    def test_federation_management_uses_admin_scope(self, role, expected):
+        app = FastAPI()
+
+        @app.api_route("/api/v1/{path:path}", methods=["POST", "PUT", "DELETE", "GET"])
+        def reached_handler(path: str):
+            return {"path": path}
+
+        app.add_middleware(ScopePermissionMiddleware)
+        app.add_middleware(self._auth_middleware_factory({"groups": [f"jarvis-registry-{role}"]}))
+        with TestClient(app) as client:
+            assert client.get("/api/v1/federations").status_code == 200
+            for method, path in (
+                ("POST", "/federations"),
+                ("PUT", "/federations/id"),
+                ("DELETE", "/federations/id"),
+                ("POST", "/federations/id/sync"),
+                ("PUT", "/permissions/federation/id"),
+            ):
+                assert client.request(method, f"/api/v1{path}").status_code == expected, (role, method, path)
+
     def test_static_path_matches_before_parameterized(self, monkeypatch):
         """/servers/stats should match system-ops not servers-read."""
         from registry.middleware import rbac as rbac_module

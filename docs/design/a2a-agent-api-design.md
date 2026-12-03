@@ -333,6 +333,8 @@ The `wellKnown` object contains sync status only (no URL):
 
 ### 5. Update Agent
 
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
+
 **Endpoint**: `PATCH /api/v1/agents/{agent_id}`
 
 **Description**: Update an existing agent. Multiple fields can be updated via this endpoint. When the `url` field is updated, all other agent information is automatically fetched from the new URL's `.well-known/agent-card.json` endpoint and stored as-is in the `card` field.
@@ -440,6 +442,8 @@ The `wellKnown` object contains sync status only (no URL):
 
 ### 6. Delete Agent
 
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
+
 **Endpoint**: `DELETE /api/v1/agents/{agent_id}`
 
 **Response**: `204 No Content`
@@ -542,6 +546,8 @@ The `wellKnown` object contains sync status only (no URL):
 ---
 
 ### 9. Refresh Agent Capabilities
+
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
 
 **Endpoint**: `POST /api/v1/agents/{agent_id}/refresh`
 
@@ -649,6 +655,8 @@ The `wellKnown` object contains sync status only (no URL):
 ---
 
 ### 10. Sync Well-Known
+
+Federation-managed agents return `409` with `detail.error = "federated_resource_read_only"` for this operation. Use federation sync to apply upstream changes.
 
 **Endpoint**: `POST /api/v1/agents/{agent_id}/wellknown`
 

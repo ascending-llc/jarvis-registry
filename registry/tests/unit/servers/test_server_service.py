@@ -476,10 +476,13 @@ class TestRefreshServerCapabilities:
         )
         return service
 
-    async def test_refresh_server_capabilities_success(self, server_service, mock_server):
+    @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
+    async def test_refresh_server_capabilities_success(self, server_service, mock_server, federation_id):
         """测试成功获取服务器能力"""
         from unittest.mock import patch
 
+        mock_server.federationRefId = federation_id
+        mock_server.federationMetadata = None
         # Mock get_server_by_id
         with patch.object(server_service, "get_server_by_id", return_value=mock_server):
             # Mock retrieve_tools_and_capabilities_from_server - 成功返回
@@ -1198,10 +1201,13 @@ class TestUpdateDisabledTools:
         server.save = AsyncMock()
         return server
 
-    async def test_drops_unknown_tool_names(self):
+    @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
+    async def test_drops_unknown_tool_names(self, federation_id):
         """Submitted names that are not current tools are silently dropped, not persisted."""
         service, _ = self._make_service()
         server = self._make_server()
+        server.federationRefId = federation_id
+        server.federationMetadata = None
 
         with patch.object(service, "get_server_by_id", return_value=server):
             with patch.object(service, "_schedule_tool_enabled_sync") as mock_schedule:
@@ -1526,11 +1532,12 @@ class TestRegistryOAuthLifecycleOnUpdate:
 @pytest.mark.unit
 @pytest.mark.servers
 @pytest.mark.asyncio
-async def test_toggle_enable_marks_pending_and_forces_full_resync():
+@pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
+async def test_toggle_enable_marks_pending_and_forces_full_resync(federation_id):
     """Enabling a server marks it pending in the same save and forces a full resync even when the
     content hash is unchanged."""
     service = ServerServiceV1(user_service=Mock(), token_service=Mock(), oauth_service=Mock(), mcp_server_repo=Mock())
-    server = Mock()
+    server = Mock(federationRefId=federation_id, federationMetadata=None)
     server.id = "srv-1"
     server.serverName = "s"
     server.config = {"enabled": False}
@@ -1581,7 +1588,7 @@ async def test_delete_server_no_longer_deletes_vectors():
     repo = Mock()
     repo.delete_by_server_id = AsyncMock()
     service = _delete_service(repo)
-    fake_server = Mock()
+    fake_server = Mock(federationRefId=None, federationMetadata=None)
     fake_server.id = PydanticObjectId()
     fake_server.serverName = "srv-x"
     fake_server.delete = AsyncMock()

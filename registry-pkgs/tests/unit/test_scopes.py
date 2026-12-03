@@ -11,6 +11,16 @@ from registry_pkgs.core import scopes
 from registry_pkgs.core.scopes import filter_known_groups, get_scope_description, map_groups_to_scopes
 
 
+@pytest.mark.parametrize("role", ["user", "power-user", "admin"])
+def test_federation_management_scopes(role):
+    granted = set(map_groups_to_scopes([f"jarvis-registry-{role}"]))
+    federation_scopes = {scope for scope in granted if scope.startswith("federations-")}
+    expected = {"federations-read"}
+    if role == "admin":
+        expected.update({"federations-write", "federations-share"})
+    assert federation_scopes == expected
+
+
 @pytest.fixture
 def valid_scopes_config():
     """Valid scopes configuration for testing."""

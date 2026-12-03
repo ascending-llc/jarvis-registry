@@ -30,6 +30,7 @@ from opentelemetry import baggage, trace
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url, require_foundry_request_url
 from registry_pkgs.models.a2a_agent import TRANSPORT_HTTP_JSON, TRANSPORT_JSONRPC, A2AAgent
 from registry_pkgs.models.federation_metadata import (
     AgentCoreA2AFederationMetadata,
@@ -119,6 +120,19 @@ def is_agentcore_runtime(agent: A2AAgent) -> bool:
 def is_azure_foundry_runtime(agent: A2AAgent) -> bool:
     """Return True when the agent is a federated Azure AI Foundry hosted agent."""
     return isinstance(agent.federationMetadata, AzureFoundryFederationMetadata)
+
+
+def _validate_card_endpoints(agent: A2AAgent) -> None:
+    if is_agentcore_runtime(agent):
+        validate_url = require_agentcore_runtime_url
+    elif is_azure_foundry_runtime(agent):
+        validate_url = require_foundry_request_url
+    else:
+        return
+
+    validate_url(str(agent.card.url))
+    for interface in agent.card.additional_interfaces or ():
+        validate_url(str(interface.url))
 
 
 def get_agentcore_auth_mode(agent: A2AAgent) -> str:
@@ -476,6 +490,7 @@ async def call_a2a(
             f"(providerType={provider_value!r})."
         )
 
+    _validate_card_endpoints(agent)
     logger.debug(
         "→ calling A2A agent %r  transport=%s  url=%s  prompt=%r",
         agent_name,

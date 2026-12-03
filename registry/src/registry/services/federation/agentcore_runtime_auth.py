@@ -12,6 +12,7 @@ from botocore.awsrequest import AWSRequest
 from registry.core.config import settings
 from registry.services.federation.agentcore_clients import AgentCoreClientProvider
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
+from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode
 from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig
 
@@ -61,6 +62,7 @@ class AgentCoreRuntimeAuthService:
     async def build_runtime_http_auth(
         self,
         *,
+        target_url: str,
         runtime_access: AgentCoreRuntimeAccessConfig | dict[str, Any] | None,
         metadata: dict[str, Any],
         region: str,
@@ -118,6 +120,7 @@ class AgentCoreRuntimeAuthService:
             )
 
         if configured_mode == AgentCoreRuntimeAccessMode.JWT:
+            require_agentcore_runtime_url(target_url)
             return self._build_jwt_auth(runtime_access=configured_access)
 
         return await self._build_iam_auth(

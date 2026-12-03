@@ -164,6 +164,23 @@ def _make_auth_stub() -> AzureFoundryAuthService:
 
 
 @pytest.mark.asyncio
+async def test_discover_validates_stored_endpoint_before_using_credentials():
+    auth = AsyncMock(spec=AzureFoundryAuthService)
+    with (
+        patch("registry.services.federation.azure_foundry_discovery.AIProjectClient") as project,
+        pytest.raises(ValueError, match="providerConfig.projectEndpoint"),
+    ):
+        await AzureFoundryDiscoveryClient().discover_a2a_agents(
+            provider_config=_provider_config(projectEndpoint="https://example.test/api/projects/p"),
+            auth=auth,
+            author_id=AUTHOR_ID,
+        )
+    project.assert_not_called()
+    auth.get_token.assert_not_awaited()
+    auth.build_headers.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_discover_passes_facade_directly_as_aiproject_credential():
     agents_fake = _FakeAgents(summaries=[], details_map={})
     auth = _make_auth_stub()

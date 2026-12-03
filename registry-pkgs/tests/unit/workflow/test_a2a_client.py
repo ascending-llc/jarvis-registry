@@ -8,6 +8,7 @@ from a2a.client import ClientConfig
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
+    AgentInterface,
     Artifact,
     Message,
     Part,
@@ -26,6 +27,7 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, Trace
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError, FoundryHostNotAllowedError
 from registry_pkgs.models.a2a_agent import A2AAgent, AgentConfig
 from registry_pkgs.testing.federation_metadata import (
     make_agentcore_a2a_metadata,
@@ -765,6 +767,40 @@ def test_is_azure_foundry_runtime_false_for_unknown_provider():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "host", "exception"),
+    [
+        (make_agentcore_a2a_metadata, "bedrock-agentcore.us-east-1.amazonaws.com", AgentCoreHostNotAllowedError),
+        (make_azure_foundry_metadata, "acc.services.ai.azure.com", FoundryHostNotAllowedError),
+    ],
+)
+@pytest.mark.parametrize("location", ["primary", "additional", "valid"])
+async def test_call_a2a_checks_card_endpoints_before_building_headers(metadata, host, exception, location):
+    provider_url = f"https://{host}/runtime"
+    other_url = "https://other.example.com/runtime"
+    agent = _make_agent(url=other_url if location == "primary" else provider_url)
+    agent.federationMetadata = metadata()
+    agent.card.additional_interfaces = [
+        AgentInterface(url=provider_url, transport=TransportProtocol.jsonrpc.value),
+        AgentInterface(
+            url=other_url if location == "additional" else provider_url, transport=TransportProtocol.http_json.value
+        ),
+    ]
+    headers = AsyncMock(return_value={})
+    factory, _ = _mock_client([_msg("ok")])
+    with patch("registry_pkgs.workflows.a2a_client.ClientFactory", return_value=factory):
+        if location == "valid":
+            result = await call_a2a(agent, "test", headers_provider=headers)
+            assert result.success
+            headers.assert_awaited_once_with(agent)
+        else:
+            with pytest.raises(exception, match="other.example.com"):
+                await call_a2a(agent, "test", headers_provider=headers)
+            headers.assert_not_awaited()
+            factory.create.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_call_a2a_raises_when_httpx_client_missing_for_agentcore():
     """Federated AgentCore agents require a pre-authenticated httpx client."""
     agent = _make_agent()
@@ -953,7 +989,7 @@ def test_extra_call_headers_returns_empty_for_azure_and_plain_agents():
 
 @pytest.mark.asyncio
 async def test_call_a2a_reuses_agentcore_session_header_across_polling_requests():
-    agent = _make_agent()
+    agent = _make_agent(url="https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/test/invocations")
     agent.federationMetadata = make_agentcore_a2a_metadata()
     submitted = _task(TaskState.submitted, artifacts=None)
     completed = _task(TaskState.completed, artifacts=[_artifact("Done", ["finally"])])
@@ -1021,6 +1057,7 @@ def _real_client_agent(*, name: str = "Test Agent") -> A2AAgent:
 
 def _azure_foundry_agent() -> A2AAgent:
     agent = _real_client_agent(name="Azure Test Agent")
+    agent.card.url = "https://acc.services.ai.azure.com/api/projects/p/agents/test/endpoint/protocols/a2a"
     agent.federationMetadata = make_azure_foundry_metadata()
     return agent
 

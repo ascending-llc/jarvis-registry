@@ -37,13 +37,19 @@ from registry_pkgs.core.exceptions import (
     A2AAgentCardTransportException,
     A2AAgentCardUpstreamException,
     EmbeddingReindexInProgressException,
+    FederatedResourceReadOnlyException,
 )
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import RoleBits
 
 from ....schemas.acl_schema import ResourcePermissions
-from ....schemas.errors import ErrorCode, create_error_detail, reindex_in_progress_error
+from ....schemas.errors import (
+    ErrorCode,
+    create_error_detail,
+    federated_resource_read_only_error,
+    reindex_in_progress_error,
+)
 from ....services.a2a_agent_service import A2AAgentService
 from ....services.access_control_service import ACLService
 
@@ -410,6 +416,8 @@ async def update_agent(
         raise reindex_in_progress_error() from exc
     except AGENT_CARD_ERRORS as e:
         raise agent_card_http_error(e) from e
+    except FederatedResourceReadOnlyException as exc:
+        raise federated_resource_read_only_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -489,6 +497,8 @@ async def delete_agent(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except FederatedResourceReadOnlyException as exc:
+        raise federated_resource_read_only_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -669,6 +679,8 @@ async def refresh_agent_capabilities(
         raise reindex_in_progress_error() from exc
     except AGENT_CARD_ERRORS as e:
         raise agent_card_http_error(e) from e
+    except FederatedResourceReadOnlyException as exc:
+        raise federated_resource_read_only_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -743,6 +755,8 @@ async def sync_wellknown(
         raise reindex_in_progress_error() from exc
     except AGENT_CARD_ERRORS as e:
         raise agent_card_http_error(e) from e
+    except FederatedResourceReadOnlyException as exc:
+        raise federated_resource_read_only_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
