@@ -2,6 +2,10 @@
 
 The **Skill Gateway** is a private, organization-managed catalog for authoring, importing, governing, and distributing approved AI skills. Skills remain private by default and are shared through Registry ACLs; the [AI Skills CLI](ai-skills-cli.md) delivers accessible skills to supported developer tools without publishing private content to a public marketplace.
 
+[Request a Skill Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fskill-gateway%2F){ .md-button .md-button--primary }
+
+[See the private skill walkthrough](../walkthroughs/private-skill-lifecycle.md)
+
 ## Manage Skills in the Registry
 
 Skills can be created and edited through the Registry UI or API. Teams can organize them with categories and tags, track a version, and enable or disable a skill as its availability changes. Each skill can include its `SKILL.md` content and supporting text or binary files.
