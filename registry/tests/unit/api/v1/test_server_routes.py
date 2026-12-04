@@ -10,6 +10,7 @@ from httpx2 import ASGITransport, AsyncClient
 
 from registry.api.v1.server import server_routes
 from registry.api.v1.server.server_routes import create_server, delete_server, update_server
+from registry.schemas.acl_schema import ResourcePermissions
 from registry.schemas.server_api_schemas import (
     ServerCreateRequest,
     ServerUpdateRequest,
@@ -459,12 +460,39 @@ def _fake_mcp_server(*, enabled: bool = True):
         numStars=0,
         path="/test",
         tags=["t"],
+        federationRefId=None,
+        federationMetadata=None,
         lastConnected=None,
         lastError=None,
         createdAt=now,
         updatedAt=now,
         config={"enabled": enabled, "title": "Test", "description": "desc"},
     )
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_get_servers_exposes_federation(test_client, sample_user_context, imported):
+    server = _fake_mcp_server()
+    expected = None
+    if imported:
+        server.federationRefId = PydanticObjectId()
+        server.federationMetadata = make_agentcore_mcp_metadata()
+        expected = {"id": str(server.federationRefId), "providerType": "aws_agentcore"}
+
+    test_client.app.dependency_overrides[server_routes.get_user_context] = lambda: sample_user_context
+    container = test_client.app.state.container
+    permissions = ResourcePermissions(VIEW=True)
+    container.acl_service.get_accessible_resource_ids = AsyncMock(return_value=[str(server.id)])
+    container.acl_service.get_user_permissions_for_resource = AsyncMock(return_value=permissions)
+    container.acl_service.check_user_permission = AsyncMock(return_value=permissions)
+    container.server_service.list_servers = AsyncMock(return_value=([server], 1))
+    container.server_service.get_server_by_id = AsyncMock(return_value=server)
+
+    listing = test_client.get("/api/v1/servers")
+    detail = test_client.get(f"/api/v1/servers/{server.id}")
+
+    assert listing.status_code == detail.status_code == 200
+    assert listing.json()["servers"][0]["federation"] == detail.json()["federation"] == expected
 
 
 def test_convert_to_list_item_omits_status_and_reads_config_enabled():

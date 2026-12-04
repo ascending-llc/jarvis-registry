@@ -5,6 +5,7 @@ import { HiOutlineShare } from 'react-icons/hi2';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import McpIcon from '@/assets/McpIcon';
+import FederationNotice from '@/components/FederationNotice';
 import ShareModal from '@/components/ShareModal';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
@@ -109,23 +110,30 @@ const INIT_DATA: ServerConfig = {
 };
 
 const ServerRegistryOrEdit: React.FC = () => {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const id = searchParams.get('id');
+  return <ServerForm key={id} id={id} viewRequested={searchParams.get('isReadOnly') === 'true'} />;
+};
+
+function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: boolean }) {
+  const navigate = useNavigate();
   const { showToast } = useGlobal();
   const { refreshServerData, handleServerUpdate } = useServer();
 
   const [loading, setLoading] = useState(false);
   const [playgroundOpen, setPlaygroundOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(!!id);
   const [serverDetail, setServerDetail] = useState<GetServersDetailResponse | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ServerConfig>(INIT_DATA);
   const [originalData, setOriginalData] = useState<ServerConfig | null>(null);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
-  const isReadOnly = searchParams.get('isReadOnly') === 'true';
+  const isReadOnly = viewRequested || (isEditMode && (!serverDetail || !!serverDetail.federation));
+  // Until the detail loads, edit vs. view is unknown: writes stay gated by isReadOnly, but the header stays neutral.
+  const isModeUnknown = isEditMode && !serverDetail && !viewRequested;
 
   useEffect(() => {
     if (id) getDetail();
@@ -147,7 +155,6 @@ const ServerRegistryOrEdit: React.FC = () => {
 
   const getDetail = async () => {
     if (!id) return;
-    setLoadingDetail(true);
     try {
       const result = await SERVICES.SERVER.getServerDetail(id);
       const data: ServerConfig = {
@@ -164,8 +171,9 @@ const ServerRegistryOrEdit: React.FC = () => {
       setServerDetail(result);
       setFormData(data);
       setOriginalData(data);
-    } catch (_error) {
-      showToast('Failed to fetch server details', 'error');
+    } catch (error: unknown) {
+      setServerDetail(null);
+      setDetailError(getErrorMessage(error, ''));
     } finally {
       setLoadingDetail(false);
     }
@@ -326,9 +334,19 @@ const ServerRegistryOrEdit: React.FC = () => {
             </div>
             <div>
               <h1 className='text-2xl font-bold text-[var(--jarvis-text-strong)]'>
-                {isReadOnly ? 'View MCP Server' : isEditMode ? 'Edit MCP Server' : 'Register MCP Server'}
+                {isModeUnknown
+                  ? 'MCP Server'
+                  : isReadOnly
+                    ? 'View MCP Server'
+                    : isEditMode
+                      ? 'Edit MCP Server'
+                      : 'Register MCP Server'}
               </h1>
-              <p className='mt-0.5 text-base text-[var(--jarvis-muted)]'>Configure a Model Context Protocol server</p>
+              {serverDetail?.federation ? (
+                <FederationNotice federation={serverDetail.federation} />
+              ) : (
+                <p className='mt-0.5 text-base text-[var(--jarvis-muted)]'>Configure a Model Context Protocol server</p>
+              )}
             </div>
           </div>
           {/* Content */}
@@ -336,6 +354,14 @@ const ServerRegistryOrEdit: React.FC = () => {
             {loadingDetail ? (
               <div className='flex-1 flex items-center justify-center min-h-[200px]'>
                 <div className='h-8 w-8 animate-spin rounded-full border-b-2 border-[var(--jarvis-spinner)]'></div>
+              </div>
+            ) : isEditMode && !serverDetail ? (
+              <div
+                role='alert'
+                className='rounded-lg border border-[var(--jarvis-danger)]/30 bg-[var(--jarvis-danger-soft)] px-4 py-3 text-sm text-[var(--jarvis-danger-text)]'
+              >
+                <p className='font-medium'>Failed to fetch server details</p>
+                {detailError && <p className='mt-1 break-words'>{detailError}</p>}
               </div>
             ) : (
               <MainConfigForm
@@ -353,6 +379,7 @@ const ServerRegistryOrEdit: React.FC = () => {
             <div className='flex items-center gap-3'>
               {isEditMode && !isReadOnly && serverDetail?.permissions?.DELETE && (
                 <button
+                  aria-label='Delete MCP server'
                   onClick={handleDelete}
                   disabled={loading}
                   className='inline-flex items-center rounded-md border border-transparent bg-[var(--jarvis-danger-soft)] px-4 py-2 text-sm font-medium text-[var(--jarvis-danger-text)] shadow-sm hover:bg-[var(--jarvis-danger)]/20 focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-danger)] focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50'
@@ -362,6 +389,7 @@ const ServerRegistryOrEdit: React.FC = () => {
               )}
               {isEditMode && !!id && serverDetail?.permissions?.SHARE && (
                 <button
+                  aria-label='Share MCP server'
                   onClick={() => setShareOpen(true)}
                   disabled={loading || loadingDetail}
                   className='inline-flex items-center rounded-md border border-transparent bg-[var(--jarvis-primary-soft)] px-4 py-2 text-sm font-medium text-[var(--jarvis-primary-text)] shadow-sm hover:bg-[var(--jarvis-primary)]/20 focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-primary)] focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50'
@@ -379,7 +407,7 @@ const ServerRegistryOrEdit: React.FC = () => {
                 Cancel
               </button>
 
-              {isReadOnly && (
+              {isReadOnly && serverDetail && (
                 <button
                   onClick={() => setPlaygroundOpen(true)}
                   disabled={loading || loadingDetail}
@@ -404,6 +432,6 @@ const ServerRegistryOrEdit: React.FC = () => {
       </div>
     </>
   );
-};
+}
 
 export default ServerRegistryOrEdit;

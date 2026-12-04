@@ -10,6 +10,7 @@ from beanie import PydanticObjectId
 from registry.schemas.server_api_schemas import convert_to_detail, convert_to_list_item
 from registry_pkgs.models.mcp_resource_capture import RESOURCE_CAPTURE_KEY, create_resource_capture
 from registry_pkgs.models.mcp_server_oauth import RegistryOAuthClient, RegistryOAuthState
+from registry_pkgs.testing.federation_metadata import make_agentcore_mcp_metadata
 
 AS_METADATA = {
     "issuer": "https://auth.atlassian.com/tenant",
@@ -25,6 +26,8 @@ def _server(registry_oauth: RegistryOAuthState | None) -> SimpleNamespace:
         serverName="atlassian",
         path="/atlassian",
         tags=[],
+        federationRefId=None,
+        federationMetadata=None,
         numTools=0,
         numStars=0,
         author=None,
@@ -42,6 +45,28 @@ def _server(registry_oauth: RegistryOAuthState | None) -> SimpleNamespace:
         },
         registryOAuth=registry_oauth,
     )
+
+
+@pytest.mark.parametrize("convert", [convert_to_list_item, convert_to_detail])
+@pytest.mark.parametrize(
+    ("ref_id", "metadata", "expected"),
+    [
+        (None, None, None),
+        ("0123456789abcdef01234567", None, {"id": "0123456789abcdef01234567", "providerType": None}),
+        (None, make_agentcore_mcp_metadata(), {"id": None, "providerType": "aws_agentcore"}),
+        (
+            "0123456789abcdef01234567",
+            make_agentcore_mcp_metadata(),
+            {"id": "0123456789abcdef01234567", "providerType": "aws_agentcore"},
+        ),
+    ],
+)
+def test_federation_in_server_response(convert, ref_id, metadata, expected) -> None:
+    server = _server(None)
+    server.federationRefId = PydanticObjectId(ref_id) if ref_id else None
+    server.federationMetadata = metadata
+
+    assert convert(server).model_dump(mode="json")["federation"] == expected
 
 
 def _state() -> RegistryOAuthState:

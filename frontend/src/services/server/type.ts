@@ -1,4 +1,5 @@
 import type { ApiKeyHeaderFormat, ApiKeySource, ServerType } from '@/pages/ServerRegistryOrEdit/types';
+import type { FederationRef } from '@/services/federation/type';
 import type { ServerConnection } from '@/services/mcp/type';
 
 export type GetVersionResponse = {
@@ -50,6 +51,7 @@ export type Server = {
   path: string;
   permissions: PermissionType;
   tags: string[];
+  federation?: FederationRef | null;
   numTools: number;
   numStars: number;
   initDuration: number;
