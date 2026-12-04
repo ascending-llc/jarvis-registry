@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-03T01:55:05Z
+Last updated: 2026-12-04T02:22:22Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -4103,6 +4103,12 @@ The `config` object contains user-provided metadata:
 - `url`: User-configured agent endpoint URL
 - `type`: Transport type (jsonrpc, grpc, http_json)
 
+### Federation Field
+
+Agent list items and details include `federation`. It is `null` for an agent registered directly with the Registry. For an imported agent it identifies the owning federation, for example `{"id":"507f1f77bcf86cd799439013","providerType":"azure_ai_foundry"}`. The provider type can be `aws_agentcore` or `azure_ai_foundry`. Older records may have a null `id` or `providerType`. The presence of the object still identifies a managed agent.
+
+Federation sync manages the configuration of imported agents. Direct updates, deletion, capability refresh and well-known card sync return `409 federated_resource_read_only`. Enable, disable and sharing follow the resource's usual permissions.
+
 ### Enabled State
 - Top-level response field `enabled` reports whether the agent is available for proxy/workflow execution.
 - The persisted source of truth is `A2AAgent.config.enabled`.
@@ -4152,6 +4158,7 @@ The `wellKnown` object contains sync status only (no URL):
       "version": "1.0.0",
       "protocolVersion": "1.0",
       "tags": ["code", "review"],
+      "federation": null,
       "numSkills": 2,
       "skills": [
         {
@@ -4272,6 +4279,7 @@ The `wellKnown` object contains sync status only (no URL):
     "url": "https://ailabs.com"
   },
   "tags": ["code", "review"],
+  "federation": null,
   "enabled": true,
   "config": {
     "title": "Code Review Agent",
@@ -7746,6 +7754,10 @@ All server endpoints return a **flattened response structure** for frontend conv
 
 #### Server Management Endpoints
 
+Server list items and details include `federation`. It is `null` for a server registered directly with the Registry. An imported server carries an object such as `{"id":"507f1f77bcf86cd799439013","providerType":"aws_agentcore"}`. Older records may have a null `id` or `providerType`. The presence of the object still identifies a managed server.
+
+Federation sync manages the configuration of imported servers. Direct updates and deletion return `409 federated_resource_read_only`. Capability refresh, enable, disable, per-tool settings and sharing follow the resource's usual permissions.
+
 **1. List Servers**
 ```http
 GET /api/v1/servers?query={search_term}&scope={scope}&page={page}&per_page={per_page}
@@ -7787,6 +7799,7 @@ Response 200:
       "scope": "shared_app",
       "path": "/mcp/github",
       "tags": ["github", "version-control", "collaboration", "development"],
+      "federation": null,
       "numTools": 4,
       "numStars": 1250,
       "initDuration": 49,
@@ -7813,6 +7826,7 @@ Response 200:
       "author": "507f1f77bcf86cd799439011",
       "path": "/mcp/tavilysearchv1",
       "tags": ["search", "web", "tavily"],
+      "federation": null,
       "numTools": 4,
       "numStars": 890,
       "enabled": true,
@@ -7916,6 +7930,7 @@ Response 200:
   "author": "507f1f77bcf86cd799439011",
   "path": "/mcp/github-copilot",
   "tags": ["github", "version-control"],
+  "federation": null,
   "numTools": 4,
   "numStars": 1250,
   "enabled": true,
@@ -9744,7 +9759,7 @@ docker compose logs registry | grep -i agent
 - **Bug Reports & Feature Requests**: [Open a GitHub Issue](https://github.com/ascending-llc/jarvis-registry/issues)
 - **Enterprise & Business Support**: [Contact ASCENDING Inc](https://ascendingdc.com/jarvis-ai/jarvis-registry/) or email [support@ascendingdc.com](mailto:support@ascendingdc.com)
 - **Contributing**: [Contributing Guide](CONTRIBUTING.md)
-- **Security Vulnerabilities**: Email [support@ascendingdc.com](mailto:support@ascendingdc.com) — do not open a public GitHub issue
+- **Security Vulnerabilities**: See [SECURITY.md](https://github.com/ascending-llc/jarvis-registry/security/policy) — do not open a public GitHub issue
 
 ---
 
@@ -13920,7 +13935,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 ## Security Issue Notifications
 
-If you discover a potential security issue in this project, please report it to [ASCENDING Inc Team](mailto:support@ascendingdc.com). Please do **not** create a public GitHub issue for security vulnerabilities.
+If you discover a potential security issue in this project, see [SECURITY.md](SECURITY.md) for how to report it. Please do **not** create a public GitHub issue for security vulnerabilities.
 
 
 ## Licensing
