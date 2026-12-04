@@ -109,11 +109,38 @@ test('an older detail request cannot open writes on the current agent', async ()
   expect(screen.queryByRole('button', { name: /Save Changes|Delete agent/ })).toBeNull();
 });
 
-test('failed detail fetch does not expose write controls', async () => {
-  api.getAgentDetail.mockRejectedValue(new Error('unavailable'));
+test('a pending edit keeps a neutral header and footer until the detail loads', async () => {
+  let resolveNative!: (detail: typeof native) => void;
+  api.getAgentDetail.mockReturnValueOnce(
+    new Promise(resolve => {
+      resolveNative = resolve;
+    }),
+  );
   renderPage('?id=native');
-  await screen.findByRole('alert');
-  expect(screen.queryByRole('button', { name: /Save Changes|Delete agent|Share agent/ })).toBeNull();
+  expect(screen.getByRole('heading', { name: 'Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Back|Save Changes|Delete agent/ })).toBeNull();
+  await act(async () => resolveNative(native));
+  expect(screen.getByRole('heading', { name: 'Edit Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Save Changes' })).toBeTruthy();
+});
+
+test('a pending view keeps its requested heading', () => {
+  api.getAgentDetail.mockReturnValueOnce(new Promise(() => {}));
+  renderPage('?id=native&isReadOnly=true');
+  expect(screen.getByRole('heading', { name: 'View Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Back' })).toBeTruthy();
+});
+
+test('failed detail fetch shows the server error and does not expose write controls', async () => {
+  api.getAgentDetail.mockRejectedValue({ detail: 'Agent not found' });
+  renderPage('?id=native');
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Failed to fetch agent details');
+  expect(alert.textContent).toContain('Agent not found');
+  expect(screen.getByRole('heading', { name: 'Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Back|Save Changes|Delete agent|Share agent/ })).toBeNull();
 });
 
 test('registration starts with an editable form', () => {

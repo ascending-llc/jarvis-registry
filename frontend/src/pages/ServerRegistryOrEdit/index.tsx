@@ -125,12 +125,15 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
   const [shareOpen, setShareOpen] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(!!id);
   const [serverDetail, setServerDetail] = useState<GetServersDetailResponse | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ServerConfig>(INIT_DATA);
   const [originalData, setOriginalData] = useState<ServerConfig | null>(null);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
   const isReadOnly = viewRequested || (isEditMode && (!serverDetail || !!serverDetail.federation));
+  // Until the detail loads, edit vs. view is unknown: writes stay gated by isReadOnly, but the header stays neutral.
+  const isModeUnknown = isEditMode && !serverDetail && !viewRequested;
 
   useEffect(() => {
     if (id) getDetail();
@@ -168,8 +171,9 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       setServerDetail(result);
       setFormData(data);
       setOriginalData(data);
-    } catch {
+    } catch (error: unknown) {
       setServerDetail(null);
+      setDetailError(getErrorMessage(error, ''));
     } finally {
       setLoadingDetail(false);
     }
@@ -330,7 +334,13 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
             </div>
             <div>
               <h1 className='text-2xl font-bold text-[var(--jarvis-text-strong)]'>
-                {isReadOnly ? 'View MCP Server' : isEditMode ? 'Edit MCP Server' : 'Register MCP Server'}
+                {isModeUnknown
+                  ? 'MCP Server'
+                  : isReadOnly
+                    ? 'View MCP Server'
+                    : isEditMode
+                      ? 'Edit MCP Server'
+                      : 'Register MCP Server'}
               </h1>
               {serverDetail?.federation ? (
                 <FederationNotice federation={serverDetail.federation} />
@@ -346,7 +356,13 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                 <div className='h-8 w-8 animate-spin rounded-full border-b-2 border-[var(--jarvis-spinner)]'></div>
               </div>
             ) : isEditMode && !serverDetail ? (
-              <p role='alert'>Failed to fetch server details</p>
+              <div
+                role='alert'
+                className='rounded-lg border border-[var(--jarvis-danger)]/30 bg-[var(--jarvis-danger-soft)] px-4 py-3 text-sm text-[var(--jarvis-danger-text)]'
+              >
+                <p className='font-medium'>Failed to fetch server details</p>
+                {detailError && <p className='mt-1 break-words'>{detailError}</p>}
+              </div>
             ) : (
               <MainConfigForm
                 formData={formData}

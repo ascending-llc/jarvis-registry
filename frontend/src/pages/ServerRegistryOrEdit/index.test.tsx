@@ -103,6 +103,36 @@ test('switching from a pending server to one with a failed fetch never enables s
   expect(screen.queryByRole('button', { name: /Update|Playground|Share MCP server|Delete MCP server/i })).toBeNull();
 });
 
+test('a pending edit keeps a neutral header until the detail loads', async () => {
+  let resolveNative!: (detail: typeof native) => void;
+  api.getServerDetail.mockReturnValueOnce(
+    new Promise(resolve => {
+      resolveNative = resolve;
+    }),
+  );
+  renderPage('?id=native');
+  expect(screen.getByRole('heading', { name: 'MCP Server' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Update|Playground|Delete MCP server/i })).toBeNull();
+  await act(async () => resolveNative(native));
+  expect(screen.getByRole('heading', { name: 'Edit MCP Server' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Update' })).toBeTruthy();
+});
+
+test('a pending view keeps its requested heading', () => {
+  api.getServerDetail.mockReturnValueOnce(new Promise(() => {}));
+  renderPage('?id=native&isReadOnly=true');
+  expect(screen.getByRole('heading', { name: 'View MCP Server' })).toBeTruthy();
+});
+
+test('failed detail fetch shows the server error', async () => {
+  api.getServerDetail.mockRejectedValue({ detail: 'Server not found' });
+  renderPage('?id=native');
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Failed to fetch server details');
+  expect(alert.textContent).toContain('Server not found');
+  expect(screen.getByRole('heading', { name: 'MCP Server' })).toBeTruthy();
+});
+
 test('registration starts with an editable form', () => {
   renderPage('');
   expect(screen.getByRole('button', { name: 'Create' })).toBeTruthy();

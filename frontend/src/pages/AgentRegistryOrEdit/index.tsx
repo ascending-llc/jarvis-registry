@@ -58,11 +58,14 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
   const [loadingDetail, setLoadingDetail] = useState(!!id);
   const [shareOpen, setShareOpen] = useState(false);
   const [agentDetail, setAgentDetail] = useState<Agent | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<AgentConfig>(INIT_DATA);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
   const isReadOnly = viewRequested || (isEditMode && (!agentDetail || !!agentDetail.federation));
+  // Until the detail loads, edit vs. view is unknown: writes stay gated by isReadOnly, but the header and footer stay neutral.
+  const isModeUnknown = isEditMode && !agentDetail && !viewRequested;
 
   const goBack = useCallback(() => {
     navigate(-1);
@@ -82,8 +85,9 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
       };
       setAgentDetail(result);
       setFormData(data);
-    } catch {
+    } catch (error: unknown) {
       setAgentDetail(null);
+      setDetailError(getErrorMessage(error, ''));
     } finally {
       setLoadingDetail(false);
     }
@@ -219,7 +223,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
             <div className='flex-1'>
               <div className='flex items-center gap-3'>
                 <h1 className='text-2xl font-bold text-[var(--jarvis-text-strong)] m-0'>
-                  {isReadOnly ? 'View Agent' : isEditMode ? 'Edit Agent' : 'Register Agent'}
+                  {isModeUnknown ? 'Agent' : isReadOnly ? 'View Agent' : isEditMode ? 'Edit Agent' : 'Register Agent'}
                 </h1>
                 {isReadOnly &&
                   agentDetail &&
@@ -249,7 +253,13 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
                 <div className='animate-spin rounded-full h-8 w-8 border-b-2 border-[var(--jarvis-primary)]'></div>
               </div>
             ) : isEditMode && !agentDetail ? (
-              <p role='alert'>Failed to fetch agent details</p>
+              <div
+                role='alert'
+                className='rounded-lg border border-[var(--jarvis-danger)]/30 bg-[var(--jarvis-danger-soft)] px-4 py-3 text-sm text-[var(--jarvis-danger-text)]'
+              >
+                <p className='font-medium'>Failed to fetch agent details</p>
+                {detailError && <p className='mt-1 break-words'>{detailError}</p>}
+              </div>
             ) : (
               <div className='space-y-8'>
                 {isEditMode && agentDetail && (
@@ -301,7 +311,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
               )}
             </div>
             <div className='flex gap-3'>
-              {isReadOnly ? (
+              {isReadOnly && !isModeUnknown ? (
                 <button
                   onClick={goBack}
                   disabled={loading}
@@ -318,14 +328,16 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
                   >
                     Cancel
                   </button>
-                  <button
-                    onClick={handleSave}
-                    disabled={loading}
-                    className='inline-flex items-center justify-center gap-2 min-w-[80px] sm:min-w-[120px] md:min-w-[160px] px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-[var(--jarvis-primary-hover)] hover:bg-[var(--jarvis-primary-hover)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
-                  >
-                    {loading && <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-white' />}
-                    {isEditMode ? 'Save Changes' : 'Register Agent'}
-                  </button>
+                  {!isReadOnly && (
+                    <button
+                      onClick={handleSave}
+                      disabled={loading}
+                      className='inline-flex items-center justify-center gap-2 min-w-[80px] sm:min-w-[120px] md:min-w-[160px] px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-[var(--jarvis-primary-hover)] hover:bg-[var(--jarvis-primary-hover)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
+                    >
+                      {loading && <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-white' />}
+                      {isEditMode ? 'Save Changes' : 'Register Agent'}
+                    </button>
+                  )}
                 </>
               )}
             </div>
