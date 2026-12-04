@@ -13,7 +13,6 @@ import agentcoreIcon from '@/assets/agentcore.svg';
 import azureAiIcon from '@/assets/azureai-color.svg';
 import AgentConnectionModal from '@/components/AgentConnectionModal';
 import IconButton from '@/components/IconButton';
-import { FEDERATED_TAG } from '@/constants/tags';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
@@ -75,15 +74,11 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
   const [showSkills, setShowSkills] = useState(false);
   const [showConnectionInstructions, setShowConnectionInstructions] = useState(false);
   const canEdit = !!agent.permissions?.EDIT;
+  const isFederated = !!agent.federation;
   const agentTitle = agent.card?.name || agent.config?.title || agent.name;
 
   const numSkills = 'numSkills' in agent ? agent.numSkills : agent.skills?.length || 0;
   const hasSkillsDetails = 'skills' in agent && Array.isArray(agent.skills) && agent.skills.length > 0;
-
-  const hasAgentCoreTags =
-    agent.tags?.includes(FEDERATED_TAG) && agent.tags?.includes('aws') && agent.tags?.includes('agentcore');
-  const hasAzureFoundryTags =
-    agent.tags?.includes(FEDERATED_TAG) && agent.tags?.includes('azure') && agent.tags?.includes('foundry');
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -167,7 +162,7 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
             </div>
 
             <div className='flex gap-1'>
-              {agent.permissions?.EDIT && (
+              {canEdit && !isFederated && (
                 <IconButton
                   ariaLabel='Edit agent'
                   tooltip='Edit'
@@ -298,9 +293,9 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
               {/* Refresh Button */}
               <IconButton
                 ariaLabel='Refresh agent skills'
-                tooltip={canEdit ? 'Refresh' : 'No edit permission'}
+                tooltip={isFederated ? 'Managed by its federation' : canEdit ? 'Refresh' : 'No edit permission'}
                 onClick={handleRefreshAgent}
-                disabled={!canEdit || loadingRefresh}
+                disabled={isFederated || !canEdit || loadingRefresh}
                 size='card'
                 className='text-[var(--jarvis-icon)] transition-all duration-200 hover:bg-[var(--jarvis-primary-soft)] hover:text-[var(--jarvis-icon-hover)]'
               >
@@ -341,7 +336,7 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
         </div>
 
         {/* Federation Provider Icon - Fixed position */}
-        {hasAgentCoreTags && (
+        {agent.federation?.providerType === 'aws_agentcore' && (
           <img
             src={agentcoreIcon}
             alt='AWS AgentCore'
@@ -349,7 +344,7 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
             title='AWS AgentCore'
           />
         )}
-        {hasAzureFoundryTags && (
+        {agent.federation?.providerType === 'azure_ai_foundry' && (
           <div className='absolute bottom-14 right-3 flex h-6 w-6 items-center justify-center rounded-md bg-[var(--jarvis-info-soft)] p-1 shadow-sm'>
             <img
               src={azureAiIcon}

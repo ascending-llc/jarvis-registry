@@ -16,6 +16,7 @@ from registry.api.v1.a2a.agent_routes import (
     sync_wellknown,
     update_agent,
 )
+from registry.auth.dependencies import get_current_user
 from registry.schemas.a2a_agent_api_schemas import (
     AgentCreateRequest,
     AgentUpdateRequest,
@@ -100,6 +101,8 @@ def _build_agent(agent_id: PydanticObjectId | None = None):
             enabled=True,
         ),
         tags=["test"],
+        federationRefId=None,
+        federationMetadata=None,
         author=PydanticObjectId(),
         createdAt=now,
         updatedAt=now,
@@ -119,6 +122,31 @@ def sample_user_context():
         "username": "testuser",
         "scopes": ["mcp-registry-admin"],
     }
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_get_agents_exposes_federation(test_client, sample_user_context, imported):
+    agent = _build_agent()
+    expected = None
+    if imported:
+        agent.federationRefId = PydanticObjectId()
+        agent.federationMetadata = make_azure_foundry_metadata()
+        expected = {"id": str(agent.federationRefId), "providerType": "azure_ai_foundry"}
+
+    test_client.app.dependency_overrides[get_current_user] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.acl_service.get_accessible_resource_ids = AsyncMock(return_value=[str(agent.id)])
+    container.acl_service.get_user_permissions_for_resource = AsyncMock(return_value=RoleBits.OWNER)
+    container.acl_service.check_user_permission = AsyncMock(return_value=RoleBits.OWNER)
+    container.a2a_agent_service = AsyncMock()
+    container.a2a_agent_service.list_agents.return_value = [agent], 1
+    container.a2a_agent_service.get_agent_by_id.return_value = agent
+
+    listing = test_client.get("/api/v1/agents")
+    detail = test_client.get(f"/api/v1/agents/{agent.id}")
+
+    assert listing.status_code == detail.status_code == 200
+    assert listing.json()["agents"][0]["federation"] == detail.json()["federation"] == expected
 
 
 @pytest.mark.asyncio

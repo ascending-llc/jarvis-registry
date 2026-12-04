@@ -56,6 +56,37 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+describe('ServerCard federation ownership', () => {
+  test('an imported server hides edit and keeps refresh, toggle and tools available', async () => {
+    mocks.refreshServer.mockResolvedValue({ numTools: 2 });
+    mocks.toggleServerStatus.mockResolvedValue({});
+    render(
+      <ServerCard server={{ ...server, numTools: 2, federation: { id: 'fed-1', providerType: 'aws_agentcore' } }} />,
+    );
+
+    expect(screen.getByRole('img', { name: 'AWS AgentCore' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Edit server' })).toBeNull();
+    expect(screen.getByRole('button', { name: /Tools/ }).hasAttribute('disabled')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh health status' }));
+    await waitFor(() =>
+      expect(mocks.handleServerUpdate).toHaveBeenCalledWith(server.id, expect.objectContaining({ numTools: 2 })),
+    );
+    fireEvent.click(screen.getByRole('checkbox'));
+    await waitFor(() => expect(mocks.handleServerUpdate).toHaveBeenCalledWith(server.id, { enabled: true }));
+  });
+
+  test('editable tags do not determine ownership, including when the provider is unknown', () => {
+    const tagged = { ...server, tags: ['federated', 'aws', 'agentcore'] };
+    const { rerender } = render(<ServerCard server={{ ...tagged, federation: null }} />);
+    expect(screen.queryByRole('img', { name: 'AWS AgentCore' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Edit server' }).hasAttribute('disabled')).toBe(false);
+
+    rerender(<ServerCard server={{ ...tagged, federation: { id: 'fed-1', providerType: null } }} />);
+    expect(screen.queryByRole('img', { name: 'AWS AgentCore' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Edit server' })).toBeNull();
+  });
+});
+
 describe('ServerCard oauth_required handling', () => {
   test('enable rejected with oauth_required shows an info toast and opens the authorization modal', async () => {
     mocks.toggleServerStatus.mockRejectedValue(oauthRequiredRejection);

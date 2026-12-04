@@ -25,6 +25,12 @@ The `config` object contains user-provided metadata:
 - `url`: User-configured agent endpoint URL
 - `type`: Transport type (jsonrpc, grpc, http_json)
 
+### Federation Field
+
+Agent list items and details include `federation`. It is `null` for an agent registered directly with the Registry. For an imported agent it identifies the owning federation, for example `{"id":"507f1f77bcf86cd799439013","providerType":"azure_ai_foundry"}`. The provider type can be `aws_agentcore` or `azure_ai_foundry`. Older records may have a null `id` or `providerType`. The presence of the object still identifies a managed agent.
+
+Federation sync manages the configuration of imported agents. Direct updates, deletion, capability refresh and well-known card sync return `409 federated_resource_read_only`. Enable, disable and sharing follow the resource's usual permissions.
+
 ### Enabled State
 - Top-level response field `enabled` reports whether the agent is available for proxy/workflow execution.
 - The persisted source of truth is `A2AAgent.config.enabled`.
@@ -74,6 +80,7 @@ The `wellKnown` object contains sync status only (no URL):
       "version": "1.0.0",
       "protocolVersion": "1.0",
       "tags": ["code", "review"],
+      "federation": null,
       "numSkills": 2,
       "skills": [
         {
@@ -194,6 +201,7 @@ The `wellKnown` object contains sync status only (no URL):
     "url": "https://ailabs.com"
   },
   "tags": ["code", "review"],
+  "federation": null,
   "enabled": true,
   "config": {
     "title": "Code Review Agent",

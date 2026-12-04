@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import AgentIcon from '@/assets/AgentIcon';
 import CalendarIcon from '@/assets/CalendarIcon';
+import FederationNotice from '@/components/FederationNotice';
 import ShareModal from '@/components/ShareModal';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
@@ -43,21 +44,25 @@ const getStatusStyle = (status?: string) =>
   };
 
 const AgentRegistryOrEdit: React.FC = () => {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const id = searchParams.get('id');
+  return <AgentForm key={id} id={id} viewRequested={searchParams.get('isReadOnly') === 'true'} />;
+};
+
+function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: boolean }) {
+  const navigate = useNavigate();
   const { showToast } = useGlobal();
   const { refreshAgentData, handleAgentUpdate } = useServer();
 
   const [loading, setLoading] = useState(false);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(!!id);
   const [shareOpen, setShareOpen] = useState(false);
   const [agentDetail, setAgentDetail] = useState<Agent | null>(null);
   const [formData, setFormData] = useState<AgentConfig>(INIT_DATA);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
-  const isReadOnly = searchParams.get('isReadOnly') === 'true';
+  const isReadOnly = viewRequested || (isEditMode && (!agentDetail || !!agentDetail.federation));
 
   const goBack = useCallback(() => {
     navigate(-1);
@@ -65,7 +70,6 @@ const AgentRegistryOrEdit: React.FC = () => {
 
   const getDetail = useCallback(async () => {
     if (!id) return;
-    setLoadingDetail(true);
     try {
       const result = await SERVICES.AGENT.getAgentDetail(id);
       const data: AgentConfig = {
@@ -78,12 +82,12 @@ const AgentRegistryOrEdit: React.FC = () => {
       };
       setAgentDetail(result);
       setFormData(data);
-    } catch (_error) {
-      showToast('Failed to fetch agent details', 'error');
+    } catch {
+      setAgentDetail(null);
     } finally {
       setLoadingDetail(false);
     }
-  }, [id, showToast]);
+  }, [id]);
 
   useEffect(() => {
     if (id) getDetail();
@@ -220,7 +224,7 @@ const AgentRegistryOrEdit: React.FC = () => {
                 {isReadOnly &&
                   agentDetail &&
                   (() => {
-                    const { pill, dot, label } = getStatusStyle('active');
+                    const { pill, dot, label } = getStatusStyle(agentDetail.enabled ? 'active' : 'inactive');
                     return (
                       <span
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium ${pill}`}
@@ -231,7 +235,11 @@ const AgentRegistryOrEdit: React.FC = () => {
                     );
                   })()}
               </div>
-              <p className='text-base text-[var(--jarvis-muted)] mt-0.5'>Configure an Agent</p>
+              {agentDetail?.federation ? (
+                <FederationNotice federation={agentDetail.federation} />
+              ) : (
+                <p className='text-base text-[var(--jarvis-muted)] mt-0.5'>Configure an Agent</p>
+              )}
             </div>
           </div>
           {/* Content */}
@@ -240,6 +248,8 @@ const AgentRegistryOrEdit: React.FC = () => {
               <div className='flex-1 flex items-center justify-center min-h-[200px]'>
                 <div className='animate-spin rounded-full h-8 w-8 border-b-2 border-[var(--jarvis-primary)]'></div>
               </div>
+            ) : isEditMode && !agentDetail ? (
+              <p role='alert'>Failed to fetch agent details</p>
             ) : (
               <div className='space-y-8'>
                 {isEditMode && agentDetail && (
@@ -271,6 +281,7 @@ const AgentRegistryOrEdit: React.FC = () => {
             <div className='flex items-center gap-3'>
               {isEditMode && !isReadOnly && (
                 <button
+                  aria-label='Delete agent'
                   onClick={handleDelete}
                   disabled={loading}
                   className='inline-flex items-center px-4 py-2 border border-[color:var(--jarvis-border)] rounded-md shadow-sm text-sm font-medium text-[var(--jarvis-danger-text)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-danger-soft)] hover:bg-[var(--jarvis-danger-soft)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-danger)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
@@ -280,6 +291,7 @@ const AgentRegistryOrEdit: React.FC = () => {
               )}
               {isEditMode && !!id && agentDetail?.permissions?.SHARE && (
                 <button
+                  aria-label='Share agent'
                   onClick={() => setShareOpen(true)}
                   disabled={loading || loadingDetail}
                   className='inline-flex items-center px-4 py-2 border border-[color:var(--jarvis-border)] rounded-md shadow-sm text-sm font-medium text-[var(--jarvis-primary)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-primary-soft)] hover:bg-[var(--jarvis-primary-soft)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
@@ -322,6 +334,6 @@ const AgentRegistryOrEdit: React.FC = () => {
       </div>
     </>
   );
-};
+}
 
 export default AgentRegistryOrEdit;

@@ -17,6 +17,7 @@ from registry_pkgs.models.mcp_resource_capture import resource_capture_revision
 from ..core.mcp_config import MCPTransport
 from ..schemas.acl_schema import ResourcePermissions
 from ..schemas.case_conversion import APIBaseModel
+from ..schemas.federation_ref_schema import FederationRefOutput, build_federation_ref
 from ..utils.crypto_utils import decrypt_auth_fields
 from ..utils.schema_converter import convert_dict_keys_to_camel
 
@@ -184,6 +185,9 @@ class ServerListItemResponse(APIBaseModel):
     author: str | None = Field(None, description="Author user ID")
     path: str | None = Field(None, description="API path for this server")
     tags: list[str] = Field(default_factory=list)
+    federation: FederationRefOutput | None = Field(
+        None, description="Owning federation, if this server was imported by one"
+    )
     numTools: int = Field(0, description="Number of tools")
     numStars: int = Field(0, description="Star count")
     enabled: bool = Field(default=True, description="Whether the server is enabled")
@@ -251,6 +255,9 @@ class ServerDetailResponse(APIBaseModel):
     author: str | None = Field(None, description="Author user ID")
     path: str | None = Field(None, description="API path for this server")
     tags: list[str] = Field(default_factory=list)
+    federation: FederationRefOutput | None = Field(
+        None, description="Owning federation, if this server was imported by one"
+    )
     numTools: int = Field(0, description="Number of tools")
     numStars: int = Field(0, description="Star count")
     enabled: bool = Field(default=True, description="Whether the server is enabled")
@@ -430,6 +437,7 @@ def convert_to_list_item(
         author=author_id,
         path=server.path,
         tags=server.tags,
+        federation=build_federation_ref(server),
         numTools=num_tools,
         numStars=server.numStars,
         enabled=config.get("enabled", True),
@@ -493,6 +501,7 @@ def convert_to_detail(
         author=author_id,
         path=server.path,
         tags=server.tags,
+        federation=build_federation_ref(server),
         numTools=num_tools,
         numStars=server.numStars,
         enabled=config.get("enabled", True),

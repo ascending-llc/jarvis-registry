@@ -356,6 +356,10 @@ All server endpoints return a **flattened response structure** for frontend conv
 
 #### Server Management Endpoints
 
+Server list items and details include `federation`. It is `null` for a server registered directly with the Registry. An imported server carries an object such as `{"id":"507f1f77bcf86cd799439013","providerType":"aws_agentcore"}`. Older records may have a null `id` or `providerType`. The presence of the object still identifies a managed server.
+
+Federation sync manages the configuration of imported servers. Direct updates and deletion return `409 federated_resource_read_only`. Capability refresh, enable, disable, per-tool settings and sharing follow the resource's usual permissions.
+
 **1. List Servers**
 ```http
 GET /api/v1/servers?query={search_term}&scope={scope}&page={page}&per_page={per_page}
@@ -397,6 +401,7 @@ Response 200:
       "scope": "shared_app",
       "path": "/mcp/github",
       "tags": ["github", "version-control", "collaboration", "development"],
+      "federation": null,
       "numTools": 4,
       "numStars": 1250,
       "initDuration": 49,
@@ -423,6 +428,7 @@ Response 200:
       "author": "507f1f77bcf86cd799439011",
       "path": "/mcp/tavilysearchv1",
       "tags": ["search", "web", "tavily"],
+      "federation": null,
       "numTools": 4,
       "numStars": 890,
       "enabled": true,
@@ -526,6 +532,7 @@ Response 200:
   "author": "507f1f77bcf86cd799439011",
   "path": "/mcp/github-copilot",
   "tags": ["github", "version-control"],
+  "federation": null,
   "numTools": 4,
   "numStars": 1250,
   "enabled": true,
