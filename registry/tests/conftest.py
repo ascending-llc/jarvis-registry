@@ -341,6 +341,7 @@ def mock_telemetry_metrics(monkeypatch):
     mock_metrics_client = Mock()
     mock_metrics_client.record_counter = Mock()
     mock_metrics_client.record_histogram = Mock()
+    mock_metrics_client.record_up_down_counter = Mock()
 
     # Mock the metrics client at the source module
     monkeypatch.setattr("registry.utils.otel_metrics.metrics", mock_metrics_client)

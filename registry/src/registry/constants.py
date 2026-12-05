@@ -18,6 +18,15 @@ class ProxyOutcome(StrEnum):
     CANCELLED = "cancelled"
 
 
+class SseStreamEnd(StrEnum):
+    """Bounded ways the direct proxy's relay of an SSE response can end."""
+
+    EOF = "eof"
+    CLIENT_DISCONNECT = "client_disconnect"
+    IDLE_TIMEOUT = "idle_timeout"
+    ERROR = "error"
+
+
 MAX_RETURN_PATH_LENGTH = 2048
 OAUTH_AUTHORIZE_RETURN_URL_TOO_LONG_DETAIL = "OAuth authorize return URL is too long"
 OPENAPI_SESSION_COOKIE_SCHEME = "SessionCookie"

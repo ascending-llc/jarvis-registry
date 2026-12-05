@@ -3,10 +3,48 @@ from unittest.mock import MagicMock, patch
 import pytest
 from opentelemetry import trace
 from opentelemetry.metrics import Histogram
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 
 from registry_pkgs.core.config import TelemetryConfig
-from registry_pkgs.telemetry import get_trace_environment, setup_metrics, setup_tracing, shutdown_telemetry
+from registry_pkgs.telemetry import (
+    LATENCY_BUCKETS,
+    SSE_STREAM_BUCKETS,
+    _metric_views,
+    get_trace_environment,
+    setup_metrics,
+    setup_tracing,
+    shutdown_telemetry,
+)
+
+
+@pytest.mark.unit
+@pytest.mark.telemetry
+def test_metric_views_give_each_sse_histogram_its_own_buckets():
+    """Through a real provider: each SSE histogram gets the buckets meant for it, from one view only."""
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader], views=_metric_views())
+    meter = provider.get_meter("sse-test")
+
+    try:
+        meter.create_histogram("mcp_proxy_sse_stream_seconds", unit="s").record(45.0)
+        meter.create_histogram("mcp_proxy_sse_first_byte_duration_seconds", unit="s").record(0.5)
+
+        metrics = [
+            metric
+            for resource_metrics in reader.get_metrics_data().resource_metrics
+            for scope_metrics in resource_metrics.scope_metrics
+            for metric in scope_metrics.metrics
+        ]
+        assert [metric.name for metric in metrics] == [
+            "mcp_proxy_sse_stream_seconds",
+            "mcp_proxy_sse_first_byte_duration_seconds",
+        ]
+        assert metrics[0].data.data_points[0].explicit_bounds == tuple(SSE_STREAM_BUCKETS)
+        assert metrics[1].data.data_points[0].explicit_bounds == tuple(LATENCY_BUCKETS)
+    finally:
+        provider.shutdown()
 
 
 @pytest.mark.unit
@@ -135,6 +173,17 @@ class TestTelemetrySetup:
         views = mock_otel_deps["meter_provider"].call_args.kwargs["views"]
         workflow_view = views[0]
         assert workflow_view._instrument_type is Histogram
+
+    def test_setup_metrics_gives_the_provider_the_metric_views(self, mock_otel_deps):
+        setup_metrics("test-service", TelemetryConfig())
+
+        views = mock_otel_deps["meter_provider"].call_args.kwargs["views"]
+        assert views[1]._instrument_type is Histogram
+        assert [view._instrument_name for view in views] == [
+            "workflow_*",
+            "mcp_proxy_sse_stream_seconds",
+            "*duration*",
+        ]
 
     def test_setup_prometheus_enabled(self, mock_otel_deps):
         """Test that Prometheus reader is added when env var is set."""
