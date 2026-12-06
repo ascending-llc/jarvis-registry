@@ -31,7 +31,7 @@ The serious options divide into three tiers: hyperscaler-native, network-edge, a
 | Composio | Independent (integration-led) | 500+ pre-built SaaS integrations exposed as MCP. Strong on breadth; weaker on RBAC and compliance audit trails than governance-first options [5]. |
 | Bifrost | Independent (performance-led) | Go-based; published 11-microsecond overhead at 5,000 req/s. Dual role as LLM gateway and MCP gateway in a single binary [6]. |
 | Zuplo | Independent (TypeScript-first) | Edge-deployed across 300+ PoPs; combines API gateway, AI gateway, and MCP support. Programmable in TypeScript [7]. |
-| Red Hat MCP Gateway, Lunar.dev, Portkey, MintMCP | Independent | Smaller but active. Portkey and Lunar.dev publish the most detailed policy-as-code documentation of the independents [8]. |
+| Red Hat MCP Gateway, Lunar.dev, Portkey, Mintive | Independent | Smaller but active. Portkey and Lunar.dev publish the most detailed policy-as-code documentation of the independents [8]. |
 
 ## What a serious gateway has
 
@@ -46,7 +46,7 @@ The serious options divide into three tiers: hyperscaler-native, network-edge, a
 
 Four questions, asked in order. Show me the policy-as-code API. The DSL or schema that expresses "this caller, calling this tool, under these conditions, against that server." Show me the published latency budget (Bifrost's 11µs overhead at 5k req/s is the current public number to beat). Show me what happens when the tool is itself another MCP server, the composition case where several independents still quietly fall over. Show me customer references running the gateway in front of more than twenty servers. Scale pain doesn't show up until that point.
 
-The category is often mis-sold. Several products marketed as "MCP gateways" in Q4 2025 were LLM proxies with MCP logging grafted on. MintMCP and Integrate.io flagged the mis-labelling in their 2026 guides <a href="#cite-5" class="cite-ref">[5]</a><a href="#cite-9" class="cite-ref">[9]</a>. The sorting test is crude and effective. If the product cannot describe per-tool policy enforcement in writing, it is a proxy. Not a gateway.
+The category is often mis-sold. Several products marketed as "MCP gateways" in Q4 2025 were LLM proxies with MCP logging grafted on. Mintive and Integrate.io flagged the mis-labelling in their 2026 guides <a href="#cite-5" class="cite-ref">[5]</a><a href="#cite-9" class="cite-ref">[9]</a>. The sorting test is crude and effective. If the product cannot describe per-tool policy enforcement in writing, it is a proxy. Not a gateway.
 
 > **Explore Agentic editorial note**: We maintain an informal tracker of roughly fifteen MCP gateway vendors. The evaluation framework we use on client work is: policy-as-code, credential brokering, per-tool observability, egress enforcement, and documented behaviour when a tool is itself a federated MCP server. A gateway that lands four of five is deployable today.
 
@@ -89,7 +89,7 @@ An emerging protocol for agents to discover and invoke other agents. Complementa
 2. **Solo.io** — MCP Authorization is a Non-Starter for Enterprise — https://www.solo.io/blog/mcp-authorization-is-a-non-starter-for-enterprise [accessed 2026-04-17] *(Analysis of why direct-to-server OAuth does not scale in regulated environments.)* { #cite-2 }
 3. **Cloudflare** — Scaling MCP adoption: our reference architecture for enterprise MCP deployments — https://blog.cloudflare.com/enterprise-mcp/ [accessed 2026-04-17] *(MCP Server Portals; Code Mode collapses many servers into two portal tools; shadow-MCP detection.)* { #cite-3 }
 4. **Kong** — Introducing Kong's Enterprise MCP Gateway for Production-Ready AI — https://konghq.com/blog/product-releases/enterprise-mcp-gateway [accessed 2026-04-17] *(Kong Enterprise MCP Gateway launch; A2A support added in v3.14 (April 2026).)* { #cite-4 }
-5. **MintMCP** — 7 top MCP gateways for enterprise AI infrastructure (2026) — https://www.mintmcp.com/blog/enterprise-ai-infrastructure-mcp [accessed 2026-04-17] *(Vendor review including Composio, Bifrost, Kong, AgentCore, Zuplo; notes the "proxy vs gateway" mis-labelling.)* { #cite-5 }
+5. **Mintive** — 7 top MCP gateways for enterprise AI infrastructure (2026) — https://mintive.com/blog/enterprise-ai-infrastructure-mcp [accessed 2026-04-17] *(Vendor review including Composio, Bifrost, Kong, AgentCore, Zuplo; notes the "proxy vs gateway" mis-labelling.)* { #cite-5 }
 6. **Maxim AI** — Best MCP Gateway in 2026: How Bifrost Cuts Token Usage by 50% — https://www.getmaxim.ai/articles/best-mcp-gateway-in-2026-how-bifrost-cuts-token-usage-by-50/ [accessed 2026-04-17] *(Bifrost benchmarks: 11µs overhead at 5,000 requests per second; dual LLM+MCP gateway.)* { #cite-6 }
 7. **Zuplo** — How to Choose the Best AI Gateway (2026 Buyer's Guide) — https://zuplo.com/learning-center/best-ai-gateway-buyers-guide [accessed 2026-04-17] *(Zuplo product + buyer's guide; edge deployment across 300+ points of presence.)* { #cite-7 }
 8. **Red Hat Developer** — Advanced authentication and authorization for MCP Gateway — https://developers.redhat.com/articles/2025/12/12/advanced-authentication-authorization-mcp-gateway [accessed 2026-04-17] *(OPA-style policy enforcement and credential-brokering patterns applied to MCP gateways.)* { #cite-8 }
