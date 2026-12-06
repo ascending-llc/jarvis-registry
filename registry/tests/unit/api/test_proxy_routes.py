@@ -44,6 +44,7 @@ from registry_pkgs.core.exceptions import (
     InternalServerException,
     UrlElicitationRequiredException,
 )
+from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models.a2a_agent import NoSupportedTransportError
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode, McpAuthMode
 from registry_pkgs.testing.federation_metadata import make_azure_foundry_metadata
@@ -2210,10 +2211,9 @@ class TestPostProxyMetrics:
         assert "changed during this call" in json.dumps(json.loads(response.body))
         assert recorded.request.call_args.args[:4] == ("github", "POST", method, ProxyOutcome.FAILURE)
 
-    async def test_header_build_failure_is_recorded_as_failure(self, recorded, monkeypatch):
-        monkeypatch.setattr(
-            proxy_routes, "build_authenticated_headers", AsyncMock(side_effect=InternalServerException("boom"))
-        )
+    @pytest.mark.parametrize("error", [InternalServerException, AgentCoreHostNotAllowedError])
+    async def test_header_build_failure_is_recorded_as_failure(self, recorded, monkeypatch, error):
+        monkeypatch.setattr(proxy_routes, "build_authenticated_headers", AsyncMock(side_effect=error("invalid config")))
 
         response = await _post(_FakeDownstream(200), _rpc("tools/call"))
 
@@ -2400,10 +2400,9 @@ class TestGetProxyMetrics:
         assert response.headers["content-type"].startswith("application/problem+json")
         assert recorded.request.call_args.args[:4] == ("github", "GET", "none", ProxyOutcome.INPUT_REQUIRED)
 
-    async def test_header_build_failure_is_recorded_as_failure(self, recorded, monkeypatch):
-        monkeypatch.setattr(
-            proxy_routes, "build_authenticated_headers", AsyncMock(side_effect=InternalServerException("boom"))
-        )
+    @pytest.mark.parametrize("error", [InternalServerException, AgentCoreHostNotAllowedError])
+    async def test_header_build_failure_is_recorded_as_failure(self, recorded, monkeypatch, error):
+        monkeypatch.setattr(proxy_routes, "build_authenticated_headers", AsyncMock(side_effect=error("invalid config")))
 
         response = await _get(_FakeDownstream(200, sse=True), _make_server(), Mock())
 

@@ -64,8 +64,8 @@ The scope system is configured entirely in `registry-pkgs/src/registry_pkgs/scop
 | Role | Description |
 |---|---|
 | `jarvis-registry-admin` | Full access including system ops |
-| `jarvis-registry-power-user` | Full CRUD + ACL sharing; no system ops |
-| `jarvis-registry-user` | CRUD on resources; no sharing |
+| `jarvis-registry-power-user` | Manage and share servers and agents, read federations |
+| `jarvis-registry-user` | Create, update and delete native servers and agents, read federations |
 | `jarvis-registry-read-only` | Read-only |
 
 Scopes are resolved from the JWT: explicit `scope` claims take precedence; otherwise IdP group membership is expanded via `group_mappings`. This prevents down-scoped tokens from being silently upgraded.

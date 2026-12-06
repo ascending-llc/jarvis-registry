@@ -14,6 +14,7 @@ from a2a.client.base_client import BaseClient
 from a2a.client.middleware import ClientCallContext
 from a2a.client.transports.jsonrpc import JsonRpcTransport
 from a2a.types import (
+    AgentCard,
     Message,
     Part,
     Role,
@@ -30,7 +31,8 @@ from opentelemetry import baggage, trace
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
 from registry_pkgs.core.config import JwtSigningConfig
-from registry_pkgs.models.a2a_agent import TRANSPORT_HTTP_JSON, TRANSPORT_JSONRPC, A2AAgent
+from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url, require_foundry_request_url
+from registry_pkgs.models.a2a_agent import TRANSPORT_HTTP_JSON, TRANSPORT_JSONRPC, A2AAgent, pin_interface_urls
 from registry_pkgs.models.federation_metadata import (
     AgentCoreA2AFederationMetadata,
     AzureFoundryFederationMetadata,
@@ -119,6 +121,17 @@ def is_agentcore_runtime(agent: A2AAgent) -> bool:
 def is_azure_foundry_runtime(agent: A2AAgent) -> bool:
     """Return True when the agent is a federated Azure AI Foundry hosted agent."""
     return isinstance(agent.federationMetadata, AzureFoundryFederationMetadata)
+
+
+def _resolve_call_card(agent: A2AAgent) -> AgentCard:
+    """Return the card to call: a federated agent is reached only at its provider endpoint."""
+    if is_agentcore_runtime(agent):
+        require_agentcore_runtime_url(str(agent.card.url))
+    elif is_azure_foundry_runtime(agent):
+        require_foundry_request_url(str(agent.card.url))
+    else:
+        return agent.card
+    return pin_interface_urls(agent.card)
 
 
 def get_agentcore_auth_mode(agent: A2AAgent) -> str:
@@ -476,6 +489,7 @@ async def call_a2a(
             f"(providerType={provider_value!r})."
         )
 
+    agent_card = _resolve_call_card(agent)
     logger.debug(
         "→ calling A2A agent %r  transport=%s  url=%s  prompt=%r",
         agent_name,
@@ -484,7 +498,6 @@ async def call_a2a(
         text[:120] if isinstance(text, str) else f"<Message parts={len(text.parts)}>",
     )
 
-    agent_card = agent.card
     configured = _PROTOCOL_MAP.get(transport_type, TransportProtocol.jsonrpc)
     # Prefer the admin-configured transport; fall back to the other standard binding
     # so the SDK can negotiate when the card advertises a different transport.

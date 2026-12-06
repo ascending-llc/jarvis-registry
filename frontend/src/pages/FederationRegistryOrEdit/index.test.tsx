@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import FederationCard from '@/components/FederationCard';
 import type { Federation } from '@/services/federation/type';
 import type { SkillSyncSourceDetail } from '@/services/skillSyncSource/type';
 
@@ -11,11 +12,13 @@ import FederationRegistryOrEdit from './index';
 const EXTERNAL_PROVIDERS_LIST_PATH = '/?tab=external';
 
 const mocks = vi.hoisted(() => ({
+  scopes: ['skills-write'],
   navigate: vi.fn(),
   showToast: vi.fn(),
   refreshFederationData: vi.fn(),
   handleFederationUpdate: vi.fn(),
   getSkillSyncSource: vi.fn(),
+  createSkillSyncSource: vi.fn(),
   updateSkillSyncSource: vi.fn(),
   syncSkillSyncSource: vi.fn(),
   getFederation: vi.fn(),
@@ -27,7 +30,7 @@ const mocks = vi.hoisted(() => ({
       detail: null,
       tone: 'info',
       isBusy: false,
-      action: 'none',
+      action: 'sync',
       actionLabel: 'Sync',
     },
     startSync: vi.fn(),
@@ -46,10 +49,15 @@ vi.mock('@/services', () => ({
     SKILL_SYNC_SOURCE: {
       getSkillSyncSource: mocks.getSkillSyncSource,
       updateSkillSyncSource: mocks.updateSkillSyncSource,
+      createSkillSyncSource: mocks.createSkillSyncSource,
       syncSkillSyncSource: mocks.syncSkillSyncSource,
     },
     FEDERATION: { getFederation: mocks.getFederation },
   },
+}));
+
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({ user: { scopes: mocks.scopes } }),
 }));
 
 vi.mock('@/contexts/GlobalContext', () => ({
@@ -111,7 +119,7 @@ const awsFederation: Federation = {
 
 const renderAt = (entry: string) =>
   render(
-    <MemoryRouter initialEntries={[entry]}>
+    <MemoryRouter initialEntries={[entry]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
       <FederationRegistryOrEdit />
     </MemoryRouter>,
   );
@@ -129,6 +137,7 @@ const expectExitToProvidersList = async () => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  mocks.scopes = ['skills-write'];
   sessionStorage.clear();
 });
 
@@ -194,6 +203,7 @@ describe('FederationRegistryOrEdit exit navigation', () => {
   });
 
   test('a non-GitHub provider goes back in history on Cancel', async () => {
+    mocks.scopes = ['federations-write'];
     mocks.getFederation.mockResolvedValue(awsFederation);
     renderAt('/federation-edit?id=fed-1');
 
@@ -202,5 +212,123 @@ describe('FederationRegistryOrEdit exit navigation', () => {
 
     expect(mocks.navigate).toHaveBeenCalledWith(-1);
     expect(mocks.navigate).not.toHaveBeenCalledWith(EXTERNAL_PROVIDERS_LIST_PATH, expect.anything());
+  });
+});
+
+describe('external provider access', () => {
+  test.each([
+    'aws_agentcore',
+    'azure_ai_foundry',
+  ] as const)('%s requires the write scope even on a direct edit link', async providerType => {
+    mocks.getFederation.mockResolvedValue({ ...awsFederation, providerType });
+    renderAt('/federation-edit?id=fed-1');
+
+    expect((await descriptionInput()).hasAttribute('disabled')).toBe(true);
+    for (const name of ['Update', 'Sync', 'Test Connection', 'Delete external provider', 'Share external provider']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+  });
+
+  test('write and share are checked independently against the matching ACL', async () => {
+    mocks.scopes = ['federations-write', 'federations-share'];
+    mocks.getFederation.mockResolvedValue({
+      ...awsFederation,
+      permissions: { VIEW: true, EDIT: false, DELETE: false, SHARE: true },
+    });
+    renderAt('/federation-edit?id=fed-1');
+
+    expect((await descriptionInput()).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Share external provider' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Delete external provider' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Sync' })).toBeNull();
+  });
+
+  test('a writer with the right ACL can update, test and delete a cloud provider', async () => {
+    mocks.scopes = ['federations-write'];
+    mocks.getFederation.mockResolvedValue(awsFederation);
+    renderAt('/federation-edit?id=fed-1');
+
+    expect((await descriptionInput()).hasAttribute('disabled')).toBe(false);
+    for (const name of ['Update', 'Test Connection', 'Delete external provider']) {
+      expect(screen.getByRole('button', { name })).toBeTruthy();
+    }
+    expect(screen.queryByRole('button', { name: 'Share external provider' })).toBeNull();
+  });
+
+  test('a skills writer sees only GitHub when returning from cloud details and can create a source', async () => {
+    mocks.getFederation.mockResolvedValue(awsFederation);
+    render(
+      <MemoryRouter
+        initialEntries={['/federation-registry?id=fed-1']}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <Link to='/federation-registry'>New provider</Link>
+        <FederationRegistryOrEdit />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByLabelText(/AWS Region/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('link', { name: 'New provider' }));
+    expect(await screen.findByRole('button', { name: /GitHub.*Sync skills/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /AWS AgentCore/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Azure AI Foundry/ })).toBeNull();
+    for (const [label, value] of [
+      [/Display Name/, 'New source'],
+      [/^Owner/, 'octocat'],
+      [/^Repo \*/, 'skills'],
+      [/GitHub App Client ID/, 'Iv1.client'],
+      [/GitHub App Client Secret/, 'example'],
+    ] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    clickButton('Register External');
+    await waitFor(() =>
+      expect(mocks.createSkillSyncSource).toHaveBeenCalledWith(
+        expect.objectContaining({ owner: 'octocat', repo: 'skills' }),
+      ),
+    );
+  });
+
+  test('the create form defaults to AWS when the user can write federations', async () => {
+    mocks.scopes = ['skills-write', 'federations-write'];
+    renderAt('/federation-registry');
+
+    expect(await screen.findByLabelText(/^Region/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Azure AI Foundry/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /GitHub.*Sync skills/ })).toBeTruthy();
+  });
+
+  test('a user without either write scope is returned to the provider list from a create link', async () => {
+    mocks.scopes = [];
+    render(
+      <MemoryRouter
+        initialEntries={['/federation-registry']}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <Routes>
+          <Route path='/federation-registry' element={<FederationRegistryOrEdit />} />
+          <Route path='/' element={<p>Provider list</p>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('Provider list')).toBeTruthy();
+  });
+
+  test('card actions follow the cloud write scope and allow skill source management', () => {
+    const cloudCard = <FederationCard externalProvider={{ backendKind: 'federation', data: awsFederation }} />;
+    const { rerender } = render(cloudCard);
+    expect(screen.queryByRole('button', { name: 'Edit external provider' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Sync external provider' })).toBeNull();
+
+    rerender(<FederationCard externalProvider={{ backendKind: 'skill-sync-source', data: githubSource }} />);
+    clickButton('Sync external provider');
+    expect(mocks.syncHook.runSyncAction).toHaveBeenCalledOnce();
+    expect(screen.getByRole('button', { name: 'Edit external provider' })).toBeTruthy();
+
+    mocks.scopes = ['federations-write'];
+    rerender(cloudCard);
+    clickButton('Sync external provider');
+    expect(mocks.syncHook.runSyncAction).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: 'Edit external provider' })).toBeTruthy();
   });
 });

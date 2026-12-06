@@ -21,6 +21,7 @@ from registry_pkgs.models.enums import FederationProviderType
 from registry_pkgs.models.federation import AzureAiFoundryProviderConfig, Federation
 
 from .azure_foundry_auth import AzureFoundryAuthService
+from .provider_endpoints import require_foundry_request_url
 
 logger = logging.getLogger(__name__)
 _TOKEN_SCOPE = "https://ai.azure.com/.default"
@@ -67,6 +68,7 @@ class AzureEntraAuth(a2a_http.Auth):
         request.headers.update(headers)
 
     async def async_auth_flow(self, request: a2a_http.Request) -> AsyncIterator[a2a_http.Request]:
+        require_foundry_request_url(str(request.url))
         headers = await self._auth_service.build_headers()
         self._apply_headers(request, headers)
         response = yield request

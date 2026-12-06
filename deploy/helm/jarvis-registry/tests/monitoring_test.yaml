@@ -56,3 +56,45 @@ tests:
         matchRegex:
           path: data["values.yaml"]
           pattern: 'storageClassName: "ebs-sc"'
+
+  - it: renders the OTel gateway Ingress ahead of /gateway rules by default
+    templates:
+      - monitoring/otel-gateway.yaml
+    set:
+      registry.monitoring.otelGateway.enabled: true
+      registry.monitoring.otelGateway.host: jarvis.example.com
+      registry.monitoring.otelGateway.albGroupName: group
+    documentSelector:
+      path: kind
+      value: Ingress
+    asserts:
+      - equal:
+          path: metadata.annotations["alb.ingress.kubernetes.io/group.order"]
+          value: "-1"
+
+  - it: renders an overridden OTel gateway group order as a string
+    templates:
+      - monitoring/otel-gateway.yaml
+    set:
+      registry.monitoring.otelGateway.enabled: true
+      registry.monitoring.otelGateway.host: jarvis.example.com
+      registry.monitoring.otelGateway.albGroupName: group
+      registry.monitoring.otelGateway.albGroupOrder: -5
+    documentSelector:
+      path: kind
+      value: Ingress
+    asserts:
+      - equal:
+          path: metadata.annotations["alb.ingress.kubernetes.io/group.order"]
+          value: "-5"
+
+  - it: renders no OTel gateway when it is disabled
+    templates:
+      - monitoring/otel-gateway.yaml
+    set:
+      registry.monitoring.otelGateway.enabled: false
+      registry.monitoring.otelGateway.host: jarvis.example.com
+      registry.monitoring.otelGateway.albGroupName: group
+    asserts:
+      - hasDocuments:
+          count: 0

@@ -322,8 +322,6 @@ class RegistryContainer:
     def a2a_agent_service(self) -> A2AAgentService:
         return A2AAgentService(
             a2a_agent_repo=self.a2a_agent_repo,
-            jwt_config=self.settings.jwt_signing_config,
-            azure_client_cache=self.azure_foundry_client_cache,
             embedding_maintenance_watcher=self.embedding_maintenance_watcher,
             background_task_tracker=self.background_task_tracker,
             lease_owner=self.lease_owner,

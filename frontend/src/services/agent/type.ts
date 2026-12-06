@@ -1,3 +1,5 @@
+import type { FederationRef } from '@/services/federation/type';
+
 export type GetAgentsListRequest = {
   query?: string;
   status?: string;
@@ -21,6 +23,7 @@ export type AgentItem = {
   version: string;
   protocolVersion: string;
   tags: string[];
+  federation?: FederationRef | null;
   numSkills: number;
   skills?: AgentSkillItem[];
   enabled: boolean;
@@ -96,6 +99,7 @@ export type Agent = {
   defaultOutputModes: string[];
   provider: AgentProvider;
   tags: string[];
+  federation?: FederationRef | null;
   enabled: boolean;
   permissions: AgentPermissionType;
   author: string;

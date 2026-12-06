@@ -1,8 +1,9 @@
 """Typed metadata for resources discovered through federation providers."""
 
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 
+from beanie import PydanticObjectId
 from pydantic import BaseModel, ConfigDict, Field
 
 from .enums import FederationProviderType
@@ -85,6 +86,18 @@ A2AFederationMetadata = Annotated[
 AgentCoreFederationMetadata = AgentCoreMcpFederationMetadata | AgentCoreA2AFederationMetadata
 
 FederationMetadata = AgentCoreMcpFederationMetadata | AgentCoreA2AFederationMetadata | AzureFoundryFederationMetadata
+
+
+class _ResourceWithFederation(Protocol):
+    @property
+    def federationRefId(self) -> PydanticObjectId | None: ...
+
+    @property
+    def federationMetadata(self) -> FederationMetadata | None: ...
+
+
+def is_federated_resource(resource: _ResourceWithFederation) -> bool:
+    return resource.federationRefId is not None or resource.federationMetadata is not None
 
 
 def extract_runtime_arn(metadata: FederationMetadata | None) -> str | None:

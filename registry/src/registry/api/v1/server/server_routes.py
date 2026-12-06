@@ -13,7 +13,7 @@ from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import status as http_status
 
-from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException
+from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException, FederatedResourceReadOnlyException
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import RoleBits
@@ -26,7 +26,12 @@ from ....core.telemetry_decorators import track_registry_operation
 from ....deps import get_acl_service, get_mcp_service, get_server_service, get_status_resolver
 from ....schemas.acl_schema import ResourcePermissions
 from ....schemas.enums import ConnectionState
-from ....schemas.errors import ErrorCode, create_error_detail, reindex_in_progress_error
+from ....schemas.errors import (
+    ErrorCode,
+    create_error_detail,
+    federated_resource_read_only_error,
+    reindex_in_progress_error,
+)
 from ....schemas.server_api_schemas import (
     PaginationMetadata,
     ServerConnectionTestRequest,
@@ -519,6 +524,8 @@ async def update_server(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except FederatedResourceReadOnlyException as exc:
+        raise federated_resource_read_only_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -590,6 +597,8 @@ async def delete_server(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except FederatedResourceReadOnlyException as exc:
+        raise federated_resource_read_only_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 

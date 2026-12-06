@@ -74,6 +74,19 @@ def test_falls_back_to_signing_audience_when_runtime_audiences_are_empty():
     assert claims["aud"] == "jarvis-services"
 
 
+@pytest.mark.parametrize(
+    "claim", ["iss", "aud", "sub", "iat", "exp", "nbf", "jti", "token_type", "client_id", "scope", "token_class"]
+)
+def test_reserved_runtime_claims_are_rejected(claim: str) -> None:
+    with pytest.raises(ValueError, match=f"reserved claims: {claim}$"):
+        mint_agentcore_runtime_jwt(
+            AgentCoreRuntimeJwtConfig(customClaims={claim: "custom"}),
+            subject="jarvis-registry",
+            signing=_signing_config(),
+            expires_in_seconds=300,
+        )
+
+
 def test_adds_normalized_client_scope_and_custom_claims():
     token = mint_agentcore_runtime_jwt(
         AgentCoreRuntimeJwtConfig(

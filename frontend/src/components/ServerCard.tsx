@@ -14,7 +14,6 @@ import { useNavigate } from 'react-router-dom';
 import agentcoreIcon from '@/assets/agentcore.svg';
 import azureAiIcon from '@/assets/azureai-color.svg';
 import IconButton from '@/components/IconButton';
-import { FEDERATED_TAG } from '@/constants/tags';
 import { useGlobal } from '@/contexts/GlobalContext';
 import type { ServerInfo } from '@/contexts/ServerContext';
 import { useServer } from '@/contexts/ServerContext';
@@ -149,11 +148,6 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
 
   // Generate MCP configuration for the server
 
-  const hasAgentCoreTags =
-    server.tags?.includes(FEDERATED_TAG) && server.tags?.includes('aws') && server.tags?.includes('agentcore');
-  const hasAzureFoundryTags =
-    server.tags?.includes(FEDERATED_TAG) && server.tags?.includes('azure') && server.tags?.includes('foundry');
-
   return (
     <>
       <div className='search-interactive-element group rounded-2xl shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all duration-300 h-full flex flex-col relative border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:border-[color:var(--jarvis-border-strong)]'>
@@ -212,7 +206,7 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
                   {getAuthStatusIcon()}
                 </IconButton>
               )}
-              {server?.permissions?.EDIT && (
+              {canEdit && !server.federation && (
                 <IconButton
                   ariaLabel='Edit server'
                   tooltip='Edit'
@@ -374,7 +368,7 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
         </div>
 
         {/* Federation Provider Icon - Fixed position */}
-        {hasAgentCoreTags && (
+        {server.federation?.providerType === 'aws_agentcore' && (
           <img
             src={agentcoreIcon}
             alt='AWS AgentCore'
@@ -382,7 +376,7 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
             title='AWS AgentCore'
           />
         )}
-        {hasAzureFoundryTags && (
+        {server.federation?.providerType === 'azure_ai_foundry' && (
           <div className='absolute bottom-16 right-3 flex h-6 w-6 items-center justify-center rounded-md bg-[var(--jarvis-info-soft)] p-1 shadow-sm'>
             <img
               src={azureAiIcon}

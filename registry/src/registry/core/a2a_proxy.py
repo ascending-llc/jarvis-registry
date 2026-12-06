@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url
 from registry_pkgs.models.federation import AgentCoreRuntimeJwtConfig
 
 _ClientCacheConfig = tuple[bool, AgentCoreRuntimeJwtConfig | None]
@@ -25,11 +26,10 @@ class AuthServerJwtAuth(a2a_http.Auth):
         self._ttl_seconds = expires_in_seconds
         self._leeway: int = 60  # Try to refresh JWT 1 min before expiration.
 
-        self._sign_jwt()
+        self._jwt: str | None = None
+        self._jwt_expires_at: datetime | None = None
 
     def _sign_jwt(self) -> None:
-        self._jwt_expires_at = datetime.now(UTC) + timedelta(seconds=(self._ttl_seconds - self._leeway))
-
         self._jwt = mint_agentcore_runtime_jwt(
             self._runtime_jwt_config,
             subject=self._subject,
@@ -37,11 +37,11 @@ class AuthServerJwtAuth(a2a_http.Auth):
             expires_in_seconds=self._ttl_seconds,
         )
 
-    def _jwt_expired(self) -> bool:
-        return datetime.now(UTC) > self._jwt_expires_at
+        self._jwt_expires_at = datetime.now(UTC) + timedelta(seconds=self._ttl_seconds - self._leeway)
 
     def auth_flow(self, request):
-        if self._jwt_expired():
+        require_agentcore_runtime_url(str(request.url))
+        if self._jwt_expires_at is None or datetime.now(UTC) >= self._jwt_expires_at:
             self._sign_jwt()
 
         request.headers["Authorization"] = f"Bearer {self._jwt}"

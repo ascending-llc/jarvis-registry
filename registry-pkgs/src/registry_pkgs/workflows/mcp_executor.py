@@ -13,6 +13,7 @@ from agno.workflow.step import StepExecutor
 
 from registry_pkgs.core.agentcore_jwt import parse_agentcore_runtime_access, sign_agentcore_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.telemetry.trace_propagation import inject_trace_context
@@ -121,6 +122,9 @@ def make_mcp_executor(
                 f"Invalid AgentCore JWT runtimeAccess configuration for MCP server {mcp_server.serverName!r}"
             )
 
+        target_url = _get_target_url(mcp_server)
+        require_agentcore_runtime_url(target_url)
+
         # Case 1: AgentCore-federated server — sign a self-issued JWT synchronously
         # inside agno's header_provider callback.
         def _header_provider() -> dict[str, str]:
@@ -137,7 +141,6 @@ def make_mcp_executor(
 
         async def executor(step_input: StepInput, session_state: dict[str, Any] | None = None) -> StepOutput:
             prompt = build_prompt(step_input)
-            target_url = _get_target_url(mcp_server)
             mcp_tools = MCPTools(
                 transport="streamable-http",
                 server_params=StreamableHTTPClientParams(url=target_url),

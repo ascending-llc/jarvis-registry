@@ -4,7 +4,7 @@ import { getBasePath } from '@/config';
 import SERVICES from '@/services';
 import type { AgentItem } from '@/services/agent/type';
 import type { ExternalProviderEntity } from '@/services/externalProvider/type';
-import type { Federation } from '@/services/federation/type';
+import type { Federation, FederationRef } from '@/services/federation/type';
 import { ServerConnection } from '@/services/mcp/type';
 import type { ModelGatewaySelection, ModelSourceListItem } from '@/services/model/type';
 import type { RequestErrorPayload } from '@/services/request';
@@ -27,6 +27,7 @@ export interface ServerInfo {
   official?: boolean;
   enabled: boolean;
   tags?: string[];
+  federation?: FederationRef | null;
   lastCheckedTime?: string;
   usersCount?: number;
   rating?: number;
@@ -364,6 +365,7 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
         official: serverInfo.isOfficial || false,
         enabled: serverInfo.enabled !== undefined ? serverInfo.enabled : false,
         tags: serverInfo.tags || [],
+        federation: serverInfo.federation,
         lastCheckedTime: serverInfo.lastConnected,
         usersCount: 0,
         rating: serverInfo.numStars || 0,
@@ -416,6 +418,7 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
         version: agentInfo.version || '',
         protocolVersion: agentInfo.protocolVersion || '',
         tags: agentInfo.tags || [],
+        federation: agentInfo.federation,
         numSkills: agentInfo.numSkills || 0,
         skills: agentInfo.skills || [],
         enabled:

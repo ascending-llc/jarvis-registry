@@ -1,5 +1,10 @@
 export type ProviderType = 'aws_agentcore' | 'azure_ai_foundry';
 
+export type FederationRef = {
+  id: string | null;
+  providerType: ProviderType | null;
+};
+
 export type FederationStatus = 'active' | 'deleting' | 'deleted';
 
 export type SyncStatus = 'idle' | 'pending' | 'syncing' | 'success' | 'partial_success' | 'failed';

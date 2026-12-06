@@ -3,8 +3,11 @@ locals {
 
   ingress_annotations = var.domain == "" ? {} : (
     local.alb_join_mode ? {
-      "alb.ingress.kubernetes.io/group.name"       = var.alb_group_name
-      "alb.ingress.kubernetes.io/group.order"      = tostring(var.alb_group_order)
+      "alb.ingress.kubernetes.io/group.name"  = var.alb_group_name
+      "alb.ingress.kubernetes.io/group.order" = tostring(var.alb_group_order)
+      # listen-ports is per-Ingress (merged across the group): without it the controller
+      # defaults this Ingress to HTTP:80, so its rules never reach the shared HTTPS listener.
+      "alb.ingress.kubernetes.io/listen-ports"     = jsonencode([{ HTTPS = 443 }])
       "alb.ingress.kubernetes.io/target-type"      = "ip"
       "alb.ingress.kubernetes.io/healthcheck-path" = "/health"
       } : merge(

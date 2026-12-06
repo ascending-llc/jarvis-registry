@@ -229,7 +229,7 @@ async def test_azure_preview_preserves_agent_when_detail_fetch_transiently_fails
     runtime_arn = "temporarily-unavailable"
     federation = _make_federation(
         FederationProviderType.AZURE_AI_FOUNDRY,
-        {"projectEndpoint": "https://example.projects.ai.azure.com"},
+        {"projectEndpoint": "https://acc.services.ai.azure.com/api/projects/p"},
     )
     existing = SimpleNamespace(
         id=PydanticObjectId(),

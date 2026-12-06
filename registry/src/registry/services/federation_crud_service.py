@@ -8,6 +8,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 
 from registry.utils.crypto_utils import encrypt_value
 from registry_pkgs.core.crypto_utils import is_encrypted
+from registry_pkgs.federation.provider_endpoints import validate_foundry_project_endpoint
 from registry_pkgs.models.enums import (
     FederationProviderType,
     FederationStateMachine,
@@ -65,6 +66,8 @@ class FederationCrudService:
 
         if provider_type == FederationProviderType.AZURE_AI_FOUNDRY:
             normalized = AzureAiFoundryProviderConfig(**raw_provider_config).model_dump(mode="json", exclude_none=True)
+            if endpoint := normalized.get("projectEndpoint"):
+                normalized["projectEndpoint"] = validate_foundry_project_endpoint(endpoint)
             secret = normalized.get("clientSecret")
             if secret and not is_encrypted(str(secret)):
                 normalized["clientSecret"] = encrypt_value(str(secret))
