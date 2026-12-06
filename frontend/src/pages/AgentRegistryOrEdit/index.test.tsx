@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { Link, MemoryRouter } from 'react-router-dom';
+import { afterEach, expect, test, vi } from 'vitest';
+import type { Agent } from '@/services/agent/type';
+import AgentRegistryOrEdit from './index';
+
+const api = vi.hoisted(() => ({
+  getAgentDetail: vi.fn(),
+  refreshAgent: vi.fn(),
+  getWellKnownAgentCards: vi.fn(),
+}));
+vi.mock('@/services', () => ({ default: { AGENT: api } }));
+vi.mock('@/contexts/ServerContext', () => ({ useServer: () => ({}) }));
+vi.mock('@/contexts/GlobalContext', () => ({ useGlobal: () => ({ showToast: vi.fn() }) }));
+vi.mock('@/components/ShareModal', () => ({
+  default: ({ resourceId }: { resourceId: string }) => <div>Sharing {resourceId}</div>,
+}));
+
+const native = {
+  id: 'native',
+  name: 'Weather',
+  path: 'weather',
+  url: 'https://weather.example.com',
+  description: 'Forecasts',
+  enabled: true,
+  tags: ['federated', 'azure', 'foundry'],
+  federation: null,
+  permissions: { VIEW: true, EDIT: true, DELETE: true, SHARE: true },
+} satisfies Partial<Agent>;
+const imported = {
+  ...native,
+  id: 'imported',
+  tags: [],
+  federation: { id: null, providerType: 'azure_ai_foundry' },
+} satisfies Partial<Agent>;
+
+function renderPage(search: string) {
+  return render(
+    <MemoryRouter
+      initialEntries={[`/agent-edit${search}`]}
+      future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+    >
+      <Link to='/agent-edit?id=imported'>Open imported agent</Link>
+      <AgentRegistryOrEdit />
+    </MemoryRouter>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+test('direct edit of a managed agent displays its owner and allows sharing only among configuration actions', async () => {
+  api.getAgentDetail.mockResolvedValue(imported);
+  const { container } = renderPage('?id=imported');
+  await screen.findByText('Managed by its Azure AI Foundry federation. Changes come from federation sync.');
+  expect(screen.getByRole('heading', { name: 'View Agent' })).toBeTruthy();
+  expect(screen.getByDisplayValue('Weather').hasAttribute('disabled')).toBe(true);
+  expect(container.querySelector('input:not(:disabled)')).toBeNull();
+  expect(screen.getByRole('button', { name: 'JSONRPC' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.queryByRole('button', { name: /Save Changes|Delete agent/ })).toBeNull();
+  const refresh = screen.getByRole('button', { name: 'Re-discover' });
+  expect(refresh.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(refresh);
+  expect(api.refreshAgent).not.toHaveBeenCalled();
+  expect(api.getWellKnownAgentCards).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Share agent' }));
+  expect(screen.getByText('Sharing imported')).toBeTruthy();
+});
+
+test.each([
+  { enabled: false, label: 'Inactive' },
+  { enabled: true, label: 'Active' },
+])('a managed agent with enabled=$enabled displays $label on direct navigation', async ({ enabled, label }) => {
+  api.getAgentDetail.mockResolvedValue({ ...imported, enabled });
+  renderPage('?id=imported');
+  expect(await screen.findByText(label)).toBeTruthy();
+});
+
+test.each([false, true])('native agent with federation tags honors the requested view mode (%s)', async readOnly => {
+  api.getAgentDetail.mockResolvedValue(native);
+  renderPage(`?id=native&isReadOnly=${readOnly}`);
+  const title = await screen.findByDisplayValue('Weather');
+  expect(title.hasAttribute('disabled')).toBe(readOnly);
+  expect(!!screen.queryByRole('button', { name: 'Save Changes' })).toBe(!readOnly);
+  expect(!!screen.queryByRole('button', { name: 'Delete agent' })).toBe(!readOnly);
+  expect(screen.queryByText(/Managed by its/)).toBeNull();
+  expect(screen.getByTitle(readOnly ? 'Discover Disabled' : 'Test URL')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Re-discover' }).hasAttribute('disabled')).toBe(false);
+});
+
+test('an older detail request cannot open writes on the current agent', async () => {
+  let resolveNative!: (detail: typeof native) => void;
+  api.getAgentDetail
+    .mockReturnValueOnce(
+      new Promise(resolve => {
+        resolveNative = resolve;
+      }),
+    )
+    .mockResolvedValueOnce(imported);
+  renderPage('?id=native');
+  expect(screen.queryByRole('button', { name: /Save Changes|Delete agent/ })).toBeNull();
+  fireEvent.click(screen.getByRole('link', { name: 'Open imported agent' }));
+  await screen.findByText(/Managed by its Azure AI Foundry federation/);
+  await act(async () => resolveNative(native));
+  expect(screen.getByRole('heading', { name: 'View Agent' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Save Changes|Delete agent/ })).toBeNull();
+});
+
+test('a pending edit keeps a neutral header and footer until the detail loads', async () => {
+  let resolveNative!: (detail: typeof native) => void;
+  api.getAgentDetail.mockReturnValueOnce(
+    new Promise(resolve => {
+      resolveNative = resolve;
+    }),
+  );
+  renderPage('?id=native');
+  expect(screen.getByRole('heading', { name: 'Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Back|Save Changes|Delete agent/ })).toBeNull();
+  await act(async () => resolveNative(native));
+  expect(screen.getByRole('heading', { name: 'Edit Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Save Changes' })).toBeTruthy();
+});
+
+test('a pending view keeps its requested heading', () => {
+  api.getAgentDetail.mockReturnValueOnce(new Promise(() => {}));
+  renderPage('?id=native&isReadOnly=true');
+  expect(screen.getByRole('heading', { name: 'View Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Back' })).toBeTruthy();
+});
+
+test('failed detail fetch shows the server error and does not expose write controls', async () => {
+  api.getAgentDetail.mockRejectedValue({ detail: 'Agent not found' });
+  renderPage('?id=native');
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Failed to fetch agent details');
+  expect(alert.textContent).toContain('Agent not found');
+  expect(screen.getByRole('heading', { name: 'Agent' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /Back|Save Changes|Delete agent|Share agent/ })).toBeNull();
+});
+
+test('registration starts with an editable form', () => {
+  renderPage('');
+  expect(screen.getByRole('button', { name: 'Register Agent' })).toBeTruthy();
+  expect(screen.getByRole('textbox', { name: /Title/ }).hasAttribute('disabled')).toBe(false);
+  expect(api.getAgentDetail).not.toHaveBeenCalled();
+});

@@ -42,9 +42,7 @@ def _server_service(tracker):
 
 
 def _agent_service(tracker):
-    return A2AAgentService(
-        a2a_agent_repo=Mock(), azure_client_cache=Mock(), background_task_tracker=tracker, lease_owner=_LEASE_OWNER
-    )
+    return A2AAgentService(a2a_agent_repo=Mock(), background_task_tracker=tracker, lease_owner=_LEASE_OWNER)
 
 
 @pytest.mark.parametrize("agent", [False, True])

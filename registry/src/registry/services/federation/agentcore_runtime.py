@@ -18,6 +18,7 @@ from registry_pkgs.models import A2AAgent, ExtendedMCPServer
 from registry_pkgs.models.a2a_agent import (
     TRANSPORT_JSONRPC,
     AgentConfig,
+    pin_interface_urls,
     preferred_transport_to_config_type,
 )
 from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig, Federation
@@ -240,7 +241,7 @@ class AgentCoreRuntimeInvoker:
             wellKnown=agent.wellKnown.model_dump(mode="json") if agent.wellKnown else None,
         )
 
-        agent.card = refreshed.card
+        agent.card = pin_interface_urls(refreshed.card)
         if agent.config:
             if is_agentcore_runtime(agent):
                 agent.config.type = TRANSPORT_JSONRPC
@@ -448,7 +449,8 @@ class AgentCoreRuntimeInvoker:
                 assume_role_arn=assume_role_arn,
             )
 
-        headers, httpx_auth = await self._build_runtime_http_auth(
+        headers, httpx_auth = await self.auth_service.build_runtime_http_auth(
+            target_url=card_url,
             runtime_access=runtime_access,
             metadata=metadata,
             runtime_detail=runtime_detail,
@@ -475,7 +477,8 @@ class AgentCoreRuntimeInvoker:
         runtime_detail: dict[str, Any] | None = None,
         assume_role_arn: str | None = None,
     ) -> MCPServerData:
-        headers, httpx_auth = await self._build_runtime_http_auth(
+        headers, httpx_auth = await self.auth_service.build_runtime_http_auth(
+            target_url=runtime_url,
             runtime_access=runtime_access,
             metadata=metadata,
             runtime_detail=runtime_detail,
@@ -1113,29 +1116,6 @@ class AgentCoreRuntimeInvoker:
         if hasattr(metadata, "enrichedAt"):
             metadata.enrichedAt = datetime.now(UTC)
         metadata.enrichmentError = error_message
-
-    async def _build_runtime_http_auth(
-        self,
-        *,
-        runtime_access: AgentCoreRuntimeAccessConfig | dict[str, Any] | None = None,
-        metadata: dict[str, Any],
-        region: str,
-        runtime_detail: dict[str, Any] | None = None,
-        assume_role_arn: str | None = None,
-    ) -> tuple[dict[str, str], httpx2.Auth | None]:
-        """
-        Delegate runtime data-plane auth selection to the shared auth service.
-
-        Keeping the branching outside the HTTP transport code makes MCP/A2A
-        runtime callers share the same IAM-vs-JWT validation rules and httpx2 auth implementation.
-        """
-        return await self.auth_service.build_runtime_http_auth(
-            runtime_access=runtime_access,
-            metadata=metadata,
-            runtime_detail=runtime_detail,
-            region=region,
-            assume_role_arn=assume_role_arn,
-        )
 
     @staticmethod
     def _extract_server_runtime_access(

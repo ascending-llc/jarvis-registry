@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { HiBolt, HiCheckCircle } from 'react-icons/hi2';
 
 import FormFields from '@/components/FormFields';
-import { FEDERATED_TAG } from '@/constants/tags';
 import { useGlobal } from '@/contexts/GlobalContext';
 import SERVICES from '@/services';
 import type { Agent, GetWellKnownAgentCardsResponse } from '@/services/agent/type';
@@ -130,7 +129,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
   };
 
   useEffect(() => {
-    if (agentDetail && !agentDetail.tags?.includes(FEDERATED_TAG) && !isSameUrl && formData.url) {
+    if (agentDetail && !agentDetail.federation && !isSameUrl && formData.url) {
       handleTestUrl(true);
     }
   }, [agentDetail, isSameUrl, formData.url]);
@@ -163,7 +162,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
             }}
             helperText='The base URL where your agent is running.'
             suffix={
-              agentDetail?.tags?.includes(FEDERATED_TAG) ? undefined : (
+              agentDetail?.federation ? undefined : (
                 <button
                   type='button'
                   onClick={() => handleTestUrl()}
@@ -276,7 +275,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
                   handleTestUrl();
                 }
               }}
-              disabled={isManualLoading}
+              disabled={isManualLoading || !!agentDetail?.federation}
               className='ml-auto text-xs text-[var(--jarvis-primary)] hover:text-[var(--jarvis-primary-text-hover)] hover:text-[var(--jarvis-primary-text-hover)] cursor-pointer disabled:opacity-50 flex items-center gap-1'
             >
               {isManualLoading ? 'Discovering...' : 'Re-discover'}

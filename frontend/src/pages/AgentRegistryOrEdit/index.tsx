@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import AgentIcon from '@/assets/AgentIcon';
 import CalendarIcon from '@/assets/CalendarIcon';
+import FederationNotice from '@/components/FederationNotice';
 import ShareModal from '@/components/ShareModal';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
@@ -43,21 +44,28 @@ const getStatusStyle = (status?: string) =>
   };
 
 const AgentRegistryOrEdit: React.FC = () => {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const id = searchParams.get('id');
+  return <AgentForm key={id} id={id} viewRequested={searchParams.get('isReadOnly') === 'true'} />;
+};
+
+function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: boolean }) {
+  const navigate = useNavigate();
   const { showToast } = useGlobal();
   const { refreshAgentData, handleAgentUpdate } = useServer();
 
   const [loading, setLoading] = useState(false);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(!!id);
   const [shareOpen, setShareOpen] = useState(false);
   const [agentDetail, setAgentDetail] = useState<Agent | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<AgentConfig>(INIT_DATA);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
-  const isReadOnly = searchParams.get('isReadOnly') === 'true';
+  const isReadOnly = viewRequested || (isEditMode && (!agentDetail || !!agentDetail.federation));
+  // Until the detail loads, edit vs. view is unknown: writes stay gated by isReadOnly, but the header and footer stay neutral.
+  const isModeUnknown = isEditMode && !agentDetail && !viewRequested;
 
   const goBack = useCallback(() => {
     navigate(-1);
@@ -65,7 +73,6 @@ const AgentRegistryOrEdit: React.FC = () => {
 
   const getDetail = useCallback(async () => {
     if (!id) return;
-    setLoadingDetail(true);
     try {
       const result = await SERVICES.AGENT.getAgentDetail(id);
       const data: AgentConfig = {
@@ -78,12 +85,13 @@ const AgentRegistryOrEdit: React.FC = () => {
       };
       setAgentDetail(result);
       setFormData(data);
-    } catch (_error) {
-      showToast('Failed to fetch agent details', 'error');
+    } catch (error: unknown) {
+      setAgentDetail(null);
+      setDetailError(getErrorMessage(error, ''));
     } finally {
       setLoadingDetail(false);
     }
-  }, [id, showToast]);
+  }, [id]);
 
   useEffect(() => {
     if (id) getDetail();
@@ -215,12 +223,12 @@ const AgentRegistryOrEdit: React.FC = () => {
             <div className='flex-1'>
               <div className='flex items-center gap-3'>
                 <h1 className='text-2xl font-bold text-[var(--jarvis-text-strong)] m-0'>
-                  {isReadOnly ? 'View Agent' : isEditMode ? 'Edit Agent' : 'Register Agent'}
+                  {isModeUnknown ? 'Agent' : isReadOnly ? 'View Agent' : isEditMode ? 'Edit Agent' : 'Register Agent'}
                 </h1>
                 {isReadOnly &&
                   agentDetail &&
                   (() => {
-                    const { pill, dot, label } = getStatusStyle('active');
+                    const { pill, dot, label } = getStatusStyle(agentDetail.enabled ? 'active' : 'inactive');
                     return (
                       <span
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium ${pill}`}
@@ -231,7 +239,11 @@ const AgentRegistryOrEdit: React.FC = () => {
                     );
                   })()}
               </div>
-              <p className='text-base text-[var(--jarvis-muted)] mt-0.5'>Configure an Agent</p>
+              {agentDetail?.federation ? (
+                <FederationNotice federation={agentDetail.federation} />
+              ) : (
+                <p className='text-base text-[var(--jarvis-muted)] mt-0.5'>Configure an Agent</p>
+              )}
             </div>
           </div>
           {/* Content */}
@@ -239,6 +251,14 @@ const AgentRegistryOrEdit: React.FC = () => {
             {loadingDetail ? (
               <div className='flex-1 flex items-center justify-center min-h-[200px]'>
                 <div className='animate-spin rounded-full h-8 w-8 border-b-2 border-[var(--jarvis-primary)]'></div>
+              </div>
+            ) : isEditMode && !agentDetail ? (
+              <div
+                role='alert'
+                className='rounded-lg border border-[var(--jarvis-danger)]/30 bg-[var(--jarvis-danger-soft)] px-4 py-3 text-sm text-[var(--jarvis-danger-text)]'
+              >
+                <p className='font-medium'>Failed to fetch agent details</p>
+                {detailError && <p className='mt-1 break-words'>{detailError}</p>}
               </div>
             ) : (
               <div className='space-y-8'>
@@ -271,6 +291,7 @@ const AgentRegistryOrEdit: React.FC = () => {
             <div className='flex items-center gap-3'>
               {isEditMode && !isReadOnly && (
                 <button
+                  aria-label='Delete agent'
                   onClick={handleDelete}
                   disabled={loading}
                   className='inline-flex items-center px-4 py-2 border border-[color:var(--jarvis-border)] rounded-md shadow-sm text-sm font-medium text-[var(--jarvis-danger-text)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-danger-soft)] hover:bg-[var(--jarvis-danger-soft)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-danger)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
@@ -280,6 +301,7 @@ const AgentRegistryOrEdit: React.FC = () => {
               )}
               {isEditMode && !!id && agentDetail?.permissions?.SHARE && (
                 <button
+                  aria-label='Share agent'
                   onClick={() => setShareOpen(true)}
                   disabled={loading || loadingDetail}
                   className='inline-flex items-center px-4 py-2 border border-[color:var(--jarvis-border)] rounded-md shadow-sm text-sm font-medium text-[var(--jarvis-primary)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-primary-soft)] hover:bg-[var(--jarvis-primary-soft)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
@@ -289,7 +311,7 @@ const AgentRegistryOrEdit: React.FC = () => {
               )}
             </div>
             <div className='flex gap-3'>
-              {isReadOnly ? (
+              {isReadOnly && !isModeUnknown ? (
                 <button
                   onClick={goBack}
                   disabled={loading}
@@ -306,14 +328,16 @@ const AgentRegistryOrEdit: React.FC = () => {
                   >
                     Cancel
                   </button>
-                  <button
-                    onClick={handleSave}
-                    disabled={loading}
-                    className='inline-flex items-center justify-center gap-2 min-w-[80px] sm:min-w-[120px] md:min-w-[160px] px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-[var(--jarvis-primary-hover)] hover:bg-[var(--jarvis-primary-hover)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
-                  >
-                    {loading && <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-white' />}
-                    {isEditMode ? 'Save Changes' : 'Register Agent'}
-                  </button>
+                  {!isReadOnly && (
+                    <button
+                      onClick={handleSave}
+                      disabled={loading}
+                      className='inline-flex items-center justify-center gap-2 min-w-[80px] sm:min-w-[120px] md:min-w-[160px] px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-[var(--jarvis-primary-hover)] hover:bg-[var(--jarvis-primary-hover)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
+                    >
+                      {loading && <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-white' />}
+                      {isEditMode ? 'Save Changes' : 'Register Agent'}
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -322,6 +346,6 @@ const AgentRegistryOrEdit: React.FC = () => {
       </div>
     </>
   );
-};
+}
 
 export default AgentRegistryOrEdit;

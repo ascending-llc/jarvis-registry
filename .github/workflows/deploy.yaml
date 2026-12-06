@@ -8,7 +8,6 @@ on:
         required: true
         default: jarvis-demo
         options:
-          - jarvis
           - jarvis-demo
       region:
         description: 'AWS Region to deploy to'
@@ -25,63 +24,8 @@ permissions:
   contents: read
   packages: write
 jobs:
-  refresh_secrets:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: 3.12
-
-      - name: Install Python dependencies
-        run: |
-          pip install boto3 PyYAML
-
-      - name: Load Application Configuration
-        id: config
-        run: |
-          CONFIG=$(cat .github/workflows/config/applications.json | jq -r --arg app "${{ inputs.application }}" '.[$app]')
-          echo "eks_cluster_name=$(echo $CONFIG | jq -r '.eks_cluster_name')" >> $GITHUB_OUTPUT
-          echo "aws_deploy_role=$(echo $CONFIG | jq -r '.aws_deploy_role')" >> $GITHUB_OUTPUT
-          echo "secret_name=$(echo $CONFIG | jq -r '.secret_name')" >> $GITHUB_OUTPUT
-
-      - name: Set IAM role to assume
-        id: set-role
-        run: |
-          echo "role=${{ secrets[steps.config.outputs.aws_deploy_role] }}" >> $GITHUB_OUTPUT
-
-      - name: Assume IAM role
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ steps.set-role.outputs.role }}
-          role-session-name: deployment-role-session
-          aws-region: ${{ inputs.region }}
-
-      - name: Update kubeconfig
-        run: aws eks update-kubeconfig --name ${{ steps.config.outputs.eks_cluster_name }} --region ${{ inputs.region }}
-
-      - name: Sync registry env variables
-        env:
-          AWS_REGION: ${{ inputs.region }}
-          SECRET_NAME: ${{ steps.config.outputs.secret_name }}
-        run: |
-          echo "Generating new registry env YAML..."
-          python .github/workflows/utils/generate_k8s_registry_env.py
-
-          echo "Applying new env vars..."
-          kubectl apply -f kubernetes/registry_env_externalsecret.yaml -n ${{ inputs.application  }}
-
-          echo "Updating env vars in EKS pods..."
-          kubectl annotate es registry-env force-sync=$(date +%s) --overwrite -n ${{ inputs.application  }}
-
   build-images:
     uses: ./.github/workflows/build-images-reusable.yaml
-    needs: refresh_secrets
     with:
       tag_as_latest: ${{ github.ref == 'refs/heads/main' }}
     secrets:
@@ -90,6 +34,9 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     needs: build-images
+    # DEMO_DEPLOY_ROLE_ARN is a `demo` environment secret. The role trusts only
+    # repo:ascending-llc/jarvis-registry:environment:demo and can change only namespace jarvis-demo.
+    environment: demo
     strategy:
       fail-fast: false
       matrix:
@@ -156,6 +103,11 @@ jobs:
 
       - name: Update kubeconfig
         run: aws eks update-kubeconfig --name ${{ steps.config.outputs.eks_cluster_name }} --region ${{ inputs.region }}
+
+      # The chart's ExternalSecret extracts every key of the AWS secret, so a forced sync
+      # picks up keys added since the last refresh before the new image rolls out.
+      - name: Force-sync registry env secret
+        run: kubectl annotate externalsecret registry-env force-sync=$(date +%s) --overwrite -n ${{ inputs.application }}
 
       - name: Update image on EKS
         env:

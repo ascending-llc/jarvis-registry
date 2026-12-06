@@ -88,9 +88,9 @@ class AzureAiFoundryProviderConfig(BaseModel):
 
     projectEndpoint: str | None = Field(
         default=None,
-        description="Azure AI Foundry project endpoint used to create AIProjectClient, "
-        "form: https://{account}.services.ai.azure.com/api/projects/{project}. "
-        "Always required, regardless of auth mode.",
+        description="Azure AI Foundry project endpoint used to create AIProjectClient. "
+        "Must use the format https://{account}.services.ai.azure.com/api/projects/{project}. "
+        "Optional at creation, required for updates and sync in both auth modes.",
     )
     tenantId: str | None = Field(
         default=None,

@@ -383,6 +383,11 @@ run "alb_join_existing_emits_only_per_ingress_annotations" {
   }
 
   assert {
+    condition     = jsondecode(yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/listen-ports"]) == [{ HTTPS = 443 }]
+    error_message = "Expected listen-ports HTTPS:443 in alb_join_existing mode; without it the controller attaches the rules to HTTP:80 only."
+  }
+
+  assert {
     condition     = yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/target-type"] == "ip"
     error_message = "Expected target-type annotation in alb_join_existing mode."
   }
@@ -397,12 +402,11 @@ run "alb_join_existing_emits_only_per_ingress_annotations" {
       for forbidden in [
         "alb.ingress.kubernetes.io/scheme",
         "alb.ingress.kubernetes.io/subnets",
-        "alb.ingress.kubernetes.io/listen-ports",
         "alb.ingress.kubernetes.io/ssl-redirect",
         "alb.ingress.kubernetes.io/certificate-arn",
       ] : !contains(keys(yamldecode(helm_release.registry.values[0]).registry.ingress.annotations), forbidden)
     ])
-    error_message = "alb_join_existing = true must not emit scheme, subnets, listen-ports, ssl-redirect, or certificate-arn."
+    error_message = "alb_join_existing = true must not emit scheme, subnets, ssl-redirect, or certificate-arn."
   }
 }
 

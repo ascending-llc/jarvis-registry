@@ -1,13 +1,18 @@
+from unittest.mock import MagicMock, patch
+
+import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from registry.core.a2a_proxy import A2AProxyClientRegistry
-from registry_pkgs.core.a2a_http import AsyncClient, Request
+from registry_pkgs.core.a2a_http import AsyncClient, MockTransport, Request, Response
 from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
+from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models.federation import AgentCoreRuntimeJwtConfig
 
 _RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_RUNTIME_URL = "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/test/invocations"
 _PRIVATE_KEY = _RSA_KEY.private_bytes(
     encoding=serialization.Encoding.PEM,
     format=serialization.PrivateFormat.TraditionalOpenSSL,
@@ -36,7 +41,7 @@ def _runtime_jwt_config(
 
 
 def _signed_claims(client: AsyncClient) -> dict:
-    request = Request("POST", "https://agent.example.com")
+    request = Request("POST", _RUNTIME_URL)
     authed_request = next(client.auth.auth_flow(request))
     token = authed_request.headers["Authorization"].split(" ", 1)[1]
     return decode_jwt_unverified(token)
@@ -44,6 +49,50 @@ def _signed_claims(client: AsyncClient) -> dict:
 
 async def _close_registry(registry: A2AProxyClientRegistry) -> None:
     await registry.close()
+
+
+async def test_agentcore_auth_checks_each_target_and_only_signs_on_demand():
+    registry = A2AProxyClientRegistry(jwt_signing_config=_jwt_signing_config(), jwt_subject="jarvis-registry")
+    other_url = "https://other.example.com/runtime"
+    send = MagicMock(return_value=Response(200))
+    try:
+        with patch("registry.core.a2a_proxy.mint_agentcore_runtime_jwt", return_value="runtime-token") as sign:
+            auth = registry.get("agent-one", agentcore_jwt=True).auth
+            async with AsyncClient(auth=auth, transport=MockTransport(send)) as client:
+                with pytest.raises(AgentCoreHostNotAllowedError, match="other.example.com"):
+                    await client.get(other_url)
+                sign.assert_not_called()
+                send.assert_not_called()
+
+                await client.get(_RUNTIME_URL)
+                await client.get(_RUNTIME_URL)
+                with pytest.raises(AgentCoreHostNotAllowedError):
+                    await client.get(other_url)
+                sign.assert_called_once()
+                assert send.call_count == 2
+                assert send.call_args.args[0].headers["Authorization"] == "Bearer runtime-token"
+    finally:
+        await registry.close()
+
+
+async def test_agentcore_redirect_keeps_authorization_on_provider_origin():
+    registry = A2AProxyClientRegistry(jwt_signing_config=_jwt_signing_config(), jwt_subject="jarvis-registry")
+    other_url = "https://other.example.com/runtime"
+    path = []
+
+    def respond(request):
+        path.append((str(request.url), "Authorization" in request.headers))
+        return Response(307, headers={"Location": other_url}) if len(path) == 1 else Response(200)
+
+    try:
+        cached = registry.get("agent-one", agentcore_jwt=True)
+        async with AsyncClient(
+            auth=cached.auth, follow_redirects=cached.follow_redirects, transport=MockTransport(respond)
+        ) as client:
+            await client.get(_RUNTIME_URL)
+        assert path == [(_RUNTIME_URL, True), (other_url, False)]
+    finally:
+        await registry.close()
 
 
 async def test_get_with_unchanged_config_reuses_cached_client_and_auth():

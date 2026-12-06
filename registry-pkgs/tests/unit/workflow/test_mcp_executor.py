@@ -12,6 +12,7 @@ from opentelemetry.sdk.trace import TracerProvider
 
 from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
+from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.telemetry.trace_propagation import (
     BAGGAGE_KEY_ATTEMPT,
@@ -22,6 +23,7 @@ from registry_pkgs.workflows.mcp_executor import make_mcp_executor
 from registry_pkgs.workflows.types import WorkflowConfigError
 
 _TRACER = TracerProvider().get_tracer("test")
+_RUNTIME_URL = "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/test/invocations?qualifier=DEFAULT"
 
 
 def _attach_workflow_baggage(run_id: str = "run-1", node_id: str = "node-1", attempt: str = "2"):
@@ -48,6 +50,7 @@ def _mcp_server(name: str = "github", runtime_access: dict | None = None) -> Ext
     config = {"description": "server description", "url": f"https://{name}.example.com/mcp"}
     if runtime_access is not None:
         config["runtimeAccess"] = runtime_access
+        config["url"] = _RUNTIME_URL
     return ExtendedMCPServer.model_construct(
         id=PydanticObjectId(),
         serverName=name,
@@ -59,6 +62,17 @@ def _mcp_server(name: str = "github", runtime_access: dict | None = None) -> Ext
 @pytest.mark.unit
 class TestAgentCoreMcpExecutor:
     """Case 1: AgentCore-federated MCP server uses sync header_provider."""
+
+    def test_requires_agentcore_runtime_url(self, monkeypatch):
+        server = _mcp_server("agentcore-server", runtime_access={"mode": "jwt", "jwt": {}})
+        server.config["url"] = "https://other.example.com/mcp"
+        signer = MagicMock()
+        monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.sign_agentcore_jwt", signer)
+        with pytest.raises(AgentCoreHostNotAllowedError, match="other.example.com"):
+            make_mcp_executor(
+                server, llm=SimpleNamespace(), auth_context=None, jwt_config=_jwt_config(), mcp_headers_provider=None
+            )
+        signer.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_header_provider_returns_bearer_token(self, monkeypatch: pytest.MonkeyPatch):
@@ -92,7 +106,7 @@ class TestAgentCoreMcpExecutor:
         assert output.content == "done"
         assert captured_tools_kwargs.get("header_provider") is not None
         assert captured_tools_kwargs.get("refresh_connection") is False
-        assert captured_tools_kwargs["server_params"].url == "https://agentcore-server.example.com/mcp"
+        assert captured_tools_kwargs["server_params"].url == _RUNTIME_URL
 
         header_provider = captured_tools_kwargs["header_provider"]
         headers = header_provider()

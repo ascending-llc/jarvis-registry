@@ -2,17 +2,24 @@ import asyncio
 import json
 import uuid
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from a2a.types import AgentCard
 
 from registry.core.mcp_client import MCPServerData
 from registry.services.federation.agentcore_clients import AgentCoreClientProvider
 from registry.services.federation.agentcore_runtime import AgentCoreRuntimeInvoker, McpJsonRpcMethodError
+from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models import A2AAgent
 from registry_pkgs.models.a2a_agent import AgentConfig
-from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig
 from registry_pkgs.testing.federation_metadata import make_agentcore_a2a_metadata, make_azure_foundry_metadata
+
+_RUNTIME_URL = "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/demo/invocations"
+_JWT_METADATA = {
+    "runtimeArn": "arn:aws:bedrock-agentcore:us-east-1:account-id:runtime/demo",
+    "authorizerConfiguration": {"authorizerType": "JWT"},
+}
 
 
 def _build_invoker() -> AgentCoreRuntimeInvoker:
@@ -311,7 +318,9 @@ class TestAgentCoreRuntimeInvoker:
         monkeypatch.setattr(
             A2AAgent,
             "from_a2a_agent_card",
-            lambda **_kwargs: SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2")),
+            lambda **_kwargs: SimpleNamespace(
+                card=SimpleNamespace(name="demo-a2a", version="2", additional_interfaces=None)
+            ),
         )
 
         await invoker.enrich_a2a_agent(
@@ -356,7 +365,7 @@ class TestAgentCoreRuntimeInvoker:
 
         def _fake_from_a2a_agent_card(**kwargs):
             captured["card_data"] = kwargs["card_data"]
-            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2"))
+            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2", additional_interfaces=None))
 
         monkeypatch.setattr(A2AAgent, "from_a2a_agent_card", _fake_from_a2a_agent_card)
 
@@ -382,7 +391,7 @@ class TestAgentCoreRuntimeInvoker:
 
         def _fake_from_a2a_agent_card(**kwargs):
             captured["config"] = kwargs["config"]
-            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2"))
+            return SimpleNamespace(card=SimpleNamespace(name="demo-a2a", version="2", additional_interfaces=None))
 
         monkeypatch.setattr(A2AAgent, "from_a2a_agent_card", _fake_from_a2a_agent_card)
 
@@ -393,6 +402,50 @@ class TestAgentCoreRuntimeInvoker:
         )
 
         assert captured["config"] == agent.config
+
+    @pytest.mark.asyncio
+    async def test_enrich_a2a_agent_routes_card_interfaces_to_the_runtime_url(self, monkeypatch):
+        invoker = _build_invoker()
+        agent = _build_fake_a2a_agent(runtime_arn="arn:aws:bedrock-agentcore:us-east-1:account-id:runtime/runtime-demo")
+        runtime_url = "https://example.com"
+        monkeypatch.setattr(
+            invoker,
+            "fetch_a2a_agent_card",
+            AsyncMock(
+                return_value={
+                    "name": "demo-a2a",
+                    "description": "demo",
+                    "url": "http://127.0.0.1:9000/",
+                    "version": "2",
+                    "capabilities": {},
+                    "defaultInputModes": ["text"],
+                    "defaultOutputModes": ["text"],
+                    "skills": [],
+                    "additionalInterfaces": [
+                        {"url": "http://127.0.0.1:9000/", "transport": "JSONRPC"},
+                        {"url": "http://127.0.0.1:9000/rest", "transport": "HTTP+JSON"},
+                    ],
+                }
+            ),
+        )
+
+        monkeypatch.setattr(
+            A2AAgent,
+            "from_a2a_agent_card",
+            lambda **kwargs: SimpleNamespace(card=AgentCard.model_validate(kwargs["card_data"])),
+        )
+
+        await invoker.enrich_a2a_agent(
+            agent=agent,
+            runtime_detail=agent.federationMetadata.model_dump(mode="json"),
+            region="us-east-1",
+        )
+
+        assert str(agent.card.url) == runtime_url
+        assert [(i.url, i.transport) for i in agent.card.additional_interfaces] == [
+            (runtime_url, "JSONRPC"),
+            (runtime_url, "HTTP+JSON"),
+        ]
 
     @pytest.mark.asyncio
     async def test_enrich_a2a_agent_skips_when_runtime_arn_missing(self):
@@ -408,26 +461,31 @@ class TestAgentCoreRuntimeInvoker:
         assert agent.federationMetadata.enrichmentError == "a2a enrichment failed: missing runtime ARN"
 
     @pytest.mark.asyncio
-    async def test_fetch_mcp_runtime_capabilities_jwt_uses_http_only(self, monkeypatch):
+    async def test_fetch_mcp_runtime_capabilities_jwt_uses_http_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
         invoker = _build_invoker()
-        sdk_mock = AsyncMock()
-        http = MCPServerData(tools=[], resources=[], prompts=[], capabilities={}, error_message=None)
-        http_mock = AsyncMock(return_value=http)
-        monkeypatch.setattr(invoker, "_invoke_mcp_runtime_via_sdk", sdk_mock)
-        monkeypatch.setattr(invoker, "_fetch_mcp_runtime_capabilities_via_http_with_retry", http_mock)
-
-        result = await invoker.fetch_mcp_runtime_capabilities(
-            runtime_url="https://example.com/invocations",
-            transport_type="streamable-http",
-            runtime_access=AgentCoreRuntimeAccessConfig(mode="jwt", iam={}),
-            metadata={"authorizerConfiguration": {"customJWTAuthorizerConfiguration": {"discoveryUrl": "x"}}},
-            region="us-east-1",
-            runtime_detail=None,
+        sdk = AsyncMock()
+        fetch = AsyncMock(return_value=MCPServerData(tools=[], resources=[], prompts=[], capabilities={}))
+        monkeypatch.setattr(invoker, "_invoke_mcp_runtime_via_sdk", sdk)
+        monkeypatch.setattr(
+            "registry.services.federation.agentcore_runtime.get_tools_and_capabilities_from_server", fetch
+        )
+        monkeypatch.setattr(
+            "registry.services.federation.agentcore_runtime_auth.mint_agentcore_runtime_jwt",
+            Mock(return_value="test-token"),
         )
 
-        assert result is http
-        sdk_mock.assert_not_awaited()
-        http_mock.assert_awaited_once()
+        result = await invoker.fetch_mcp_runtime_capabilities(
+            runtime_url=_RUNTIME_URL,
+            transport_type="streamable-http",
+            metadata=_JWT_METADATA,
+            region="us-east-1",
+        )
+
+        assert result is fetch.return_value
+        sdk.assert_not_awaited()
+        fetch.assert_awaited_once()
+        assert fetch.await_args.args == (_RUNTIME_URL,)
+        assert fetch.await_args.kwargs["headers"] == {"Authorization": "Bearer test-token"}
 
     @pytest.mark.asyncio
     async def test_call_with_a2a_card_retry_retries_on_retryable_error(self, monkeypatch):
@@ -453,23 +511,51 @@ class TestAgentCoreRuntimeInvoker:
         assert calls["n"] == 2
 
     @pytest.mark.asyncio
-    async def test_build_runtime_http_auth_delegates_to_auth_service(self, monkeypatch):
-        invoker = _build_invoker()
+    async def test_fetch_a2a_agent_card_uses_runtime_jwt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        card_url = f"{_RUNTIME_URL}/.well-known/agent-card.json"
+        http = MagicMock()
+        client = http.return_value.__aenter__.return_value
+        client.get = AsyncMock(return_value=Mock())
+        client.get.return_value.json.return_value = {"name": "demo"}
+        monkeypatch.setattr("registry.services.federation.agentcore_runtime.httpx2.AsyncClient", http)
         monkeypatch.setattr(
-            invoker.auth_service,
-            "build_runtime_http_auth",
-            AsyncMock(return_value=({"Authorization": "Bearer token-123"}, None)),
+            "registry.services.federation.agentcore_runtime_auth.mint_agentcore_runtime_jwt",
+            Mock(return_value="test-token"),
         )
 
-        headers, auth = await invoker._build_runtime_http_auth(
-            runtime_access=None,
-            metadata={"authorizerConfiguration": {"customJWTAuthorizerConfiguration": {"discoveryUrl": "x"}}},
-            region="us-east-1",
-            runtime_detail=None,
+        card = await _build_invoker().fetch_a2a_agent_card(
+            card_url=card_url, metadata=_JWT_METADATA, region="us-east-1"
         )
 
-        assert headers["Authorization"] == "Bearer token-123"
-        assert auth is None
+        assert card == {"name": "demo"}
+        assert http.call_args.kwargs["headers"] == {"Authorization": "Bearer test-token"}
+        client.get.assert_awaited_once_with(card_url)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("protocol", ["a2a", "mcp"])
+    async def test_jwt_enrichment_requires_provider_host(self, monkeypatch: pytest.MonkeyPatch, protocol: str) -> None:
+        invoker = _build_invoker()
+        sign = Mock()
+        http = Mock()
+        mcp = AsyncMock()
+        monkeypatch.setattr("registry.services.federation.agentcore_runtime_auth.mint_agentcore_runtime_jwt", sign)
+        monkeypatch.setattr("registry.services.federation.agentcore_runtime.httpx2.AsyncClient", http)
+        monkeypatch.setattr(
+            "registry.services.federation.agentcore_runtime.get_tools_and_capabilities_from_server", mcp
+        )
+
+        target = "https://example.test/"
+        with pytest.raises(AgentCoreHostNotAllowedError):
+            if protocol == "a2a":
+                await invoker.fetch_a2a_agent_card(card_url=target, metadata=_JWT_METADATA, region="us-east-1")
+            else:
+                await invoker.fetch_mcp_runtime_capabilities(
+                    runtime_url=target, transport_type="streamable-http", metadata=_JWT_METADATA, region="us-east-1"
+                )
+
+        sign.assert_not_called()
+        http.assert_not_called()
+        mcp.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import pytest
 from beanie import PydanticObjectId
 from fastapi import HTTPException, Response
 from fastapi import status as http_status
+from tests.unit.services.federation_sync_test_helpers import _make_federation_sync_service
 
 from registry.api.v1.federation.federation_routes import (
     create_federation,
@@ -23,6 +24,7 @@ from registry.schemas.federation_api_schemas import (
     FederationSyncRequest,
     FederationUpdateRequest,
 )
+from registry.services.federation_crud_service import FederationCrudService
 from registry_pkgs.models.enums import (
     FederationJobPhase,
     FederationJobStatus,
@@ -145,6 +147,29 @@ async def test_create_federation_does_not_trigger_sync(sample_user_context, samp
 
 
 @pytest.mark.asyncio
+async def test_create_federation_checks_foundry_project_endpoint(sample_user_context, acl_service):
+    mock_client, _ = _mock_route_transaction()
+    with (
+        patch("registry.api.v1.federation.federation_routes.MongoDB.get_client", return_value=mock_client),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _unwrap_route(create_federation)(
+            data=FederationCreateRequest(
+                providerType=FederationProviderType.AZURE_AI_FOUNDRY,
+                displayName="Foundry",
+                providerConfig={"projectEndpoint": "https://example.test/api/projects/p"},
+            ),
+            user_context=sample_user_context,
+            federation_crud_service=FederationCrudService(),
+            acl_service=acl_service,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["error"] == "invalid_request"
+    assert "providerConfig.projectEndpoint" in exc_info.value.detail["message"]
+    acl_service.grant_permission.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_create_federation_allows_empty_aws_provider_config(sample_user_context, sample_federation, acl_service):
     created_federation = SimpleNamespace(
         **{
@@ -254,22 +279,22 @@ async def test_update_federation_requires_aws_region_and_assume_role(
 
 
 @pytest.mark.asyncio
-async def test_update_federation_rejects_azure_provider(sample_user_context, sample_federation, acl_service):
+async def test_update_checks_foundry_project_endpoint_before_resync(
+    sample_user_context, sample_federation, acl_service
+):
     azure_federation = SimpleNamespace(
         **{
             **sample_federation.__dict__,
             "providerType": FederationProviderType.AZURE_AI_FOUNDRY,
             "displayName": "Azure Federation",
-            "providerConfig": {"projectEndpoint": "https://old.projects.ai.azure.com"},
+            "providerConfig": {"projectEndpoint": "https://acc.services.ai.azure.com/api/projects/p"},
         }
     )
 
-    federation_crud_service = MagicMock()
+    federation_crud_service = MagicMock(wraps=FederationCrudService())
     federation_crud_service.get_federation = AsyncMock(return_value=azure_federation)
-    federation_sync_service = MagicMock()
-    federation_sync_service.update_federation_with_optional_resync = AsyncMock(
-        side_effect=ValueError("Azure AI Foundry federation sync is not implemented yet")
-    )
+    federation_sync_service = _make_federation_sync_service()
+    federation_sync_service.federation_crud_service = federation_crud_service
 
     with pytest.raises(HTTPException) as exc_info:
         await update_federation(
@@ -287,7 +312,9 @@ async def test_update_federation_rejects_azure_provider(sample_user_context, sam
             acl_service=acl_service,
         )
 
-    assert exc_info.value.status_code == 501
+    assert exc_info.value.status_code == 400
+    assert "providerConfig.projectEndpoint" in exc_info.value.detail["message"]
+    federation_sync_service.federation_job_service.get_active_job.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -489,7 +516,10 @@ async def test_sync_federation_requires_aws_region_and_assume_role(sample_user_c
 
 
 @pytest.mark.asyncio
-async def test_sync_federation_rejects_azure_provider(sample_user_context, sample_federation, acl_service):
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_sync_checks_stored_foundry_project_endpoint(
+    sample_user_context, sample_federation, acl_service, dry_run
+):
     azure_federation = SimpleNamespace(
         **{
             **sample_federation.__dict__,
@@ -499,18 +529,15 @@ async def test_sync_federation_rejects_azure_provider(sample_user_context, sampl
         }
     )
 
-    federation_crud_service = MagicMock()
+    federation_crud_service = MagicMock(wraps=FederationCrudService())
     federation_crud_service.get_federation = AsyncMock(return_value=azure_federation)
-    federation_crud_service.validate_provider_config = MagicMock(
-        side_effect=ValueError("Azure AI Foundry federation sync is not implemented yet")
-    )
 
     federation_sync_service = MagicMock()
 
     with pytest.raises(HTTPException) as exc_info:
         await sync_federation(
             federation_id=str(azure_federation.id),
-            data=FederationSyncRequest(),
+            data=FederationSyncRequest(dryRun=dry_run),
             user_context=sample_user_context,
             response=Response(status_code=http_status.HTTP_202_ACCEPTED),
             federation_crud_service=federation_crud_service,
@@ -518,7 +545,10 @@ async def test_sync_federation_rejects_azure_provider(sample_user_context, sampl
             acl_service=acl_service,
         )
 
-    assert exc_info.value.status_code == 501
+    assert exc_info.value.status_code == 400
+    assert "providerConfig.projectEndpoint" in exc_info.value.detail["message"]
+    federation_sync_service.preview_manual_sync.assert_not_called()
+    federation_sync_service.start_manual_sync_background.assert_not_called()
 
 
 @pytest.mark.asyncio

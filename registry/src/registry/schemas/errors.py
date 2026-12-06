@@ -11,6 +11,8 @@ from fastapi import HTTPException
 from fastapi import status as http_status
 from pydantic import BaseModel, Field
 
+from registry_pkgs.core.exceptions import FederatedResourceReadOnlyException
+
 # Conservative client backoff for the embedding-reindex maintenance gate. The
 # server-side poll interval is 1s, but clients should not hammer the endpoint.
 REINDEX_RETRY_AFTER_SECONDS = "30"
@@ -93,6 +95,7 @@ class ErrorCode:
     OAUTH_ERROR = "oauth_error"
     OAUTH_REQUIRED = "oauth_required"
 
+    FEDERATED_RESOURCE_READ_ONLY = "federated_resource_read_only"
     CONFLICT = "conflict"
     NOT_FOUND = "not_found"
     RATE_LIMITED = "rate_limited"
@@ -129,6 +132,13 @@ def create_error_detail(error_code: str, message: str) -> dict[str, Any]:
         )
     """
     return {"error": error_code, "message": message}
+
+
+def federated_resource_read_only_error(exc: FederatedResourceReadOnlyException) -> HTTPException:
+    return HTTPException(
+        status_code=http_status.HTTP_409_CONFLICT,
+        detail=create_error_detail(ErrorCode.FEDERATED_RESOURCE_READ_ONLY, str(exc)),
+    )
 
 
 def reindex_in_progress_error() -> HTTPException:

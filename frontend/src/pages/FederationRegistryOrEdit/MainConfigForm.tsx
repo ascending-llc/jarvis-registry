@@ -14,6 +14,8 @@ interface MainConfigFormProps {
   errors: Record<string, string | undefined>;
   isEditMode: boolean;
   isReadOnly: boolean;
+  canWriteFederations: boolean;
+  canWriteSkills: boolean;
   hasGithubClientSecret?: boolean;
   githubCallbackUrl: string;
   onCopyGithubCallbackUrl: () => void;
@@ -30,6 +32,8 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
   errors,
   isEditMode,
   isReadOnly,
+  canWriteFederations,
+  canWriteSkills,
   hasGithubClientSecret = false,
   githubCallbackUrl,
   onCopyGithubCallbackUrl,
@@ -102,70 +106,75 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
           <label className='mb-3 block text-sm font-medium text-[var(--jarvis-text)]'>
             Provider Type <span className='text-[var(--jarvis-danger-text)]'>*</span>
           </label>
-          <div className='grid grid-cols-1 gap-3 sm:grid-cols-3'>
-            <button
-              type='button'
-              className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${
-                isAws
-                  ? 'border-[var(--jarvis-primary)] bg-[var(--jarvis-primary-soft)]'
-                  : 'border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-card-muted)]'
-              }`}
-              onClick={() => updateField('providerType', 'aws_agentcore')}
-            >
-              <div className='mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--jarvis-warning-soft)] text-[var(--jarvis-warning-text)]'>
-                <FaAws className='h-7 w-7' />
-              </div>
-              <div
-                className={`text-[15px] font-semibold ${isAws ? 'text-[var(--jarvis-primary)]' : 'text-[var(--jarvis-text)]'}`}
-              >
-                AWS AgentCore
-              </div>
-              <div className='mt-1 text-xs text-[var(--jarvis-muted)]'>
-                Discover agents and MCP servers from Amazon AgentCore
-              </div>
-            </button>
+          <div className='grid gap-3 sm:auto-cols-fr sm:grid-flow-col'>
+            {canWriteFederations && (
+              <>
+                <button
+                  type='button'
+                  className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${
+                    isAws
+                      ? 'border-[var(--jarvis-primary)] bg-[var(--jarvis-primary-soft)]'
+                      : 'border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-card-muted)]'
+                  }`}
+                  onClick={() => updateField('providerType', 'aws_agentcore')}
+                >
+                  <div className='mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--jarvis-warning-soft)] text-[var(--jarvis-warning-text)]'>
+                    <FaAws className='h-7 w-7' />
+                  </div>
+                  <div
+                    className={`text-[15px] font-semibold ${isAws ? 'text-[var(--jarvis-primary)]' : 'text-[var(--jarvis-text)]'}`}
+                  >
+                    AWS AgentCore
+                  </div>
+                  <div className='mt-1 text-xs text-[var(--jarvis-muted)]'>
+                    Discover agents and MCP servers from Amazon AgentCore
+                  </div>
+                </button>
 
-            <button
-              type='button'
-              className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${
-                isAzure
-                  ? 'border-[var(--jarvis-primary)] bg-[var(--jarvis-primary-soft)]'
-                  : 'border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-card-muted)]'
-              }`}
-              onClick={() => updateField('providerType', 'azure_ai_foundry')}
-            >
-              <div className='mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--jarvis-info-soft)] text-[var(--jarvis-info-text)]'>
-                <FaMicrosoft className='h-6 w-6' />
-              </div>
-              <div
-                className={`text-[15px] font-semibold ${isAzure ? 'text-[var(--jarvis-primary)]' : 'text-[var(--jarvis-text)]'}`}
+                <button
+                  type='button'
+                  className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${
+                    isAzure
+                      ? 'border-[var(--jarvis-primary)] bg-[var(--jarvis-primary-soft)]'
+                      : 'border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-card-muted)]'
+                  }`}
+                  onClick={() => updateField('providerType', 'azure_ai_foundry')}
+                >
+                  <div className='mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--jarvis-info-soft)] text-[var(--jarvis-info-text)]'>
+                    <FaMicrosoft className='h-6 w-6' />
+                  </div>
+                  <div
+                    className={`text-[15px] font-semibold ${isAzure ? 'text-[var(--jarvis-primary)]' : 'text-[var(--jarvis-text)]'}`}
+                  >
+                    Azure AI Foundry
+                  </div>
+                  <div className='mt-1 text-xs text-[var(--jarvis-muted)]'>
+                    Discover A2A agents from Azure AI Foundry
+                  </div>
+                </button>
+              </>
+            )}
+            {canWriteSkills && (
+              <button
+                type='button'
+                className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${
+                  isGithub
+                    ? 'border-[var(--jarvis-primary)] bg-[var(--jarvis-primary-soft)]'
+                    : 'border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-card-muted)]'
+                }`}
+                onClick={() => updateField('providerType', 'github')}
               >
-                Azure AI Foundry
-              </div>
-              <div className='mt-1 text-xs text-[var(--jarvis-muted)]'>
-                Discover agents and MCP servers from Azure AI Foundry
-              </div>
-            </button>
-
-            <button
-              type='button'
-              className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${
-                isGithub
-                  ? 'border-[var(--jarvis-primary)] bg-[var(--jarvis-primary-soft)]'
-                  : 'border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-card-muted)]'
-              }`}
-              onClick={() => updateField('providerType', 'github')}
-            >
-              <div className='mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--jarvis-card-muted)] text-[var(--jarvis-text)]'>
-                <FaGithub className='h-7 w-7' />
-              </div>
-              <div
-                className={`text-[15px] font-semibold ${isGithub ? 'text-[var(--jarvis-primary)]' : 'text-[var(--jarvis-text)]'}`}
-              >
-                GitHub
-              </div>
-              <div className='mt-1 text-xs text-[var(--jarvis-muted)]'>Sync skills from a GitHub repository</div>
-            </button>
+                <div className='mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-[10px] bg-[var(--jarvis-card-muted)] text-[var(--jarvis-text)]'>
+                  <FaGithub className='h-7 w-7' />
+                </div>
+                <div
+                  className={`text-[15px] font-semibold ${isGithub ? 'text-[var(--jarvis-primary)]' : 'text-[var(--jarvis-text)]'}`}
+                >
+                  GitHub
+                </div>
+                <div className='mt-1 text-xs text-[var(--jarvis-muted)]'>Sync skills from a GitHub repository</div>
+              </button>
+            )}
           </div>
         </div>
       )}

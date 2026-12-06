@@ -229,7 +229,7 @@ variable "alb_group_order" {
 }
 
 variable "alb_join_existing" {
-  description = "When true (with alb_group_name set), emit only per-Ingress ALB annotations (group.name, group.order, target-type, healthcheck-path) so load-balancer and listener settings remain owned by the primary Ingress."
+  description = "When true (with alb_group_name set), emit only per-Ingress ALB annotations (group.name, group.order, listen-ports HTTPS:443, target-type, healthcheck-path) so load-balancer-wide settings (scheme, subnets, ssl-redirect, certificate-arn) remain owned by the primary Ingress. The shared ALB must already have an HTTPS:443 listener."
   type        = bool
   default     = false
 }

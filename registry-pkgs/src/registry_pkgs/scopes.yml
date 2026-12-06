@@ -8,10 +8,10 @@
 # they work together with the generic `/permissions/{resource_type}/{resource_id}` APIs.
 #
 # Roles:
-# - registry-admin: full access
-# - registry-power-user: create/update/delete federation/server/agent resources and manage ACL
-# - register-user: create/update/delete federation/server/agent resources, but not share them
-# - register-read-only: read-only access to federation/server/agent resources
+# - registry-admin: full access, including federation creation, update, sync, deletion and sharing
+# - registry-power-user: read federations, manage servers and agents and their ACLs
+# - registry-user: read federations, create/update/delete servers and agents
+# - registry-read-only: read federation/server/agent resources
 
 group_mappings:
   jarvis-registry-admin:
@@ -44,8 +44,6 @@ group_mappings:
     - agents-read
     - agents-write
     - federations-read
-    - federations-write
-    - federations-share
     - servers-share
     - agents-share
     - workflows-read
@@ -66,7 +64,6 @@ group_mappings:
     - agents-read
     - agents-write
     - federations-read
-    - federations-write
     - workflows-read
     - workflows-write
     - user-read

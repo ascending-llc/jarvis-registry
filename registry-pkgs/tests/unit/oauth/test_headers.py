@@ -91,6 +91,7 @@ class TestBuildCompleteHeaders:
         server.id = "server-123"
         server.serverName = "agentcore-server"
         server.config = {
+            "url": "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/test/invocations",
             "runtimeAccess": {
                 "mode": "jwt",
                 "jwt": {
@@ -100,7 +101,7 @@ class TestBuildCompleteHeaders:
                     "allowedScopes": [" tools:read ", " tools:call "],
                     "customClaims": {"tenant": " prod "},
                 },
-            }
+            },
         }
         return server
 
@@ -126,6 +127,18 @@ class TestBuildCompleteHeaders:
             jwt_audience="jarvis-services",
             registry_app_name="jarvis-registry",
         )
+
+    @pytest.mark.asyncio
+    async def test_agentcore_jwt_requires_runtime_host(self, mock_agentcore_jwt_server):
+        from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
+
+        mock_agentcore_jwt_server.config["url"] = "https://other.example.com/mcp"
+        with (
+            patch("registry_pkgs.oauth.headers.sign_agentcore_jwt") as signer,
+            pytest.raises(AgentCoreHostNotAllowedError, match="other.example.com"),
+        ):
+            await _bch(Mock(), mock_agentcore_jwt_server, None)
+        signer.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_agentcore_jwt_uses_server_runtime_access_claims(

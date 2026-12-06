@@ -470,6 +470,12 @@ registry:
       enabled: false
       host: ""
       albGroupName: ""
+      # IngressGroup order (-1000..1000; lower is evaluated first) for the gateway Ingress. It must
+      # sort before every Ingress in the same group that serves a prefix of gatewayPath (e.g. the
+      # Registry Ingress's /gateway rule, order 0 by default), or that rule captures the gateway's
+      # traffic. The controller turns the group's sorted order into ALB rule priorities from 1, so a
+      # negative value is valid.
+      albGroupOrder: -1
       ingressClassName: alb
       gatewayPath: /gateway/otel
       # Key in the monitoring ExternalSecret (below) holding the gateway's

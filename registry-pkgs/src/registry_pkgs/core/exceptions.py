@@ -6,6 +6,10 @@ class InternalServerException(McpGatewayException):
     """Represents rare, unexpected internal runtime failures."""
 
 
+class FederatedResourceReadOnlyException(McpGatewayException):
+    """The resource is managed by its owning federation."""
+
+
 class EmbeddingReindexInProgressException(McpGatewayException):
     """Raised when an embedding-dependent write or search is attempted while an
     embedding-model reindex is in progress."""

@@ -5,11 +5,15 @@ from typing import Any
 from urllib.parse import urlparse
 
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.jwt_tokens import TOKEN_CLASS_CLAIM
 from registry_pkgs.core.jwt_utils import build_jwt_payload, encode_jwt
 from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig, AgentCoreRuntimeJwtConfig
 
 _AGENTCORE_JWT_TTL_SECONDS = 3600
 _AGENTCORE_JWT_LEEWAY_SECONDS = 60
+_RESERVED_CUSTOM_CLAIMS = frozenset(
+    {"iss", "aud", "sub", "iat", "exp", "nbf", "jti", "token_type", "client_id", "scope", TOKEN_CLASS_CLAIM}
+)
 _token_cache: dict[tuple[str, str, str, str], tuple[str, float]] = {}
 
 
@@ -43,6 +47,9 @@ def _build_agentcore_extra_claims(runtime_jwt_config: AgentCoreRuntimeJwtConfig)
         if cleaned_scopes:
             extra_claims["scope"] = " ".join(cleaned_scopes)
     if runtime_jwt_config.customClaims:
+        reserved = _RESERVED_CUSTOM_CLAIMS.intersection(runtime_jwt_config.customClaims)
+        if reserved:
+            raise ValueError(f"runtimeAccess.jwt.customClaims contains reserved claims: {', '.join(sorted(reserved))}")
         extra_claims.update(_normalize_claim_value(runtime_jwt_config.customClaims))
     return extra_claims
 

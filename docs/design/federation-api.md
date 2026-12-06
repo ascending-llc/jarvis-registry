@@ -17,7 +17,9 @@ Content type:
 - `PUT /federations/{federation_id}`
 - `DELETE /federations/{federation_id}`
 - `POST /federations/{federation_id}/sync`
-  - Requires `federations-write`
+  - Requires the admin-only `federations-write` scope
+- `PUT /permissions/federation/{resource_id}`
+  - Requires the admin-only `federations-share` scope and the resource SHARE permission
 - `POST /federation/agentcore/runtime/sync`
   - Requires `system-ops`
 
@@ -30,9 +32,11 @@ aws_agentcore
 azure_ai_foundry
 ```
 
-Current implementation note:
-- `aws_agentcore` is the only supported federation provider in this version
-- `azure_ai_foundry` is still reserved in the enum for compatibility, but create, update, and sync currently return `501 Not Implemented`
+AWS AgentCore imports MCP servers and A2A agents. Azure AI Foundry imports A2A agents.
+
+### Managed resources
+
+Federation sync owns the imported resource configuration. Resource updates and deletes return `409` with `detail.error = "federated_resource_read_only"`, including for admins. Refreshing a managed A2A agent or syncing its well-known card returns the same error. Resource toggles, ACL sharing, MCP tool management and MCP capability refresh use their usual permissions.
 
 ### federation status
 
@@ -129,6 +133,19 @@ Passing `runtimeAccess` inside `providerConfig` will be rejected:
   "detail": {
     "error": "invalid_request",
     "message": "providerConfig.runtimeAccess is not supported"
+  }
+}
+```
+
+### Invalid Foundry project endpoint
+
+A Foundry endpoint such as `https://contoso.services.ai.azure.com` omits the project path. Create, update and sync return `400 Bad Request` for this URL.
+
+```json
+{
+  "detail": {
+    "error": "invalid_request",
+    "message": "providerConfig.projectEndpoint must be https://<account>.services.ai.azure.com/api/projects/<project>"
   }
 }
 ```
@@ -246,11 +263,13 @@ AWS `resourceTagsFilter` API shape example:
 
 | Field | Type | Required | Description |
 |---|---|---:|---|
-| `providerType` | `string` | Yes | `aws_agentcore` is supported. `azure_ai_foundry` currently returns `501 Not Implemented`. |
+| `providerType` | `string` | Yes | `aws_agentcore` or `azure_ai_foundry`. |
 | `displayName` | `string` | Yes | 1-200 chars |
 | `description` | `string \| null` | No | Federation description |
 | `tags` | `string[]` | No | UI classification tags |
-| `providerConfig` | `object` | No | Federation-level control-plane config only. For `aws_agentcore`, create may omit `region` and `assumeRoleArn`. Those fields become required during update and sync. `resourceTagsFilter` is optional; when provided, sync only imports runtimes whose AWS tags fully match every key:value pair. `providerConfig.runtimeAccess` is not supported and will be rejected. |
+| `providerConfig` | `object` | No | Foundry accepts an empty project endpoint at creation. A supplied endpoint must meet the project URL requirements below. For `aws_agentcore`, create may omit `region` and `assumeRoleArn`. Those fields become required during update and sync. `resourceTagsFilter` is optional; when provided, sync only imports runtimes whose AWS tags fully match every key:value pair. `providerConfig.runtimeAccess` is not supported and will be rejected. |
+
+Azure project URLs have the form `https://{account}.services.ai.azure.com/api/projects/{project}`. Use one DNS label for the account and one path segment for the project. An optional trailing slash and port 443 are accepted. User information, query strings and fragments are rejected. Updates and syncs, including dry runs, require a valid endpoint.
 
 UI note for AWS:
 - The form may let users type `env:production, team:platform`
@@ -294,6 +313,8 @@ Create only stores the federation definition. It does not trigger a sync job.
 ```
 
 ### Error Responses
+
+Creating a Foundry federation with a non-empty, invalid endpoint returns the [Foundry `400 Bad Request` response](#invalid-foundry-project-endpoint).
 
 `400 Bad Request`
 
@@ -478,7 +499,7 @@ AWS `resourceTagsFilter` API shape example:
 | `displayName` | `string` | Yes | 1-200 chars |
 | `description` | `string \| null` | No | Description |
 | `tags` | `string[]` | No | UI tags |
-| `providerConfig` | `object` | No | Provider-level control-plane config. For `aws_agentcore`, both `region` and `assumeRoleArn` are required. `providerConfig.runtimeAccess` is not supported and will be rejected. |
+| `providerConfig` | `object` | No | Azure requires a valid `projectEndpoint` as defined under Create Federation. For `aws_agentcore`, both `region` and `assumeRoleArn` are required. `providerConfig.runtimeAccess` is not supported and will be rejected. |
 | `syncAfterUpdate` | `boolean` | No | Default `false`. When `true` and `providerConfig` changed, a full sync is triggered after the update. |
 
 ### Success Response
@@ -488,6 +509,8 @@ Status: `200 OK`
 Response shape is the same as `POST /federations`.
 
 ### Error Responses
+
+Updating a Foundry federation with a malformed endpoint returns the [Foundry `400 Bad Request` response](#invalid-foundry-project-endpoint).
 
 `400 Bad Request`
 
@@ -518,17 +541,6 @@ Response shape is the same as `POST /federations`.
   "detail": {
     "error": "conflict",
     "message": "Federation in status 'deleting' cannot be updated"
-  }
-}
-```
-
-`501 Not Implemented`
-
-```json
-{
-  "detail": {
-    "error": "not_implemented",
-    "message": "Azure AI Foundry federation sync is not implemented yet"
   }
 }
 ```
@@ -750,6 +762,8 @@ When `dryRun=true`:
 
 ### Error Responses
 
+Syncing a Foundry federation with a malformed stored endpoint returns the [Foundry `400 Bad Request` response](#invalid-foundry-project-endpoint), including for dry runs.
+
 `400 Bad Request`
 
 ```json
@@ -798,17 +812,6 @@ When `dryRun=true`:
   "detail": {
     "error": "conflict",
     "message": "Federation in status 'disabled' cannot be synced"
-  }
-}
-```
-
-`501 Not Implemented`
-
-```json
-{
-  "detail": {
-    "error": "not_implemented",
-    "message": "Azure AI Foundry federation sync is not implemented yet"
   }
 }
 ```
@@ -989,4 +992,3 @@ Status: `200 OK`
   resources are not persisted or vector-synced. If at least one resource is fully imported, the
   overall job remains `success` while `job.error`, `syncMessage`, and `summary.errorMessages` retain
   the failures.
-- `azure_ai_foundry` remains in the provider enum for compatibility but is not yet implemented.

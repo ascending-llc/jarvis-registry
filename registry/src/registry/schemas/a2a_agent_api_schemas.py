@@ -14,6 +14,7 @@ from pydantic import Field, HttpUrl
 
 from .acl_schema import ResourcePermissions
 from .case_conversion import APIBaseModel
+from .federation_ref_schema import FederationRefOutput, build_federation_ref
 
 # ==================== Nested Models ====================
 
@@ -134,6 +135,7 @@ class AgentListItem(APIBaseModel):
     version: str
     protocolVersion: str
     tags: list[str]
+    federation: FederationRefOutput | None = None
     numSkills: int
     skills: list[AgentSkillOutput]
     enabled: bool
@@ -190,6 +192,7 @@ class AgentDetailResponse(APIBaseModel):
     defaultOutputModes: list[str]
     provider: AgentProviderOutput | None = None
     tags: list[str]
+    federation: FederationRefOutput | None = None
     enabled: bool
     config: AgentConfigOutput
     permissions: ResourcePermissions
@@ -276,6 +279,7 @@ def convert_to_list_item(agent: Any, acl_permission: int | ResourcePermissions) 
         version=agent.card.version,
         protocolVersion=agent.card.protocol_version,
         tags=agent.tags,
+        federation=build_federation_ref(agent),
         numSkills=len(agent.card.skills or []),
         skills=skills_output,
         enabled=agent.config.enabled if agent.config else False,
@@ -366,6 +370,7 @@ def convert_to_detail(agent: Any, acl_permission: int | ResourcePermissions) -> 
         defaultOutputModes=agent.card.default_output_modes or [],
         provider=provider_output,
         tags=agent.tags,
+        federation=build_federation_ref(agent),
         enabled=agent.config.enabled if agent.config else False,
         config=config_output,
         permissions=permissions,

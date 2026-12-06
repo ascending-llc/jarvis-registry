@@ -14,6 +14,7 @@ from beanie import PydanticObjectId
 from registry_pkgs.core import a2a_http
 from registry_pkgs.federation.azure_foundry_auth import AzureFoundryAuthService
 from registry_pkgs.federation.azure_foundry_client_cache import AzureEntraAuth, AzureFoundryClientCache
+from registry_pkgs.federation.provider_endpoints import FoundryHostNotAllowedError
 from registry_pkgs.models.enums import FederationProviderType
 
 _KEY = b"0" * 32
@@ -516,12 +517,26 @@ async def test_azure_entra_auth_injects_headers():
     auth_service = MagicMock()
     auth_service.build_headers = AsyncMock(return_value={"Authorization": "Bearer entra-token"})
     auth = AzureEntraAuth(auth_service)
-    request = a2a_http.Request("POST", "https://agent.example.com")
+    request = a2a_http.Request(
+        "POST", "https://acc.services.ai.azure.com/api/projects/p/agents/a/endpoint/protocols/a2a"
+    )
 
     authed = await anext(auth.async_auth_flow(request))
 
     assert authed.headers["Authorization"] == "Bearer entra-token"
     auth_service.build_headers.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_azure_entra_auth_requires_foundry_host():
+    build_headers = AsyncMock()
+    send = AsyncMock()
+    auth = AzureEntraAuth(MagicMock(build_headers=build_headers))
+    async with a2a_http.AsyncClient(auth=auth, transport=a2a_http.MockTransport(send)) as client:
+        with pytest.raises(FoundryHostNotAllowedError, match="other.example.com"):
+            await client.get("https://other.example.com")
+    build_headers.assert_not_awaited()
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -573,7 +588,7 @@ async def test_auth_replay_is_bounded_and_safe(method, status, expected, rebuild
         return a2a_http.Response(status)
 
     async with a2a_http.AsyncClient(auth=AzureEntraAuth(facade), transport=a2a_http.MockTransport(send)) as client:
-        response = await client.request(method, "https://example.test")
+        response = await client.request(method, "https://acc.services.ai.azure.com")
     assert response.status_code == status
     assert len(requests) == expected
     assert facade.rebuild_after_auth_failure.await_count == rebuilds
