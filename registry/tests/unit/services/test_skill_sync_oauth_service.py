@@ -17,6 +17,7 @@ from registry_pkgs.oauth.flow_state_manager import FlowStateManager
 def _source():
     return SimpleNamespace(
         id=PydanticObjectId(),
+        configRevision=2,
         githubAppClientId="client-id",
         githubAppClientSecretEncrypted=encrypt_value("client-secret"),
     )
@@ -132,7 +133,7 @@ async def test_callback_consumes_state_and_stores_tokens() -> None:
     http_client = MagicMock()
     http_client.post = AsyncMock(return_value=response)
     token_service = MagicMock()
-    token_service.store_tokens = AsyncMock()
+    token_service.store_tokens = AsyncMock(return_value=True)
     service = SkillSyncOAuthService(
         flow_state_manager=flow_manager,
         redis_client=FakeAsyncRedis(decode_responses=True),
@@ -151,6 +152,7 @@ async def test_callback_consumes_state_and_stores_tokens() -> None:
     assert user_id == "000000000000000000000001"
     token_service.store_tokens.assert_awaited_once()
     assert token_service.store_tokens.await_args.kwargs["tokens"].access_token == "access"
+    assert token_service.store_tokens.await_args.kwargs["expected_config_revision"] == source.configRevision
 
 
 @pytest.fixture
@@ -164,7 +166,7 @@ def callback_context() -> SimpleNamespace:
     )
     redis_client = FakeAsyncRedis(decode_responses=True)
     token_service = MagicMock()
-    token_service.store_tokens = AsyncMock()
+    token_service.store_tokens = AsyncMock(return_value=True)
     http_client = MagicMock()
     http_client.post = AsyncMock(return_value=Response(200, json={"access_token": "access"}, request=MagicMock()))
     service = SkillSyncOAuthService(
@@ -196,8 +198,9 @@ async def _exchange(ctx: SimpleNamespace) -> str:
 async def test_callback_records_completed_marker_after_storing_tokens(callback_context: SimpleNamespace) -> None:
     ctx = callback_context
 
-    async def check_marker_before_token_save(**kwargs: object) -> None:
+    async def check_marker_before_token_save(**kwargs: object) -> bool:
         assert await ctx.redis_client.get(ctx.marker_key) is None
+        return True
 
     ctx.token_service.store_tokens.side_effect = check_marker_before_token_save
 
@@ -212,7 +215,9 @@ async def test_callback_records_completed_marker_after_storing_tokens(callback_c
     assert ctx.state not in ctx.marker_value
 
 
-@pytest.mark.parametrize("failure", ["missing_flow", "github_error", "missing_token", "token_storage"])
+@pytest.mark.parametrize(
+    "failure", ["missing_flow", "github_error", "missing_token", "token_storage", "stale_revision"]
+)
 async def test_failed_exchange_does_not_record_completed_marker(
     callback_context: SimpleNamespace, failure: str
 ) -> None:
@@ -221,6 +226,8 @@ async def test_failed_exchange_does_not_record_completed_marker(
         ctx.flow_manager.consume_flow.return_value = None
     elif failure == "token_storage":
         ctx.token_service.store_tokens.side_effect = RuntimeError("Storage unavailable")
+    elif failure == "stale_revision":
+        ctx.token_service.store_tokens.return_value = False
     else:
         payload = {"error": "bad_verification_code"} if failure == "github_error" else {}
         ctx.http_client.post.return_value = Response(200, json=payload, request=MagicMock())
@@ -231,7 +238,7 @@ async def test_failed_exchange_does_not_record_completed_marker(
     assert await ctx.redis_client.get(ctx.marker_key) is None
     if failure == "missing_flow":
         ctx.http_client.post.assert_not_awaited()
-    if failure != "token_storage":
+    if failure not in {"token_storage", "stale_revision"}:
         ctx.token_service.store_tokens.assert_not_awaited()
 
 

@@ -47,7 +47,6 @@ def _source(**overrides):
         "configRevision": 1,
         "githubAppClientSecretEncrypted": "encrypted-secret",
         "githubAppClientId": "client-id",
-        "save": AsyncMock(),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -146,6 +145,13 @@ def decrypt_stub(monkeypatch):
     monkeypatch.setattr("registry.services.skill_sync_execution_service.decrypt_value", lambda value: value)
 
 
+@pytest.fixture(autouse=True)
+def guarded_set_stub(monkeypatch):
+    mock = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.skill_sync_execution_service.guarded_set", mock)
+    return mock
+
+
 @pytest.mark.asyncio
 async def test_run_claimed_job_with_missing_source_fails_job_without_execution(fake_repo):
     ctx = _service(None)
@@ -195,7 +201,7 @@ async def test_run_claimed_job_without_token_sets_auth_failure():
 
 
 @pytest.mark.asyncio
-async def test_full_sync_success_uses_snapshot_and_finalizes_source():
+async def test_full_sync_success_uses_snapshot_and_finalizes_source(guarded_set_stub):
     source = _source()
     ctx = _service(source)
     discovered = SimpleNamespace(upstream_id="skills/demo")
@@ -216,6 +222,14 @@ async def test_full_sync_success_uses_snapshot_and_finalizes_source():
     assert source.syncStatus == SkillSyncStatus.SUCCESS
     assert source.lastSync.commitSha == "a" * 40
     assert source.stats == SkillSyncSourceStats(skillCount=1, fileCount=2)
+    assert ctx.token_service.resolve_access_token.await_args.kwargs["expected_config_revision"] == 1
+    assert guarded_set_stub.await_count == 2
+    assert guarded_set_stub.await_args_list[0].kwargs["expected"] == {
+        "status": "active",
+        "syncStatus": "pending",
+        "configRevision": 1,
+    }
+    assert guarded_set_stub.await_args_list[1].kwargs["expected"] == {"syncStatus": "syncing"}
     ctx.github_service.download_tarball.assert_awaited_once()
     download_args = ctx.github_service.download_tarball.await_args.kwargs
     assert (download_args["owner"], download_args["repo"], download_args["ref"]) == (
@@ -225,6 +239,37 @@ async def test_full_sync_success_uses_snapshot_and_finalizes_source():
     )
     assert ctx.github_service.extract_skill_folders.call_args.kwargs["paths"] == ["snapshot-path"]
     ctx.apply_service.inherit_source_acl_to_skills.assert_awaited_once_with(source, [live_skill.id])
+
+
+@pytest.mark.asyncio
+async def test_full_sync_start_guard_miss_fails_job(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _source()
+    ctx = _service(source)
+    job = _job(source)
+
+    await ctx.service.run_claimed_job(job, _lease(job))
+
+    assert job.status == SkillSyncJobStatus.FAILED
+    assert job.error == "Source configuration changed before execution"
+    ctx.source_service.mark_sync_failed.assert_awaited_once_with(
+        source, "Source configuration changed before execution"
+    )
+    ctx.github_service.download_tarball.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_full_sync_finalize_guard_miss_does_not_call_on_failure(guarded_set_stub):
+    guarded_set_stub.side_effect = [True, False]
+    source = _source()
+    ctx = _service(source)
+    _successful_discovery(ctx)
+    job = _job(source)
+
+    await ctx.service.run_claimed_job(job, _lease(job))
+
+    assert job.status == SkillSyncJobStatus.SUCCESS
+    ctx.source_service.mark_sync_failed.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -348,7 +393,7 @@ async def test_unexpected_sync_failure_sets_internal_error_and_cleans_up():
 
 
 @pytest.mark.asyncio
-async def test_delete_job_cleans_children_acl_tokens_and_source():
+async def test_delete_job_cleans_children_acl_tokens_and_source(guarded_set_stub):
     source = _source()
     ctx = _service(source)
     job = _job(source, jobType=SkillSyncJobType.DELETE_SYNC)
@@ -359,8 +404,22 @@ async def test_delete_job_cleans_children_acl_tokens_and_source():
     assert job.applySummary == SkillSyncApplySummary(skillsDeleted=2, filesDeleted=3)
     assert source.status == SkillSyncSourceStatus.DELETED
     assert source.deletedAt is not None
+    guarded_set_stub.assert_awaited_once_with(source, expected={"status": "deleting"})
     ctx.acl_service.delete_acl_entries_for_resource.assert_awaited_once()
     ctx.token_service.delete_source_tokens.assert_awaited_once_with(source.id)
+
+
+@pytest.mark.asyncio
+async def test_delete_finalize_guard_miss_does_not_call_on_failure(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _source()
+    ctx = _service(source)
+    job = _job(source, jobType=SkillSyncJobType.DELETE_SYNC)
+
+    await ctx.service.run_claimed_job(job, _lease(job))
+
+    assert job.status == SkillSyncJobStatus.SUCCESS
+    ctx.source_service.restore_after_delete_failure.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -385,11 +444,11 @@ def _successful_discovery(ctx) -> None:
 
 
 @pytest.mark.asyncio
-async def test_source_save_failure_after_finalize_marks_source_failed_without_refinalizing(fake_repo):
+async def test_source_save_failure_after_finalize_marks_source_failed_without_refinalizing(fake_repo, guarded_set_stub):
     # The terminal write released the lease, so the failure must not go back through the job-failure path
     # (which would raise LeaseLostError and strand the source in SYNCING).
     source = _source()
-    source.save.side_effect = [None, RuntimeError("mongo down")]
+    guarded_set_stub.side_effect = [True, RuntimeError("mongo down")]
     ctx = _service(source)
     _successful_discovery(ctx)
     status_when_marked_failed = []
@@ -422,9 +481,11 @@ async def test_source_stats_failure_fails_the_job_before_finalizing(fake_repo):
 
 
 @pytest.mark.asyncio
-async def test_delete_source_save_failure_after_finalize_restores_source_without_refinalizing(fake_repo):
+async def test_delete_source_save_failure_after_finalize_restores_source_without_refinalizing(
+    fake_repo, guarded_set_stub
+):
     source = _source(deletedAt=None)
-    source.save.side_effect = RuntimeError("mongo down")
+    guarded_set_stub.side_effect = RuntimeError("mongo down")
     ctx = _service(source)
     job = _job(source, jobType=SkillSyncJobType.DELETE_SYNC)
 
@@ -437,9 +498,9 @@ async def test_delete_source_save_failure_after_finalize_restores_source_without
 
 
 @pytest.mark.asyncio
-async def test_source_recovery_failure_after_finalize_is_only_logged():
+async def test_source_recovery_failure_after_finalize_is_only_logged(guarded_set_stub):
     source = _source()
-    source.save.side_effect = [None, RuntimeError("mongo down")]
+    guarded_set_stub.side_effect = [True, RuntimeError("mongo down")]
     ctx = _service(source)
     _successful_discovery(ctx)
     ctx.source_service.mark_sync_failed.side_effect = RuntimeError("still down")
@@ -503,7 +564,7 @@ async def test_phase_writes_never_carry_lease_expiry(fake_repo):
 
 
 @pytest.mark.asyncio
-async def test_phase_write_after_token_replaced_aborts_before_source_write(monkeypatch):
+async def test_phase_write_after_token_replaced_aborts_before_source_write(monkeypatch, guarded_set_stub):
     # Token-fenced: once another owner re-claims, the next phase write raises and no source write runs.
     from registry_pkgs.database.leased_job import LeaseLostError
 
@@ -520,5 +581,5 @@ async def test_phase_write_after_token_replaced_aborts_before_source_write(monke
     with pytest.raises(LeaseLostError):
         await ctx.service.run_claimed_job(job, _lease(job))
 
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
     ctx.source_service.mark_sync_failed.assert_not_awaited()

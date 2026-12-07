@@ -48,6 +48,7 @@ async def test_resolve_access_token_returns_decrypted_value_when_valid(monkeypat
         source_id=source_id,
         client_id="client-id",
         client_secret="client-secret",
+        expected_config_revision=1,
     )
 
     assert result == "decrypted-encrypted-value"
@@ -71,6 +72,7 @@ async def test_resolve_access_token_handles_naive_mongo_expiry(monkeypatch, serv
         source_id=source_id,
         client_id="client-id",
         client_secret="client-secret",
+        expected_config_revision=1,
     )
 
     assert result == "decrypted-encrypted-value"
@@ -91,13 +93,14 @@ async def test_resolve_access_token_refreshes_when_access_expired(monkeypatch, s
     )
     new_tokens = OAuthTokens(access_token="new-access", refresh_token="new-refresh", expires_in=3600)
     monkeypatch.setattr(service, "refresh_tokens", AsyncMock(return_value=new_tokens))
-    monkeypatch.setattr(service, "store_tokens", AsyncMock())
+    monkeypatch.setattr(service, "store_tokens", AsyncMock(return_value=True))
 
     result = await service.resolve_access_token(
         user_id=user_id,
         source_id=source_id,
         client_id="client-id",
         client_secret="client-secret",
+        expected_config_revision=3,
     )
 
     assert result == "new-access"
@@ -106,7 +109,40 @@ async def test_resolve_access_token_refreshes_when_access_expired(monkeypatch, s
         client_secret="client-secret",
         refresh_token="decrypted-encrypted-refresh",
     )
-    service.store_tokens.assert_awaited_once_with(user_id=user_id, source_id=source_id, tokens=new_tokens)
+    service.store_tokens.assert_awaited_once_with(
+        user_id=user_id,
+        source_id=source_id,
+        tokens=new_tokens,
+        expected_config_revision=3,
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_access_token_returns_none_when_store_rejected_for_stale_revision(monkeypatch, service):
+    user_id = str(PydanticObjectId())
+    source_id = PydanticObjectId()
+    expired_access = _make_token(expires_in_seconds=-60)
+    refresh_token = _make_token(token="encrypted-refresh")
+
+    find_one = AsyncMock(side_effect=[expired_access, refresh_token])
+    monkeypatch.setattr("registry.services.skill_sync_token_service.Token.find_one", find_one)
+    monkeypatch.setattr(
+        "registry.services.skill_sync_token_service.decrypt_value",
+        lambda value: f"decrypted-{value}",
+    )
+    new_tokens = OAuthTokens(access_token="new-access", refresh_token="new-refresh", expires_in=3600)
+    monkeypatch.setattr(service, "refresh_tokens", AsyncMock(return_value=new_tokens))
+    monkeypatch.setattr(service, "store_tokens", AsyncMock(return_value=False))
+
+    result = await service.resolve_access_token(
+        user_id=user_id,
+        source_id=source_id,
+        client_id="client-id",
+        client_secret="client-secret",
+        expected_config_revision=1,
+    )
+
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -121,6 +157,7 @@ async def test_resolve_access_token_returns_none_when_no_valid_tokens(monkeypatc
         source_id=source_id,
         client_id="client-id",
         client_secret="client-secret",
+        expected_config_revision=1,
     )
 
     assert result is None
@@ -147,6 +184,7 @@ async def test_resolve_access_token_returns_none_when_refresh_fails(monkeypatch,
         source_id=source_id,
         client_id="client-id",
         client_secret="client-secret",
+        expected_config_revision=1,
     )
 
     assert result is None
@@ -169,8 +207,10 @@ class _FakeToken:
 async def test_store_tokens_upserts_access_and_refresh(monkeypatch, service):
     user_id = str(PydanticObjectId())
     source_id = PydanticObjectId()
+    source_find_one = AsyncMock(return_value=SimpleNamespace(id=source_id))
     find_one = AsyncMock(return_value=None)
     _FakeToken.created = []
+    monkeypatch.setattr("registry.services.skill_sync_token_service.SkillSyncSource.find_one", source_find_one)
     monkeypatch.setattr("registry.services.skill_sync_token_service.Token", _FakeToken)
     monkeypatch.setattr(_FakeToken, "find_one", find_one)
     monkeypatch.setattr(
@@ -179,12 +219,33 @@ async def test_store_tokens_upserts_access_and_refresh(monkeypatch, service):
     )
     tokens = OAuthTokens(access_token="access-1", refresh_token="refresh-1", expires_in=3600)
 
-    await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens)
+    stored = await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens, expected_config_revision=2)
 
+    assert stored is True
+    source_find_one.assert_awaited_once_with({"_id": source_id, "configRevision": 2, "status": "active"})
     assert find_one.await_count == 2
     assert len(_FakeToken.created) == 2
     for created_token in _FakeToken.created:
         created_token.insert.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_store_tokens_returns_false_without_writing_when_revision_mismatches(monkeypatch, service):
+    user_id = str(PydanticObjectId())
+    source_id = PydanticObjectId()
+    source_find_one = AsyncMock(return_value=None)
+    find_one = AsyncMock(return_value=None)
+    _FakeToken.created = []
+    monkeypatch.setattr("registry.services.skill_sync_token_service.SkillSyncSource.find_one", source_find_one)
+    monkeypatch.setattr("registry.services.skill_sync_token_service.Token", _FakeToken)
+    monkeypatch.setattr(_FakeToken, "find_one", find_one)
+    tokens = OAuthTokens(access_token="access-1", refresh_token="refresh-1", expires_in=3600)
+
+    stored = await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens, expected_config_revision=1)
+
+    assert stored is False
+    find_one.assert_not_awaited()
+    assert _FakeToken.created == []
 
 
 @pytest.mark.asyncio
@@ -193,6 +254,10 @@ async def test_store_tokens_updates_existing_token(monkeypatch, service):
     source_id = PydanticObjectId()
     existing_token = _make_token()
     find_one = AsyncMock(return_value=existing_token)
+    monkeypatch.setattr(
+        "registry.services.skill_sync_token_service.SkillSyncSource.find_one",
+        AsyncMock(return_value=SimpleNamespace(id=source_id)),
+    )
     monkeypatch.setattr("registry.services.skill_sync_token_service.Token.find_one", find_one)
     monkeypatch.setattr(
         "registry.services.skill_sync_token_service.encrypt_value",
@@ -200,8 +265,9 @@ async def test_store_tokens_updates_existing_token(monkeypatch, service):
     )
     tokens = OAuthTokens(access_token="access-1", expires_in=3600)
 
-    await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens)
+    stored = await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens, expected_config_revision=1)
 
+    assert stored is True
     assert existing_token.token == "encrypted-access-1"
     existing_token.save.assert_awaited_once()
 
@@ -212,6 +278,10 @@ async def test_store_tokens_skips_missing_refresh_token(monkeypatch, service):
     source_id = PydanticObjectId()
     find_one = AsyncMock(return_value=None)
     _FakeToken.created = []
+    monkeypatch.setattr(
+        "registry.services.skill_sync_token_service.SkillSyncSource.find_one",
+        AsyncMock(return_value=SimpleNamespace(id=source_id)),
+    )
     monkeypatch.setattr("registry.services.skill_sync_token_service.Token", _FakeToken)
     monkeypatch.setattr(_FakeToken, "find_one", find_one)
     monkeypatch.setattr(
@@ -220,8 +290,9 @@ async def test_store_tokens_skips_missing_refresh_token(monkeypatch, service):
     )
     tokens = OAuthTokens(access_token="access-only", expires_in=3600)
 
-    await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens)
+    stored = await service.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens, expected_config_revision=1)
 
+    assert stored is True
     assert find_one.await_count == 1
     assert len(_FakeToken.created) == 1
 

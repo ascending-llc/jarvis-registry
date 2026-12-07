@@ -5,6 +5,7 @@ import pytest
 from beanie import PydanticObjectId
 
 from registry.services.skill_sync_source_crud_service import SkillSyncSourceCrudService
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.models.enums import SkillSyncProviderType, SkillSyncSourceStatus, SkillSyncStatus
 from registry_pkgs.models.skill_sync_source import SkillSyncSourceStats
 
@@ -36,7 +37,6 @@ def _make_source(
         stats=SkillSyncSourceStats(),
         updatedBy=None,
         deletedAt=deleted_at,
-        save=AsyncMock(),
     )
 
 
@@ -238,8 +238,15 @@ async def test_list_sources_filters_by_accessible_source_ids(monkeypatch):
     assert any("_id" in flt for flt in filters)
 
 
+@pytest.fixture(autouse=True)
+def guarded_set_stub(monkeypatch):
+    mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(f"{MODULE}.guarded_set", mock)
+    return mock
+
+
 @pytest.mark.asyncio
-async def test_update_source_maps_fields_and_saves():
+async def test_update_source_maps_fields_and_saves(guarded_set_stub):
     source = _make_source()
     service = SkillSyncSourceCrudService()
 
@@ -254,11 +261,25 @@ async def test_update_source_maps_fields_and_saves():
     assert result.tags == ["x", "y"]
     assert result.updatedBy == "user-2"
     assert result.configRevision == 1
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"configRevision": 1, "status": "active"},
+        session=None,
+    )
 
 
 @pytest.mark.asyncio
-async def test_update_source_noop_when_values_match_stored():
+async def test_update_source_raises_on_guard_miss(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _make_source()
+    service = SkillSyncSourceCrudService()
+
+    with pytest.raises(ConcurrentModificationException):
+        await service.update_source(source, {"displayName": "New Name"}, updated_by="user-2")
+
+
+@pytest.mark.asyncio
+async def test_update_source_noop_when_values_match_stored(guarded_set_stub):
     source = _make_source()
     source.githubAppClientSecretEncrypted = "encrypted:same-secret"
     service = SkillSyncSourceCrudService()
@@ -282,11 +303,11 @@ async def test_update_source_noop_when_values_match_stored():
     assert changed == set()
     assert result.configRevision == 1
     assert result.updatedBy is None
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_update_source_display_name_only_does_not_bump_revision():
+async def test_update_source_display_name_only_does_not_bump_revision(guarded_set_stub):
     source = _make_source()
     service = SkillSyncSourceCrudService()
 
@@ -298,7 +319,7 @@ async def test_update_source_display_name_only_does_not_bump_revision():
 
     assert changed == {"displayName"}
     assert result.configRevision == 1
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -332,7 +353,7 @@ async def test_update_source_encrypts_changed_secret():
 
 
 @pytest.mark.asyncio
-async def test_update_source_same_plaintext_secret_is_unchanged():
+async def test_update_source_same_plaintext_secret_is_unchanged(guarded_set_stub):
     source = _make_source()
     source.githubAppClientSecretEncrypted = "encrypted:same-secret"
     service = SkillSyncSourceCrudService()
@@ -342,7 +363,7 @@ async def test_update_source_same_plaintext_secret_is_unchanged():
     assert changed == set()
     assert result.githubAppClientSecretEncrypted == "encrypted:same-secret"
     assert result.configRevision == 1
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -414,7 +435,7 @@ async def test_update_source_rejects_non_active_status():
 
 
 @pytest.mark.asyncio
-async def test_mark_sync_pending_transitions_and_clears_message():
+async def test_mark_sync_pending_transitions_and_clears_message(guarded_set_stub):
     source = _make_source(sync_status=SkillSyncStatus.FAILED)
     source.syncMessage = "old error"
     service = SkillSyncSourceCrudService()
@@ -423,7 +444,21 @@ async def test_mark_sync_pending_transitions_and_clears_message():
 
     assert result.syncStatus == SkillSyncStatus.PENDING
     assert result.syncMessage is None
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"configRevision": 1, "syncStatus": "failed", "status": "active"},
+        session=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_mark_sync_pending_raises_on_guard_miss(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _make_source(sync_status=SkillSyncStatus.IDLE)
+    service = SkillSyncSourceCrudService()
+
+    with pytest.raises(ConcurrentModificationException):
+        await service.mark_sync_pending(source)
 
 
 @pytest.mark.asyncio
@@ -436,7 +471,7 @@ async def test_mark_sync_pending_rejects_when_source_not_active():
 
 
 @pytest.mark.asyncio
-async def test_mark_sync_failed_sets_status_and_message():
+async def test_mark_sync_failed_sets_status_and_message(guarded_set_stub):
     source = _make_source(sync_status=SkillSyncStatus.SYNCING)
     service = SkillSyncSourceCrudService()
 
@@ -444,11 +479,26 @@ async def test_mark_sync_failed_sets_status_and_message():
 
     assert result.syncStatus == SkillSyncStatus.FAILED
     assert result.syncMessage == "boom"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"syncStatus": {"$in": ["pending", "syncing"]}},
+        session=None,
+    )
 
 
 @pytest.mark.asyncio
-async def test_mark_deleting_transitions_status_and_sync_status():
+async def test_mark_sync_failed_returns_source_on_guard_miss(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _make_source(sync_status=SkillSyncStatus.SYNCING)
+    service = SkillSyncSourceCrudService()
+
+    result = await service.mark_sync_failed(source, "boom")
+
+    assert result is source
+
+
+@pytest.mark.asyncio
+async def test_mark_deleting_transitions_status_and_sync_status(guarded_set_stub):
     source = _make_source(status=SkillSyncSourceStatus.ACTIVE, sync_status=SkillSyncStatus.IDLE)
     service = SkillSyncSourceCrudService()
 
@@ -457,7 +507,21 @@ async def test_mark_deleting_transitions_status_and_sync_status():
     assert result.status == SkillSyncSourceStatus.DELETING
     assert result.syncStatus == SkillSyncStatus.PENDING
     assert result.syncMessage is None
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"status": "active", "syncStatus": "idle"},
+        session=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_mark_deleting_raises_on_guard_miss(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _make_source(status=SkillSyncSourceStatus.ACTIVE, sync_status=SkillSyncStatus.IDLE)
+    service = SkillSyncSourceCrudService()
+
+    with pytest.raises(ConcurrentModificationException):
+        await service.mark_deleting(source)
 
 
 @pytest.mark.asyncio
@@ -470,7 +534,7 @@ async def test_mark_deleting_rejects_when_already_deleting():
 
 
 @pytest.mark.asyncio
-async def test_restore_after_delete_failure_sets_active_and_failed():
+async def test_restore_after_delete_failure_sets_active_and_failed(guarded_set_stub):
     source = _make_source(status=SkillSyncSourceStatus.DELETING, sync_status=SkillSyncStatus.SYNCING)
     service = SkillSyncSourceCrudService()
 
@@ -479,4 +543,15 @@ async def test_restore_after_delete_failure_sets_active_and_failed():
     assert result.status == SkillSyncSourceStatus.ACTIVE
     assert result.syncStatus == SkillSyncStatus.FAILED
     assert result.syncMessage == "delete failed"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(source, expected={"status": "deleting"})
+
+
+@pytest.mark.asyncio
+async def test_restore_after_delete_failure_returns_source_on_guard_miss(guarded_set_stub):
+    guarded_set_stub.return_value = False
+    source = _make_source(status=SkillSyncSourceStatus.DELETING, sync_status=SkillSyncStatus.SYNCING)
+    service = SkillSyncSourceCrudService()
+
+    result = await service.restore_after_delete_failure(source, "delete failed")
+
+    assert result is source

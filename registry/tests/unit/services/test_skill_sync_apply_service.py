@@ -174,7 +174,7 @@ async def test_apply_continues_after_one_skill_write_failure_and_records_error()
     job = SimpleNamespace(skillErrors=[])
     service = _service()
     service.list_live_skills = AsyncMock(return_value=[])
-    service._apply_discovered_skill = AsyncMock(side_effect=[RuntimeError("write failed"), (True, (0, 2, 0))])
+    service._apply_discovered_skill = AsyncMock(side_effect=[RuntimeError("write failed"), ("created", (0, 2, 0))])
     first = _discovered()
     second = _discovered()
     second.upstream_id = "skills/second"
@@ -202,7 +202,7 @@ async def test_apply_deletes_stale_skill_and_counts_existing_update():
     service = _service()
     service.list_live_skills = AsyncMock(return_value=[stale, existing])
     service._delete_skill = AsyncMock(return_value=2)
-    service._apply_discovered_skill = AsyncMock(return_value=(False, (1, 2, 3)))
+    service._apply_discovered_skill = AsyncMock(return_value=("updated", (1, 2, 3)))
 
     summary = await service.apply_discovered_skills(
         source=source,
@@ -422,7 +422,7 @@ async def test_apply_passes_the_syncing_users_name_to_new_skills():
     source = SimpleNamespace(id=PydanticObjectId())
     service = _service(user_service=_user_service(SimpleNamespace(name="Jane Doe", username="jane")))
     service.list_live_skills = AsyncMock(return_value=[])
-    service._apply_discovered_skill = AsyncMock(return_value=(True, (0, 0, 0)))
+    service._apply_discovered_skill = AsyncMock(return_value=("created", (0, 0, 0)))
 
     await service.apply_discovered_skills(
         source=source,
@@ -469,8 +469,36 @@ async def test_create_skill_uses_snapshot_metadata_and_grants_owner():
 
 
 @pytest.mark.asyncio
-async def test_update_skill_replaces_synced_fields_and_preserves_registry_bookkeeping():
+async def test_apply_counts_deleted_skill_as_skipped_not_failed():
+    source = SimpleNamespace(id=PydanticObjectId())
+    existing = SimpleNamespace(id=PydanticObjectId(), sourceMetadata={"upstreamId": f"{source.id}:skills/demo"})
+    job = SimpleNamespace(skillErrors=[])
+    service = _service()
+    service.list_live_skills = AsyncMock(return_value=[existing])
+    service._apply_discovered_skill = AsyncMock(return_value=("deleted", (0, 0, 0)))
+
+    summary = await service.apply_discovered_skills(
+        source=source,
+        job=job,
+        discovery=DiscoveryResult(skills=[_discovered()], errors=[], summary=SkillSyncDiscoverySummary()),
+        user_id=str(PydanticObjectId()),
+        commit_sha="a" * 40,
+        request_snapshot=_snapshot(),
+    )
+
+    assert summary.skillsSkippedDeleted == 1
+    assert summary.skillsUpdated == 0
+    assert summary.skillsFailed == 0
+    assert job.skillErrors == []
+
+
+@pytest.mark.asyncio
+async def test_update_skill_replaces_synced_fields_and_preserves_registry_bookkeeping(monkeypatch):
+    initial_updated_at = datetime(2026, 1, 1, tzinfo=UTC)
+    guarded_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.guarded_set", guarded_mock)
     existing = SimpleNamespace(
+        id=PydanticObjectId(),
         displayTitle="Manual title",
         description="old",
         body="old",
@@ -484,8 +512,7 @@ async def test_update_skill_replaces_synced_fields_and_preserves_registry_bookke
         fileCount=0,
         sourceMetadata={"sourceId": "source-1"},
         version=4,
-        updatedAt=None,
-        save=AsyncMock(),
+        updatedAt=initial_updated_at,
     )
     now = datetime.now(UTC)
     discovered = _discovered()
@@ -493,6 +520,7 @@ async def test_update_skill_replaces_synced_fields_and_preserves_registry_bookke
     discovered.category = "synced"
     discovered.always_apply = False
     discovered.tags = ["synced"]
+    session = MagicMock()
 
     await SkillSyncApplyService._update_skill(
         existing,
@@ -501,7 +529,7 @@ async def test_update_skill_replaces_synced_fields_and_preserves_registry_bookke
         _snapshot(),
         now,
         version=5,
-        session=MagicMock(),
+        session=session,
     )
 
     assert existing.description == "Demo skill"
@@ -515,7 +543,31 @@ async def test_update_skill_replaces_synced_fields_and_preserves_registry_bookke
     assert existing.tags == ["manual"]
     assert existing.sourceMetadata["sourceId"] == "source-1"
     assert existing.sourceMetadata["commitSha"] == "a" * 40
-    existing.save.assert_awaited_once()
+    guarded_mock.assert_awaited_once_with(existing, expected={"updatedAt": initial_updated_at}, session=session)
+
+
+@pytest.mark.asyncio
+async def test_update_skill_raises_concurrent_modification_on_guard_miss(monkeypatch):
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.guarded_set", AsyncMock(return_value=False))
+    existing = SimpleNamespace(
+        id=PydanticObjectId(),
+        sourceMetadata={},
+        version=4,
+        updatedAt=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    with pytest.raises(ConcurrentModificationException):
+        await SkillSyncApplyService._update_skill(
+            existing,
+            _discovered(),
+            "a" * 40,
+            _snapshot(),
+            datetime.now(UTC),
+            version=5,
+            session=MagicMock(),
+        )
 
 
 @pytest.mark.asyncio
@@ -563,10 +615,12 @@ async def test_apply_one_skill_shares_transaction_across_skill_files_and_acl(mon
     monkeypatch.setattr("registry.services.skill_sync_apply_service.MongoDB.get_client", lambda: client)
     service = _service()
     existing = SimpleNamespace(id=PydanticObjectId(), version=1)
+    fresh = SimpleNamespace(id=existing.id, version=1)
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.Skill.find_one", AsyncMock(return_value=fresh))
     service._update_skill = AsyncMock()
     service._sync_skill_files = AsyncMock(return_value=(1, 2, 3))
 
-    _, counts = await service._apply_discovered_skill(
+    outcome_kind, counts = await service._apply_discovered_skill(
         existing=existing,
         discovered=_discovered(),
         source=SimpleNamespace(id=PydanticObjectId()),
@@ -577,20 +631,61 @@ async def test_apply_one_skill_shares_transaction_across_skill_files_and_acl(mon
         now=datetime.now(UTC),
     )
 
+    assert outcome_kind == "updated"
     assert counts == (1, 2, 3)
+    assert service._update_skill.await_args.args[0] is fresh
     assert service._update_skill.await_args.kwargs["session"] is service._sync_skill_files.await_args.kwargs["session"]
 
 
 @pytest.mark.asyncio
-async def test_retried_update_bumps_the_version_only_once(monkeypatch):
+async def test_apply_discovered_skill_returns_deleted_marker_when_reread_missing(monkeypatch):
+    client = MagicMock(start_session=MagicMock(return_value=_FakeSessionContext()))
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.MongoDB.get_client", lambda: client)
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.Skill.find_one", AsyncMock(return_value=None))
+    service = _service()
+    service._update_skill = AsyncMock()
+    service._sync_skill_files = AsyncMock()
+    existing = SimpleNamespace(id=PydanticObjectId(), version=1)
+
+    outcome_kind, counts = await service._apply_discovered_skill(
+        existing=existing,
+        discovered=_discovered(),
+        source=SimpleNamespace(id=PydanticObjectId()),
+        commit_sha="a" * 40,
+        request_snapshot=_snapshot(),
+        author_id=PydanticObjectId(),
+        author_name="Jane Doe",
+        now=datetime.now(UTC),
+    )
+
+    assert (outcome_kind, counts) == ("deleted", (0, 0, 0))
+    service._update_skill.assert_not_awaited()
+    service._sync_skill_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retried_update_rereads_and_computes_version_from_fresh_copy(monkeypatch):
     session = _FakeSession(attempts=2)
     client = MagicMock(start_session=MagicMock(return_value=_FakeSessionContext(session)))
     monkeypatch.setattr("registry.services.skill_sync_apply_service.MongoDB.get_client", lambda: client)
+    guarded_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.guarded_set", guarded_mock)
     service = _service()
-    existing = SimpleNamespace(id=PydanticObjectId(), version=4, sourceMetadata={}, save=AsyncMock())
+    skill_id = PydanticObjectId()
+    existing = SimpleNamespace(id=skill_id, version=4, sourceMetadata={}, updatedAt=None)
+    fresh_attempt_1 = SimpleNamespace(
+        id=skill_id, version=4, sourceMetadata={}, updatedAt=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    fresh_attempt_2 = SimpleNamespace(
+        id=skill_id, version=5, sourceMetadata={}, updatedAt=datetime(2026, 1, 2, tzinfo=UTC)
+    )
+    monkeypatch.setattr(
+        "registry.services.skill_sync_apply_service.Skill.find_one",
+        AsyncMock(side_effect=[fresh_attempt_1, fresh_attempt_2]),
+    )
     service._sync_skill_files = AsyncMock(return_value=(1, 0, 0))
 
-    created, counts = await service._apply_discovered_skill(
+    outcome_kind, counts = await service._apply_discovered_skill(
         existing=existing,
         discovered=_discovered(),
         source=SimpleNamespace(id=PydanticObjectId()),
@@ -602,9 +697,10 @@ async def test_retried_update_bumps_the_version_only_once(monkeypatch):
     )
 
     assert session.with_transaction_calls == 1
-    assert existing.save.await_count == 2
-    assert existing.version == 5
-    assert (created, counts) == (False, (1, 0, 0))
+    assert guarded_mock.await_count == 2
+    assert fresh_attempt_1.version == 5
+    assert fresh_attempt_2.version == 6
+    assert (outcome_kind, counts) == ("updated", (1, 0, 0))
 
 
 @pytest.mark.asyncio
@@ -617,7 +713,7 @@ async def test_retried_create_builds_a_new_skill_each_attempt(monkeypatch):
     service._create_skill = AsyncMock(side_effect=built)
     service._sync_skill_files = AsyncMock(return_value=(0, 2, 0))
 
-    created, counts = await service._apply_discovered_skill(
+    outcome_kind, counts = await service._apply_discovered_skill(
         existing=None,
         discovered=_discovered(),
         source=SimpleNamespace(id=PydanticObjectId()),
@@ -630,7 +726,7 @@ async def test_retried_create_builds_a_new_skill_each_attempt(monkeypatch):
 
     assert service._create_skill.await_count == 2
     assert [call.args[0] for call in service._sync_skill_files.await_args_list] == [skill.id for skill in built]
-    assert (created, counts) == (True, (0, 2, 0))
+    assert (outcome_kind, counts) == ("created", (0, 2, 0))
 
 
 @pytest.mark.asyncio
@@ -702,6 +798,7 @@ async def test_apply_discovered_skill_enqueues_auto_scan_with_none_requester(moc
     monkeypatch.setattr("registry.services.skill_sync_apply_service.MongoDB.get_client", lambda: client)
     service = _service()
     existing = SimpleNamespace(id=PydanticObjectId(), version=1)
+    monkeypatch.setattr("registry.services.skill_sync_apply_service.Skill.find_one", AsyncMock(return_value=existing))
     service._update_skill = AsyncMock()
     service._sync_skill_files = AsyncMock(return_value=(1, 2, 3))
 
