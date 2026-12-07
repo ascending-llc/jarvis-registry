@@ -63,6 +63,11 @@ _CONCURRENT_MODIFICATION_MESSAGE = "Skill was modified concurrently; reload and 
 _MONGO_WRITE_CONFLICT_CODE = 112
 
 
+def _skill_conflict() -> HTTPException:
+    """Build the 409 returned when a skill write lost a race with another writer."""
+    return concurrent_modification_error(ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE))
+
+
 def _is_write_conflict(exc: OperationFailure) -> bool:
     """Detect MongoDB WriteConflict so racing writers can be surfaced as 409 instead of 500."""
     return exc.code == _MONGO_WRITE_CONFLICT_CODE or "WriteConflict" in (exc.details or {}).get("errorLabels", [])
@@ -651,9 +656,7 @@ class SkillService:
                     skill.version += 1
                     skill.updatedAt = now
                     if not await guarded_set(skill, expected={"updatedAt": snapshot}, session=mongo_session):
-                        raise concurrent_modification_error(
-                            ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                        )
+                        raise _skill_conflict()
                     await enqueue_skill_scan(
                         skill_id,
                         trigger=SkillScanTriggerType.AUTO,
@@ -662,9 +665,7 @@ class SkillService:
                     )
         except OperationFailure as e:
             if _is_write_conflict(e):
-                raise concurrent_modification_error(
-                    ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                ) from e
+                raise _skill_conflict() from e
             raise
         return _file_metadata(saved), created
 
@@ -711,9 +712,7 @@ class SkillService:
                     skill.version += 1
                     skill.updatedAt = now
                     if not await guarded_set(skill, expected={"updatedAt": snapshot}, session=mongo_session):
-                        raise concurrent_modification_error(
-                            ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                        )
+                        raise _skill_conflict()
                     await enqueue_skill_scan(
                         skill_id,
                         trigger=SkillScanTriggerType.AUTO,
@@ -722,9 +721,7 @@ class SkillService:
                     )
         except OperationFailure as e:
             if _is_write_conflict(e):
-                raise concurrent_modification_error(
-                    ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                ) from e
+                raise _skill_conflict() from e
             raise
 
     async def update_skill(
@@ -800,9 +797,7 @@ class SkillService:
                     skill.version += 1
                     skill.updatedAt = datetime.now(UTC)
                     if not await guarded_set(skill, expected={"updatedAt": snapshot}, session=mongo_session):
-                        raise concurrent_modification_error(
-                            ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                        )
+                        raise _skill_conflict()
                     await enqueue_skill_scan(
                         skill_id,
                         trigger=SkillScanTriggerType.AUTO,
@@ -818,9 +813,7 @@ class SkillService:
             # scan can abort this edit with a WriteConflict; surface it as a retryable 409 like the
             # file write paths, not a generic 500.
             if _is_write_conflict(e):
-                raise concurrent_modification_error(
-                    ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                ) from e
+                raise _skill_conflict() from e
             raise
 
         return skill, await self._list_skill_files(skill_id), permissions
@@ -855,9 +848,7 @@ class SkillService:
             # can abort this deletion with a WriteConflict; surface it as a retryable 409 like the
             # other skill write paths, not a generic 500.
             if _is_write_conflict(e):
-                raise concurrent_modification_error(
-                    ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
-                ) from e
+                raise _skill_conflict() from e
             raise
 
     async def toggle_skill(
@@ -877,7 +868,7 @@ class SkillService:
         skill.enabled = enabled
         skill.updatedAt = datetime.now(UTC)
         if not await guarded_set(skill, expected={"updatedAt": snapshot}):
-            raise concurrent_modification_error(ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE))
+            raise _skill_conflict()
         return skill
 
     @staticmethod

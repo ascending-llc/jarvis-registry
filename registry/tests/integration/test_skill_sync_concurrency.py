@@ -288,7 +288,8 @@ async def test_sync_start_after_config_change_fails_job_and_does_not_mark_syncin
         assert stored_job.status == SkillSyncJobStatus.FAILED.value
         assert stored_job.error == "Source configuration changed before execution"
         assert stored_source is not None
-        assert stored_source.syncStatus != SkillSyncStatus.SYNCING.value
+        assert stored_source.syncStatus == SkillSyncStatus.FAILED.value
+        assert stored_source.syncMessage == "Source configuration changed before execution"
         assert stored_source.ref == "new-branch"
         github_service.download_tarball.assert_not_awaited()
 
