@@ -449,7 +449,7 @@ class TestRefreshServerCapabilities:
 
         from registry.services.server_service import ServerServiceV1
 
-        # Mock 所有必需的依赖
+        # Mock all required dependencies
         mock_user_service = Mock()
         mock_token_service = Mock()
         mock_oauth_service = Mock()
@@ -465,14 +465,14 @@ class TestRefreshServerCapabilities:
 
     @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
     async def test_refresh_server_capabilities_success(self, server_service, mock_server, federation_id, guarded_write):
-        """测试成功获取服务器能力"""
+        """Refreshing a reachable server stores its capabilities."""
         from unittest.mock import patch
 
         mock_server.federationRefId = federation_id
         mock_server.federationMetadata = None
         # Mock get_server_by_id
         with patch.object(server_service, "get_server_by_id", return_value=mock_server):
-            # Mock retrieve_tools_and_capabilities_from_server - 成功返回
+            # Mock retrieve_tools_and_capabilities_from_server - successful result
             mock_tools = [{"name": "tool1"}, {"name": "tool2"}]
             mock_resources = [{"uri": "file://test.txt"}]
             mock_prompts = [{"name": "prompt1"}]
@@ -497,7 +497,7 @@ class TestRefreshServerCapabilities:
                     assert mock_server.config["resourceTemplates"] == [{"uriTemplate": "file://{path}"}]
                     assert mock_server.config["prompts"] == mock_prompts
 
-                    # 验证返回结果
+                    # Verify the returned result
                     assert result["status"] == "success"
                     assert result["server"] == mock_server
                     assert "Successfully refreshed capabilities" in result["status_message"]
@@ -505,10 +505,10 @@ class TestRefreshServerCapabilities:
                     assert result["last_checked"] is not None
                     assert result["response_time_ms"] is None
 
-                    # 验证 lastConnected 被设置
+                    # Verify lastConnected is set
                     assert mock_server.lastConnected is not None
 
-                    # 验证 lastError 和 errorMessage 被清除
+                    # Verify lastError and errorMessage are cleared
                     assert mock_server.lastError is None
                     assert mock_server.errorMessage is None
 
@@ -522,16 +522,16 @@ class TestRefreshServerCapabilities:
     async def test_refresh_server_capabilities_mcp_unreachable(
         self, server_service, mock_server, guarded_write, guard_hits
     ):
-        """测试 MCP 服务器不可达时的失败路径"""
+        """Failure path when the MCP server is unreachable."""
         from unittest.mock import patch
 
         guarded_write.return_value = guard_hits
-        # 保存初始的 lastConnected 值
+        # Save the initial lastConnected value
         initial_last_connected = mock_server.lastConnected
 
         # Mock get_server_by_id
         with patch.object(server_service, "get_server_by_id", return_value=mock_server):
-            # Mock retrieve_tools_and_capabilities_from_server - 失败返回
+            # Mock retrieve_tools_and_capabilities_from_server - failed result
             error_message = "Connection timeout: Failed to connect to MCP server"
 
             with patch.object(
@@ -543,20 +543,20 @@ class TestRefreshServerCapabilities:
                 with patch.object(server_service, "schedule_vector_sync"):
                     result = await server_service.refresh_server_capabilities(server_id="test-id", user_id="user-123")
 
-                    # 验证返回结果
+                    # Verify the returned result
                     assert result["status"] == "failed"
                     assert result["server"] == mock_server
                     assert error_message in result["status_message"]
                     assert result["write_conflicted"] is (not guard_hits)
                     assert result["last_checked"] is not None
 
-                    # 验证 lastConnected 不被更新（保持初始值）
+                    # Verify lastConnected is not updated (keeps its initial value)
                     assert mock_server.lastConnected == initial_last_connected
 
-                    # 验证 lastError 被设置
+                    # Verify lastError is set
                     assert mock_server.lastError is not None
 
-                    # 验证 errorMessage 被设置
+                    # Verify errorMessage is set
                     assert mock_server.errorMessage == error_message
 
                     guarded_write.assert_awaited_once_with(mock_server, expected={"updatedAt": mock_server.updatedAt})
@@ -632,21 +632,21 @@ class TestRefreshServerCapabilities:
         sync.assert_not_called()
 
     async def test_refresh_server_capabilities_invalid_server_id(self, server_service):
-        """测试无效的 server_id 抛出 ValueError"""
+        """An invalid server_id raises ValueError."""
         from unittest.mock import patch
 
-        # Mock get_server_by_id 返回 None
+        # Mock get_server_by_id to return None
         with patch.object(server_service, "get_server_by_id", return_value=None):
             with pytest.raises(ValueError, match="Server not found"):
                 await server_service.refresh_server_capabilities(server_id="invalid-id", user_id="user-123")
 
     async def test_refresh_server_capabilities_triggers_weaviate_sync(self, server_service, mock_server):
-        """测试成功刷新时触发 Weaviate 同步"""
+        """A successful refresh triggers a Weaviate sync."""
         from unittest.mock import patch
 
         # Mock get_server_by_id
         with patch.object(server_service, "get_server_by_id", return_value=mock_server):
-            # Mock retrieve_tools_and_capabilities_from_server - 成功返回
+            # Mock retrieve_tools_and_capabilities_from_server - successful result
             mock_tools = [{"name": "tool1"}]
 
             with patch.object(
@@ -654,23 +654,23 @@ class TestRefreshServerCapabilities:
                 "retrieve_tools_and_capabilities_from_server",
                 return_value=_captured(mock_tools, [], [], {}),
             ):
-                # Mock schedule_vector_sync 并验证调用
+                # Mock schedule_vector_sync and verify the call
                 with patch.object(server_service, "schedule_vector_sync") as mock_sync:
                     await server_service.refresh_server_capabilities(server_id="test-id", user_id="user-123")
 
-                    # 验证 Weaviate 同步被触发，且携带该 server 的 plan
+                    # Verify the Weaviate sync is triggered with this server's plan
                     mock_sync.assert_called_once()
                     plan = mock_sync.call_args.args[0]
                     assert plan.doc is mock_server
                     assert mock_server.vectorSyncPendingAt is not None
 
     async def test_refresh_server_capabilities_updates_tool_count(self, server_service, mock_server):
-        """测试刷新时更新工具数量"""
+        """Refreshing updates the tool count."""
         from unittest.mock import patch
 
         # Mock get_server_by_id
         with patch.object(server_service, "get_server_by_id", return_value=mock_server):
-            # Mock retrieve_tools_and_capabilities_from_server - 返回3个工具
+            # Mock retrieve_tools_and_capabilities_from_server - returns 3 tools
             mock_tools = [{"name": "tool1"}, {"name": "tool2"}, {"name": "tool3"}]
 
             with patch.object(
@@ -682,10 +682,10 @@ class TestRefreshServerCapabilities:
                 with patch.object(server_service, "schedule_vector_sync"):
                     await server_service.refresh_server_capabilities(server_id="test-id", user_id="user-123")
 
-                    # 验证 numTools 被更新
+                    # Verify numTools is updated
                     assert mock_server.numTools == 3
 
-                    # 验证工具信息在 config 中
+                    # Verify the tool information is in config
                     assert "toolFunctions" in mock_server.config
                     assert len(mock_server.config["toolFunctions"]) == 3
 
