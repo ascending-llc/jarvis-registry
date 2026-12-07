@@ -65,8 +65,8 @@ changed meanwhile. Reload and refresh again.
 The following lower-severity or cross-repo concurrency findings were identified during AS-2061–AS-2066 and are deliberately deferred:
 
 1. **Group `memberIds` overwritten by a stale directory snapshot.**
-   - **Where:** `registry/src/registry/services/group_service.py:128-145` (`group.set({"memberIds": member_oids})` after a slow directory call).
-   - **Race:** Login sync writes the same field at `registry/src/registry/services/group_service.py:65` and `119`.
+   - **Where:** `registry/src/registry/services/group_service.py:121-145` (`ensure_group_principal_exists` calls `group.set({"memberIds": member_oids})` after a slow directory call).
+   - **Race:** Login sync writes the same field in `_add_user_to_known_groups` (`registry/src/registry/services/group_service.py:65`) and `_remove_user_from_stale_groups` (`:119`).
    - **Consequence:** A removed member regains group ACL access until their next login.
    - **Intended fix:** Compute the delta and apply `$addToSet` / `$pullAll`, or guard on a membership revision.
 
@@ -83,19 +83,19 @@ The following lower-severity or cross-repo concurrency findings were identified 
    - **Intended fix:** Lock the resource by writing a guard document inside the same transaction.
 
 4. **Device-code status overwrite.**
-   - **Where:** `auth-server/src/auth_server/routes/oauth_flow.py:396-406,419-427` calling `update_device_code` in `registry-pkgs/src/registry_pkgs/core/oauth_state_store.py:433-447`.
+   - **Where:** `_finish_device_callback` and `_finish_device_failure` (`auth-server/src/auth_server/routes/oauth_flow.py:396-406,419-427`) call `update_device_code` (`registry-pkgs/src/registry_pkgs/core/oauth_state_store.py:433-447`).
    - **Race:** Concurrent state transitions write the device-code payload with no compare on `status`.
    - **Consequence:** A denied or failed device code can be flipped to approved.
    - **Intended fix:** A Redis Lua compare-and-set guarded on `status == "pending"`.
 
 5. **Duplicate `NodeRun` rows.**
-   - **Where:** `registry-pkgs/src/registry_pkgs/models/workflow.py:590-591` (non-unique `(workflow_run_id, node_id)` index) and writers that find then `save()`/`insert()` in `registry-pkgs/src/registry_pkgs/workflows/control/wrapper.py:346-395`, `registry-pkgs/src/registry_pkgs/workflows/persistence.py:280-332`, and `registry-pkgs/src/registry_pkgs/workflows/runner.py:663-671`.
+   - **Where:** `NodeRun.Settings.indexes` (`registry-pkgs/src/registry_pkgs/models/workflow.py:592`, non-unique `(workflow_run_id, node_id)` index) and writers that find then `save()`/`insert()`: `_record_attempt_start` / `_record_attempt_result` (`registry-pkgs/src/registry_pkgs/workflows/control/wrapper.py:346-395`), `_upsert_node_run` (`registry-pkgs/src/registry_pkgs/workflows/persistence.py:280-332`), and `_finalize_dangling_node_runs` (`registry-pkgs/src/registry_pkgs/workflows/runner.py:663-671`).
    - **Race:** Concurrent writers for the same `(workflow_run_id, node_id)` could both miss the find and insert duplicate rows. Writes are serialized by the run lease today.
    - **Consequence:** Duplicate node-run records if the lease assumption is ever violated or relaxed.
    - **Intended fix:** Add a unique index on `(workflow_run_id, node_id)` and switch writers to upsert if the lease assumption ever changes.
 
 6. **Model-source in-use check, then act.**
-   - **Where:** `registry/src/registry/api/v1/model_source/model_source_routes.py:271` (`delete_model_source` checks `is_in_use`, then soft-deletes) and `registry/src/registry/services/model_gateway_selection_service.py:40-51` (`set_default_workflow_model` validates, then writes).
+   - **Where:** `registry/src/registry/api/v1/model_source/model_source_routes.py:274-282` (`delete_model_source` checks `is_in_use`, then soft-deletes) and `registry/src/registry/services/model_gateway_selection_service.py:40-51` (`set_default_workflow_model` validates, then writes).
    - **Race:** A workflow save or selection update referencing the model source can land between the `is_in_use` check and the soft delete.
    - **Consequence:** A gateway selection or workflow node points at a soft-deleted model source.
    - **Intended fix:** Use a reference-guard document, or re-check references inside a single transaction.
