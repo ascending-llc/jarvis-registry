@@ -69,6 +69,15 @@ After each stage, stop and wait for the developer's answers before starting the 
 - **Constants**: name non-obvious literals as module-level constants. Put constants shared across modules in `registry/src/registry/constants.py`.
 - **Logging**: use a module-level `logger = logging.getLogger(__name__)`; logging is already configured centrally. Never log passwords, tokens or PII.
 
+### MongoDB document writes
+Other Registry pods, background jobs and Jarvis Chat write the same collections. Beanie's instance `save()` `$set`s every field with `upsert=True`, so a load → slow work → `save()` reverts their changes and re-inserts a deleted document.
+- **Write a loaded document with `guarded_set`** (`registry_pkgs.database.guarded_write`): `await guarded_set(doc, expected={"updatedAt": snapshot}, session=...)`. It writes only the fields that changed since the load, runs the model's `Update` hooks, and never upserts. `expected` is usually the loaded `updatedAt`, but it can be any filter on stored values (`version`, `status`). Take its values right after the load, before anything changes them in memory.
+- **The default diff needs `use_state_management = True`** on the model: it diffs against the state saved at load. On a model without it, pass explicit `fields=`, or the call raises `RuntimeError`.
+- **`False` means the document changed or was deleted** and nothing was written. On a user-initiated write, raise `ConcurrentModificationException` (`registry_pkgs.core.exceptions`; deliberately not a `ValueError`). The route returns `concurrent_modification_error(exc)` (409, `registry.schemas.errors`). Routes that call `start_transaction()` map `is_transient_transaction_error(exc)` to the same 409.
+- **The guard field must advance on every write.** `guarded_set` runs only hooks registered for `Update`, so a model guarded on `updatedAt` registers its timestamp hook with `@before_event(Insert, Replace, Save, SaveChanges, Update)`. A test enforces this for every `GuardedDocumentMixin` model that has `updatedAt`. Never prefix a hook name with `_`: Beanie silently skips it.
+- **With explicit `fields=`**, `guarded_set` also writes every top-level field a hook changed (`updatedAt`, `vectorContentHash`), computed from the whole in-memory document. Undo in-memory changes you don't mean to persist before calling it, or the stored hash won't match the stored content.
+- **`GuardedDocumentMixin`** on a model makes instance `save`, `save_changes`, `replace`, `set` and `update` raise `TypeError`. `insert()`, `delete()` and class-level query updates still work.
+
 ### Error handling
 - Catch specific exception types (no bare `except:`), and chain re-raised exceptions with `from e`.
 - **Response shape**: the Registry's own REST API returns FastAPI's `{"detail": "..."}`. Protocol endpoints follow their spec instead: OAuth/OIDC endpoints in `auth-server` (RFC 6749 `error` / `error_description`), MCP proxy routes (JSON-RPC errors), and the MCP registry spec routes in `mcp_registry_routes.py` (problem+json).

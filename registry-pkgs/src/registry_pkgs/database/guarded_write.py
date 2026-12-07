@@ -140,7 +140,9 @@ async def guarded_set(
     - ``fields`` given: ``$set`` those top-level or dotted paths from the current state; paths whose value is
       ``None`` are ``$unset``. Every top-level field a hook changed (``updatedAt``, a content hash) is added
       to the list, so the write still advances ``updatedAt`` and the next writer's guard sees the change. A
-      listed path nested under such a field is replaced by the whole field.
+      listed path nested under such a field is replaced by the whole field. Hooks read the whole in-memory
+      document, so undo any in-memory change you do not mean to persist before the call: a content hash
+      recomputed from an unsaved field would otherwise be stored without the content it describes.
 
     The write is ``find_one_and_update({"_id": doc.id, **expected}, ...)`` without upsert. On success the
     stored document is merged back into ``doc`` (including fields other writers changed since the load) and
