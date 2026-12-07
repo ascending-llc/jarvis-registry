@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from beanie import PydanticObjectId
 from fastapi import HTTPException
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from registry.schemas.acl_schema import ResourcePermissions
 from registry.schemas.workflow_api_schemas import (
@@ -1828,6 +1828,44 @@ async def test_toggle_workflow_status_disable_conflict_skips_cascade(monkeypatch
 
     guarded_mock.assert_awaited_once()
     cascade_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("error", "expect_logged"),
+    [
+        pytest.param(
+            OperationFailure("WriteConflict", code=112, details={"errorLabels": ["TransientTransactionError"]}),
+            False,
+            id="transient-not-logged",
+        ),
+        pytest.param(OperationFailure("boom", code=2), True, id="non-transient-logged"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_toggle_workflow_status_logs_only_non_transient_mongo_errors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: OperationFailure, expect_logged: bool
+):
+    """A transient write conflict in the disable transaction is re-raised without an error log (the route maps it
+    to 409); any other Mongo error is still logged."""
+    fake_wf = _FakeWorkflow()
+    fake_wf.enabled = True
+    fake_wf.version = 5
+
+    async def fake_get(self, workflow_id, session=None):
+        return fake_wf
+
+    monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+    monkeypatch.setattr(workflow_service, "guarded_set", AsyncMock(side_effect=error))
+    monkeypatch.setattr(workflow_service.MongoDB, "get_client", _FakeTxnClient)
+
+    with caplog.at_level(logging.ERROR, logger=workflow_service.__name__), pytest.raises(OperationFailure) as exc_info:
+        await WorkflowService(acl_service=AsyncMock()).toggle_workflow_status(
+            workflow_id=str(fake_wf.id), enabled=False
+        )
+
+    assert exc_info.value is error
+    logged = any("Error toggling workflow" in r.getMessage() for r in caplog.records)
+    assert logged is expect_logged
 
 
 @pytest.mark.asyncio
