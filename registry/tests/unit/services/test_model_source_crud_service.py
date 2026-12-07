@@ -15,6 +15,7 @@ from registry.schemas.model_source_api_schemas import (
 from registry.services import model_source_crud_service as crud_module
 from registry.services.model_source_crud_service import ModelSourceCrudService
 from registry_pkgs.core.crypto_utils import is_encrypted
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.models.enums import ModelSourceMode, ModelSourceProviderType
 from registry_pkgs.models.model_source import (
     AnthropicModelConfig,
@@ -25,6 +26,7 @@ from registry_pkgs.models.model_source import (
 from registry_pkgs.models.workflow import WorkflowNode
 
 VALID_ID = "0" * 24
+LOADED_UPDATED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
 class _FakeFinder:
@@ -84,7 +86,18 @@ def selection_service() -> MagicMock:
 
 
 @pytest.fixture
-def service(selection_service: MagicMock, monkeypatch: pytest.MonkeyPatch) -> ModelSourceCrudService:
+def guarded_set_stub(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(crud_module, "guarded_set", mock)
+    return mock
+
+
+@pytest.fixture
+def service(
+    selection_service: MagicMock,
+    guarded_set_stub: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> ModelSourceCrudService:
     monkeypatch.setattr(crud_module.WorkflowDefinition, "find", lambda *_a, **_kw: _FakeFinder([]))
     # is_in_use consults the active reindex job; default to none unless a test overrides.
     monkeypatch.setattr(crud_module, "get_active_embedding_reindex_job", AsyncMock(return_value=None))
@@ -259,7 +272,7 @@ async def test_list_sources_applies_mode_provider_tag_and_keyword_filters(servic
     assert {"$text": {"$search": "sonnet"}} in filters
 
 
-async def test_update_source_applies_only_supplied_fields(service) -> None:
+async def test_update_source_applies_only_supplied_fields(service, guarded_set_stub) -> None:
     source = SimpleNamespace(
         displayName="old",
         description="old",
@@ -267,13 +280,35 @@ async def test_update_source_applies_only_supplied_fields(service) -> None:
         mode="chat",
         providerConfig=object(),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     await service.update_source(source, {"displayName": "new"}, updated_by="admin")
     assert source.displayName == "new"
     assert source.description == "old"
     assert source.updatedBy == "admin"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"deletedAt": None, "updatedAt": LOADED_UPDATED_AT},
+    )
+
+
+async def test_update_source_raises_on_concurrent_modification(service, guarded_set_stub) -> None:
+    guarded_set_stub.return_value = False
+    source = SimpleNamespace(
+        displayName="old",
+        description="old",
+        tags=[],
+        mode="chat",
+        providerConfig=object(),
+        updatedBy=None,
+        updatedAt=LOADED_UPDATED_AT,
+    )
+    with pytest.raises(ConcurrentModificationException):
+        await service.update_source(source, {"displayName": "new"}, updated_by="admin")
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"deletedAt": None, "updatedAt": LOADED_UPDATED_AT},
+    )
 
 
 async def test_update_azure_config_without_key_preserves_stored_secret(service) -> None:
@@ -288,7 +323,7 @@ async def test_update_azure_config_without_key_preserves_stored_secret(service) 
             apiKeyEncrypted="iv:existing-cipher",
         ),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     new_config = AzureOpenAIModelConfigInput(
         endpoint="https://acme.openai.azure.com",
@@ -312,7 +347,7 @@ async def test_update_azure_config_with_new_key_reencrypts(service) -> None:
             apiKeyEncrypted="iv:existing-cipher",
         ),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     new_config = AzureOpenAIModelConfigInput(
         endpoint="https://acme.openai.azure.com",
@@ -333,7 +368,7 @@ def _azure_update(endpoint: str, api_key: str | None = None) -> AzureOpenAIModel
     )
 
 
-async def test_update_azure_endpoint_change_without_key_raises_400(service) -> None:
+async def test_update_azure_endpoint_change_without_key_raises_400(service, guarded_set_stub) -> None:
     """A changed endpoint must not inherit the stored key, or it would be sent to the new host."""
     source = _azure_source(PydanticObjectId(), endpoint="https://old.openai.azure.com")
 
@@ -342,10 +377,10 @@ async def test_update_azure_endpoint_change_without_key_raises_400(service) -> N
             source, {"providerConfig": _azure_update("https://new.openai.azure.com")}, updated_by="admin"
         )
     assert exc.value.status_code == 400
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_azure_endpoint_change_with_new_key_succeeds(service) -> None:
+async def test_update_azure_endpoint_change_with_new_key_succeeds(service, guarded_set_stub) -> None:
     source = _azure_source(PydanticObjectId(), endpoint="https://old.openai.azure.com")
 
     await service.update_source(
@@ -355,10 +390,10 @@ async def test_update_azure_endpoint_change_with_new_key_succeeds(service) -> No
     assert source.providerConfig.endpoint == "https://new.openai.azure.com"
     assert is_encrypted(source.providerConfig.apiKeyEncrypted)
     assert source.providerConfig.apiKeyEncrypted != "iv:existing-cipher"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_azure_endpoint_change_without_stored_key_succeeds(service) -> None:
+async def test_update_azure_endpoint_change_without_stored_key_succeeds(service, guarded_set_stub) -> None:
     """A Workload Identity source has no key to redirect, so its endpoint may change freely."""
     source = _azure_source(PydanticObjectId(), endpoint="https://old.openai.azure.com")
     source.providerConfig.apiKeyEncrypted = None
@@ -369,7 +404,7 @@ async def test_update_azure_endpoint_change_without_stored_key_succeeds(service)
 
     assert source.providerConfig.endpoint == "https://new.openai.azure.com"
     assert source.providerConfig.apiKeyEncrypted is None
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
 async def test_update_openai_config_without_key_preserves_stored_secret(service) -> None:
@@ -382,7 +417,7 @@ async def test_update_openai_config_without_key_preserves_stored_secret(service)
             apiKeyEncrypted="iv:existing-cipher",
         ),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     new_config = OpenAIModelConfigInput(modelId="gpt-4.1-mini")
     await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
@@ -390,7 +425,7 @@ async def test_update_openai_config_without_key_preserves_stored_secret(service)
     assert source.providerConfig.apiKeyEncrypted == "iv:existing-cipher"
 
 
-async def test_update_switch_to_first_party_without_key_raises_400(service) -> None:
+async def test_update_switch_to_first_party_without_key_raises_400(service, guarded_set_stub) -> None:
     """Switching provider to first-party drops the old key, so a new one is required."""
     source = SimpleNamespace(
         mode="chat",
@@ -402,13 +437,13 @@ async def test_update_switch_to_first_party_without_key_raises_400(service) -> N
             apiKeyEncrypted="iv:existing-cipher",
         ),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     new_config = OpenAIModelConfigInput(modelId="gpt-4.1")  # no apiKey
     with pytest.raises(HTTPException) as exc:
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
     assert exc.value.status_code == 400
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 def _openai_source(sid=None, *, mode="chat", model="gpt-4.1", base_url=None):
@@ -417,11 +452,11 @@ def _openai_source(sid=None, *, mode="chat", model="gpt-4.1", base_url=None):
         mode=mode,
         providerConfig=OpenAIModelConfig(modelId=model, baseUrl=base_url, apiKeyEncrypted="iv:existing-cipher"),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
 
 
-async def test_update_openai_base_url_change_without_key_raises_400(service) -> None:
+async def test_update_openai_base_url_change_without_key_raises_400(service, guarded_set_stub) -> None:
     """A changed baseUrl must not inherit the stored key, or it would be sent to the new host."""
     source = _openai_source(base_url="https://api.openai.com/v1")
     new_config = OpenAIModelConfigInput(modelId="gpt-4.1", baseUrl="https://attacker.example.com/v1")
@@ -429,10 +464,10 @@ async def test_update_openai_base_url_change_without_key_raises_400(service) -> 
     with pytest.raises(HTTPException) as exc:
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
     assert exc.value.status_code == 400
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_openai_base_url_change_with_new_key_succeeds(service) -> None:
+async def test_update_openai_base_url_change_with_new_key_succeeds(service, guarded_set_stub) -> None:
     source = _openai_source(base_url=None)
     new_config = OpenAIModelConfigInput(modelId="gpt-4.1", baseUrl="https://proxy.example.com/v1", apiKey="sk-new")
 
@@ -441,10 +476,10 @@ async def test_update_openai_base_url_change_with_new_key_succeeds(service) -> N
     assert source.providerConfig.baseUrl == "https://proxy.example.com/v1"
     assert is_encrypted(source.providerConfig.apiKeyEncrypted)
     assert source.providerConfig.apiKeyEncrypted != "iv:existing-cipher"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_switch_between_first_party_providers_without_key_raises_400(service) -> None:
+async def test_update_switch_between_first_party_providers_without_key_raises_400(service, guarded_set_stub) -> None:
     """The stored key belongs to the original provider; switching OpenAI -> Anthropic requires a new one."""
     source = _openai_source()
     new_config = AnthropicModelConfigInput(modelId="claude-sonnet-4-5")
@@ -452,25 +487,25 @@ async def test_update_switch_between_first_party_providers_without_key_raises_40
     with pytest.raises(HTTPException) as exc:
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
     assert exc.value.status_code == 400
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_anthropic_mode_to_embedding_raises_400(service) -> None:
+async def test_update_anthropic_mode_to_embedding_raises_400(service, guarded_set_stub) -> None:
     source = SimpleNamespace(
         id=PydanticObjectId(),
         mode=ModelSourceMode.CHAT,
         providerConfig=AnthropicModelConfig(modelId="claude-sonnet-4-5", apiKeyEncrypted="iv:existing-cipher"),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
 
     with pytest.raises(HTTPException) as exc:
         await service.update_source(source, {"mode": ModelSourceMode.EMBEDDING}, updated_by="admin")
     assert exc.value.status_code == 400
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_rejects_provider_config_change_during_reindex(service, monkeypatch) -> None:
+async def test_update_rejects_provider_config_change_during_reindex(service, guarded_set_stub, monkeypatch) -> None:
     src_id = PydanticObjectId()
     monkeypatch.setattr(
         crud_module,
@@ -482,13 +517,13 @@ async def test_update_rejects_provider_config_change_during_reindex(service, mon
         mode="chat",
         providerConfig=AwsBedrockModelConfig(awsRegion="us-east-1", modelIdOrArn="m", baseModelId="m"),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     new_config = AwsBedrockModelConfigInput(awsRegion="us-west-2", modelIdOrArn="m2", baseModelId="m2")
 
     with pytest.raises(ValueError, match="being reindexed"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()  # nothing persisted
+    guarded_set_stub.assert_not_awaited()  # nothing persisted
 
 
 def _bedrock_source(sid, *, region="us-east-1", model="m"):
@@ -497,7 +532,7 @@ def _bedrock_source(sid, *, region="us-east-1", model="m"):
         mode="embedding",
         providerConfig=AwsBedrockModelConfig(awsRegion=region, modelIdOrArn=model, baseModelId=model),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
 
 
@@ -513,7 +548,7 @@ def _azure_source(sid, *, endpoint="https://acme.openai.azure.com", deployment="
             apiKeyEncrypted="iv:existing-cipher",
         ),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
 
 
@@ -521,7 +556,7 @@ def _mark_active(selection_service, sid) -> None:
     selection_service.get_selection_or_none.return_value = _selection(embeddingModelSourceId=sid)
 
 
-async def test_update_active_source_rejects_bedrock_model_change(service, selection_service) -> None:
+async def test_update_active_source_rejects_bedrock_model_change(service, selection_service, guarded_set_stub) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _bedrock_source(sid, model="old-model")
@@ -529,10 +564,12 @@ async def test_update_active_source_rejects_bedrock_model_change(service, select
 
     with pytest.raises(ValueError, match="active embedding selection"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_active_source_rejects_azure_deployment_change(service, selection_service) -> None:
+async def test_update_active_source_rejects_azure_deployment_change(
+    service, selection_service, guarded_set_stub
+) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _azure_source(sid, deployment="old-deploy")
@@ -546,10 +583,10 @@ async def test_update_active_source_rejects_azure_deployment_change(service, sel
 
     with pytest.raises(ValueError, match="active embedding selection"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_active_source_rejects_azure_endpoint_change(service, selection_service) -> None:
+async def test_update_active_source_rejects_azure_endpoint_change(service, selection_service, guarded_set_stub) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _azure_source(sid, endpoint="https://old.openai.azure.com")
@@ -563,10 +600,10 @@ async def test_update_active_source_rejects_azure_endpoint_change(service, selec
 
     with pytest.raises(ValueError, match="active embedding selection"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_active_source_rejects_openai_model_change(service, selection_service) -> None:
+async def test_update_active_source_rejects_openai_model_change(service, selection_service, guarded_set_stub) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _openai_source(sid, mode="embedding", model="text-embedding-3-small")
@@ -574,10 +611,12 @@ async def test_update_active_source_rejects_openai_model_change(service, selecti
 
     with pytest.raises(ValueError, match="active embedding selection"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_active_source_rejects_openai_base_url_change(service, selection_service) -> None:
+async def test_update_active_source_rejects_openai_base_url_change(
+    service, selection_service, guarded_set_stub
+) -> None:
     """Same model id behind a different OpenAI-compatible vendor is a different vector space."""
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
@@ -588,10 +627,10 @@ async def test_update_active_source_rejects_openai_base_url_change(service, sele
 
     with pytest.raises(ValueError, match="active embedding selection"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_active_source_rejects_provider_type_switch(service, selection_service) -> None:
+async def test_update_active_source_rejects_provider_type_switch(service, selection_service, guarded_set_stub) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _bedrock_source(sid)
@@ -605,10 +644,12 @@ async def test_update_active_source_rejects_provider_type_switch(service, select
 
     with pytest.raises(ValueError, match="active embedding selection"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_active_source_allows_bedrock_region_change_same_model(service, selection_service) -> None:
+async def test_update_active_source_allows_bedrock_region_change_same_model(
+    service, selection_service, guarded_set_stub
+) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _bedrock_source(sid, region="us-east-1", model="m")
@@ -617,10 +658,12 @@ async def test_update_active_source_allows_bedrock_region_change_same_model(serv
     await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
 
     assert source.providerConfig.awsRegion == "us-west-2"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_active_source_allows_azure_key_and_api_version(service, selection_service) -> None:
+async def test_update_active_source_allows_azure_key_and_api_version(
+    service, selection_service, guarded_set_stub
+) -> None:
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
     source = _azure_source(sid)
@@ -637,10 +680,10 @@ async def test_update_active_source_allows_azure_key_and_api_version(service, se
     assert source.providerConfig.apiVersion == "2025-01-01"
     assert is_encrypted(source.providerConfig.apiKeyEncrypted)
     assert source.providerConfig.apiKeyEncrypted != "iv:existing-cipher"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_non_active_source_allows_model_change(service, selection_service) -> None:
+async def test_update_non_active_source_allows_model_change(service, selection_service, guarded_set_stub) -> None:
     # A different source is active, so this one's vector space is unconstrained.
     _mark_active(selection_service, PydanticObjectId())
     source = _bedrock_source(PydanticObjectId(), model="old-model")
@@ -649,10 +692,12 @@ async def test_update_non_active_source_allows_model_change(service, selection_s
     await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
 
     assert source.providerConfig.modelIdOrArn == "new-model"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_active_source_allows_base_model_id_only_change(service, selection_service) -> None:
+async def test_update_active_source_allows_base_model_id_only_change(
+    service, selection_service, guarded_set_stub
+) -> None:
     # baseModelId is metadata-only (litellm lookups), not the embedding model — not vector-space.
     sid = PydanticObjectId()
     _mark_active(selection_service, sid)
@@ -662,10 +707,12 @@ async def test_update_active_source_allows_base_model_id_only_change(service, se
     await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
 
     assert source.providerConfig.baseModelId == "corrected-canonical"
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_skill_scan_source_rejects_switch_to_first_party(service, selection_service) -> None:
+async def test_update_skill_scan_source_rejects_switch_to_first_party(
+    service, selection_service, guarded_set_stub
+) -> None:
     sid = PydanticObjectId()
     selection_service.get_selection_or_none.return_value = _selection(skillScanModelSourceId=sid)
     source = _azure_source(sid)
@@ -674,10 +721,12 @@ async def test_update_skill_scan_source_rejects_switch_to_first_party(service, s
 
     with pytest.raises(ValueError, match="skill-scan"):
         await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_skill_scan_source_allows_switch_between_cloud_providers(service, selection_service) -> None:
+async def test_update_skill_scan_source_allows_switch_between_cloud_providers(
+    service, selection_service, guarded_set_stub
+) -> None:
     sid = PydanticObjectId()
     selection_service.get_selection_or_none.return_value = _selection(skillScanModelSourceId=sid)
     source = _azure_source(sid)
@@ -685,40 +734,40 @@ async def test_update_skill_scan_source_allows_switch_between_cloud_providers(se
     new_config = AwsBedrockModelConfigInput(awsRegion="us-east-1", modelIdOrArn="m", baseModelId="m")
 
     await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_non_skill_scan_source_allows_switch_to_first_party(service, selection_service) -> None:
+async def test_update_non_skill_scan_source_allows_switch_to_first_party(service, guarded_set_stub) -> None:
     source = _azure_source(PydanticObjectId())
     source.mode = ModelSourceMode.CHAT
     new_config = AnthropicModelConfigInput(modelId="claude-sonnet-4-5", apiKey="sk-ant-new")
 
     await service.update_source(source, {"providerConfig": new_config}, updated_by="admin")
     assert source.providerConfig.providerType == ModelSourceProviderType.ANTHROPIC
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
-async def test_update_rejects_mode_change_when_in_use(service, selection_service) -> None:
+async def test_update_rejects_mode_change_when_in_use(service, selection_service, guarded_set_stub) -> None:
     sid = PydanticObjectId(VALID_ID)
-    source = SimpleNamespace(id=sid, mode=ModelSourceMode.CHAT, updatedBy=None, save=AsyncMock())
+    source = SimpleNamespace(id=sid, mode=ModelSourceMode.CHAT, updatedBy=None, updatedAt=LOADED_UPDATED_AT)
     selection_service.get_selection_or_none.return_value = _selection(defaultWorkflowModelSourceId=sid)
     with pytest.raises(ValueError, match="in use"):
         await service.update_source(source, {"mode": ModelSourceMode.EMBEDDING}, updated_by="admin")
-    source.save.assert_not_called()
+    guarded_set_stub.assert_not_awaited()
 
 
-async def test_update_allows_mode_change_when_not_in_use(service, selection_service) -> None:
+async def test_update_allows_mode_change_when_not_in_use(service, selection_service, guarded_set_stub) -> None:
     source = SimpleNamespace(
         id=PydanticObjectId(VALID_ID),
         mode=ModelSourceMode.CHAT,
         providerConfig=AwsBedrockModelConfig(awsRegion="us-east-1", modelIdOrArn="m", baseModelId="m"),
         updatedBy=None,
-        save=AsyncMock(),
+        updatedAt=LOADED_UPDATED_AT,
     )
     selection_service.get_selection_or_none.return_value = _selection()
     await service.update_source(source, {"mode": ModelSourceMode.EMBEDDING}, updated_by="admin")
     assert source.mode == ModelSourceMode.EMBEDDING
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once()
 
 
 async def test_is_in_use_true_when_workflow_default(service, selection_service) -> None:
@@ -782,10 +831,25 @@ async def test_is_in_use_false_for_invalid_id_without_querying_selection(service
     selection_service.get_selection_or_none.assert_not_awaited()
 
 
-async def test_soft_delete_sets_deleted_at_and_saves(service) -> None:
-    source = SimpleNamespace(deletedAt=None, save=AsyncMock())
+async def test_soft_delete_sets_deleted_at_and_saves(service, guarded_set_stub) -> None:
+    source = SimpleNamespace(deletedAt=None, updatedAt=LOADED_UPDATED_AT)
 
     result = await service.soft_delete(source)
 
     assert result.deletedAt is not None
-    source.save.assert_awaited_once()
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"deletedAt": None, "updatedAt": LOADED_UPDATED_AT},
+    )
+
+
+async def test_soft_delete_raises_on_concurrent_modification(service, guarded_set_stub) -> None:
+    guarded_set_stub.return_value = False
+    source = SimpleNamespace(deletedAt=None, updatedAt=LOADED_UPDATED_AT)
+
+    with pytest.raises(ConcurrentModificationException):
+        await service.soft_delete(source)
+    guarded_set_stub.assert_awaited_once_with(
+        source,
+        expected={"deletedAt": None, "updatedAt": LOADED_UPDATED_AT},
+    )
