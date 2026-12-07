@@ -810,11 +810,11 @@ class MCPOAuthService:
         Get user's OAuth tokens from database
 
         Args:
-            user_id: 用户ID
-            server_name: 服务名称
+            user_id: User ID
+            server_name: Server name
 
         Returns:
-            OAuthTokens对象或None
+            The OAuthTokens object, or None
         """
         tokens = await self.token_service.get_oauth_tokens(user_id, server_name)
         if tokens:

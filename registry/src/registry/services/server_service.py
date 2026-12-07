@@ -19,7 +19,12 @@ from typing import Any
 from beanie import PydanticObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 
-from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException, FederatedResourceReadOnlyException
+from registry_pkgs.core.exceptions import (
+    ConcurrentModificationException,
+    EmbeddingReindexInProgressException,
+    FederatedResourceReadOnlyException,
+)
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models import (
     ExtendedMCPServer,
     Token,
@@ -64,6 +69,10 @@ from .embedding_maintenance_watcher import EmbeddingMaintenanceWatcher, raise_if
 from .vector_sync_helpers import VectorSyncBusyError, VectorSyncPlan, sync_pending_vectors
 
 logger = logging.getLogger(__name__)
+
+# Written whole with every fresh marker: the vector-sync reconciler increments vectorSyncAttempts without
+# advancing updatedAt, so a diff against the loaded state could leave the old backoff on the new marker.
+_SYNC_MARKER_FIELDS = ("vectorSyncPendingAt", "vectorSyncAttempts")
 
 
 def _extract_config_field(server: ExtendedMCPServer, field: str, default: Any = None) -> Any:
@@ -146,6 +155,21 @@ def _convert_tool_list_to_functions(tool_list: list[dict[str, Any]], server_name
         }
 
     return tool_functions
+
+
+def _apply_capture(server: ExtendedMCPServer, captured: MCPServerData) -> None:
+    """Apply a successful capture, including an empty tool list, to the loaded server."""
+    tools = captured.tools or []
+    tool_functions = _convert_tool_list_to_functions(tools, server.serverName)
+    tool_names = [tool["name"] for tool in tools if tool.get("name")]
+    known_names = set(tool_names)
+    server.config["toolFunctions"] = tool_functions
+    server.config["tools"] = ", ".join(tool_names)
+    server.numTools = len(tool_functions)
+    server.registryDisabledTools = [name for name in (server.registryDisabledTools or []) if name in known_names]
+    if captured.capabilities:
+        server.config["capabilities"] = json.dumps(captured.capabilities)
+    server.config.update(_captured_listings(captured, server.config))
 
 
 def _build_config_from_request(data: ServerCreateRequest, server_name: str = None) -> dict[str, Any]:
@@ -614,9 +638,9 @@ class ServerServiceV1:
                 # Update numTools at root level (0 since tools not fetched yet)
                 server.numTools = 0
 
-                # Save updated server
                 server.config = config
-                await server.save(session=session)
+                if not await guarded_set(server, expected={}, session=session):
+                    raise RuntimeError("Server inserted in this transaction is missing")
             except ValueError:
                 # Re-raise ValueError (our validation errors)
                 raise
@@ -633,35 +657,24 @@ class ServerServiceV1:
         return server
 
     def schedule_registration_capabilities(self, server: ExtendedMCPServer, user_id: str) -> None:
-        """Fetch a committed registration's capabilities in the background, so upstream latency never delays the 201.
-
-        The task works on a copy, because discovery mutates ``config`` while the route serializes the original.
-        """
+        """Fetch a committed registration's capabilities in the background."""
         self._spawn_background_task(
-            self.fetch_registration_capabilities(server.model_copy(deep=True), user_id),
+            self.fetch_registration_capabilities(server.id, user_id),
             f"registration-capabilities-server-{server.id}",
             fallback=REGISTRATION_CAPABILITIES_SKIPPED_FALLBACK,
         )
 
-    async def fetch_registration_capabilities(self, server: ExtendedMCPServer, user_id: str) -> None:
-        """Best-effort capability discovery for a committed registration; never raises.
-
-        Writes only the fetched fields with a targeted ``$set``: the creator already has the server ID, so a
-        whole-document save could revert a concurrent enable or edit, or re-insert a server deleted mid-fetch. The
-        write is conditional on ``updatedAt`` still matching the snapshot, so a capture that a concurrent change
-        made stale is discarded instead of overwriting newer data.
-        """
-        if not server.config.get("url"):
-            return
-
-        if server.mcp_auth_mode is McpAuthMode.OAUTH:
-            logger.info(
-                "Skipping registration capabilities fetch for OAuth server %s; authorize and refresh to fetch capabilities",
-                server.id,
-            )
-            return
-
+    async def fetch_registration_capabilities(self, server_id: PydanticObjectId, user_id: str) -> None:
+        """Fetch capabilities using the configuration current when the background task starts."""
         try:
+            server = await ExtendedMCPServer.get(server_id)
+            if server is None or not server.config.get("url"):
+                return
+            snapshot = server.updatedAt
+            if server.mcp_auth_mode is McpAuthMode.OAUTH:
+                logger.info("Skipping registration capabilities fetch for OAuth server %s", server_id)
+                return
+
             captured = await self.retrieve_from_server(
                 server,
                 include_capabilities=True,
@@ -677,52 +690,36 @@ class ServerServiceV1:
             raise_if_reindex_active(self._embedding_maintenance_watcher)
 
             listings = _captured_listings(captured, server.config)
-            fields: dict[str, Any] = {
-                "config.capabilities": json.dumps(captured.capabilities),
-                # A query update skips the model's save hooks, and the reindex watermark reads updatedAt.
-                "updatedAt": _get_current_utc_time(),
-            }
-            for key, value in listings.items():
-                fields[f"config.{key}"] = value
-            # Discovery sets requiresInit only when the upstream reported it.
-            if "requiresInit" in server.config:
-                fields["config.requiresInit"] = server.config["requiresInit"]
-            # Resources, templates and prompts become vector documents. The query update skips the save hook
-            # that recomputes vectorContentHash, so stamp the pending marker in the same write and rebuild in
-            # full; the stale hash only costs one extra rebuild on the next save.
+            server.config["capabilities"] = json.dumps(captured.capabilities)
+            server.config.update(listings)
+            old_hash = server.vectorContentHash
+            had_pending_sync = server.vectorSyncPendingAt is not None
             marker = self._mark_vector_sync_pending(server) if listings else None
+            force_fields = _SYNC_MARKER_FIELDS if marker is not None else ()
+            if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=force_fields):
+                logger.info("Server %s changed or was deleted during registration capability discovery", server_id)
+                return
             if marker is not None:
-                fields["vectorSyncPendingAt"] = marker
-                fields["vectorSyncAttempts"] = 0
-
-            # Write only if nothing changed the server since the snapshot: a URL or authentication edit, an enable or a
-            # refresh committed meanwhile is newer, and these listings (fetched from the old configuration) would
-            # overwrite it and be published to the index.
-            result = await ExtendedMCPServer.find_one({"_id": server.id, "updatedAt": server.updatedAt}).update(
-                {"$set": fields}
-            )
-            if result.matched_count == 0:
-                logger.info(
-                    "Server %s was changed or deleted before its registration capabilities were stored; discarding them",
-                    server.id,
+                self.schedule_vector_sync(
+                    VectorSyncPlan(
+                        doc=server, marker=marker, full_resync=had_pending_sync or server.vectorContentHash != old_hash
+                    )
                 )
-            elif marker is not None:
-                self.schedule_vector_sync(VectorSyncPlan(doc=server, marker=marker, full_resync=True))
         except EmbeddingReindexInProgressException:
             logger.info(
                 "Skipping registration capabilities write for %s during an embedding reindex; %s",
-                server.id,
+                server_id,
                 REGISTRATION_CAPABILITIES_SKIPPED_FALLBACK,
             )
         except Exception:
-            logger.warning("Registration capabilities fetch failed for %s", server.id, exc_info=True)
+            logger.warning("Registration capabilities fetch failed for %s", server_id, exc_info=True)
 
     @staticmethod
     def _mark_vector_sync_pending(server: ExtendedMCPServer) -> datetime:
         """Stamp the pending marker so it commits atomically with the change, and reset the backoff.
 
         Returns the marker value to carry in the :class:`VectorSyncPlan` for compare-and-clear. Callers
-        must set this *before* the ``save()``/``insert()`` that persists the change.
+        must set this before persisting the change.
         """
         marker = datetime.now(UTC)
         server.vectorSyncPendingAt = marker
@@ -811,7 +808,7 @@ class ServerServiceV1:
             ``(updated server, vector-sync plan)``. The caller schedules the plan with
             ``schedule_vector_sync`` **after** its transaction commits, so the immediate task never
             lands before the marker it must clear (a pre-commit task would re-embed, and a rolled-back
-            update would leave uncleared vectors). The marker is already set in the same ``save()``.
+            update would leave uncleared vectors). The marker is set in the same guarded write.
 
         Raises:
             ValueError: If server not found
@@ -823,6 +820,7 @@ class ServerServiceV1:
 
         if not server:
             raise ValueError("Server not found")
+        snapshot = server.updatedAt
         if is_federated_resource(server):
             raise FederatedResourceReadOnlyException(
                 "This MCP server is managed by its federation and cannot be updated"
@@ -864,17 +862,21 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        await server.save(session=session)
+        if not await guarded_set(
+            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS, session=session
+        ):
+            raise ConcurrentModificationException(
+                "This MCP server was modified or deleted during update; reload and retry"
+            )
 
         if updated_config.get("url") != previous_url or server.mcp_auth_mode is not McpAuthMode.OAUTH:
             # registryOAuth is bound to the old URL (or no longer applies). It is excluded from Beanie
-            # writes, so save() can't remove it.
+            # writes and needs an explicit unset in this transaction.
             await ExtendedMCPServer.get_pymongo_collection().update_one(
                 {"_id": server.id}, {"$unset": {"registryOAuth": ""}}, session=session
             )
             server.registryOAuth = None
 
-        # Hash is recomputed by the save hook, so compare post-save to pick the full-resync branch.
         plan = VectorSyncPlan(
             doc=server, marker=marker, full_resync=had_pending_sync or server.vectorContentHash != old_hash
         )
@@ -920,65 +922,6 @@ class ServerServiceV1:
         logger.info(f"Deleted server: {server.serverName} (ID: {server.id})")
         return server.serverName
 
-    async def _fetch_and_update_tools(
-        self,
-        server: ExtendedMCPServer,
-        user_id: str | None = None,
-    ) -> bool:
-        """
-        Fetch tools, resources, and prompts from server and update config.
-
-        Args:
-            server: Server document
-            user_id: User ID (required for OAuth servers)
-
-        Returns:
-            True if the capture succeeded (including a server with zero tools), False otherwise
-
-        Raises:
-            OAuthReAuthRequiredError: the user must authorize this server before tools can be fetched.
-        """
-        # Use consolidated retrieve_from_server which handles both OAuth and apiKey
-        logger.info(f"Fetching tools, resources, and prompts for server {server.serverName}")
-        captured = await self.retrieve_from_server(
-            server=server,
-            include_capabilities=False,
-            include_resources=True,
-            include_prompts=True,
-            user_id=user_id,
-        )
-        tool_list = captured.tools
-        error_msg = captured.error_message
-
-        # tool_list=[] is a successful capture of a server that serves only resources/prompts (same rule as
-        # refresh_server_capabilities); only None means the capture failed.
-        if tool_list is not None:
-            # Convert tool_list to toolFunctions format
-            tool_functions = _convert_tool_list_to_functions(tool_list, server.serverName)
-
-            # Update config with toolFunctions (full replacement)
-            server.config["toolFunctions"] = tool_functions
-
-            # Update tools string (comma-separated tool names)
-            tool_names = [tool.get("name", "") for tool in tool_list if tool.get("name")]
-            server.config["tools"] = ", ".join(tool_names) if tool_names else ""
-
-            # Update numTools at root level
-            server.numTools = len(tool_functions)
-
-            # Store resources, resource templates and prompts; a failed listing keeps the stored value.
-            server.config.update(_captured_listings(captured, server.config))
-
-            logger.info(
-                f"Successfully fetched and updated {len(tool_functions)} tools, {_count(captured.resources)} resources, "
-                f"{_count(captured.resource_templates)} resource templates, {_count(captured.prompts)} prompts "
-                f"for {server.serverName}"
-            )
-            return True
-        else:
-            logger.warning(f"Failed to fetch tools for {server.serverName}: {error_msg}")
-            return False
-
     async def toggle_server_status(
         self,
         server_id: str,
@@ -1000,8 +943,7 @@ class ServerServiceV1:
 
         Raises:
             ValueError: If server not found or user_id missing for OAuth server
-            OAuthReAuthRequiredError: the user must authorize this server before it can be enabled;
-                the server is left disabled.
+            OAuthReAuthRequiredError: the user must authorize this server before it can be enabled.
         """
         # Guard before the Mongo write: the vector sync would fail during a reindex while Mongo
         # already changed, so block the toggle (503) until the reindex ends.
@@ -1011,30 +953,24 @@ class ServerServiceV1:
         if not server:
             raise ValueError("Server not found")
 
-        # Update enabled field in config
-        if server.config is None:
-            server.config = {}
-        server.config["enabled"] = enabled
-
-        # If enabling the server, fetch tools and update toolFunctions
+        snapshot = server.updatedAt
         if enabled:
-            try:
-                success = await self._fetch_and_update_tools(server, user_id)
-            except OAuthReAuthRequiredError:
-                # Rollback enabled status; the route turns this into an oauth_required response
-                server.config["enabled"] = False
-                await server.save()
-                raise
-            if not success:
-                # Rollback enabled status
-                server.config["enabled"] = False
-                await server.save()
-                raise ValueError("Failed to fetch tools from server. Server remains disabled.")
+            captured = await self.retrieve_from_server(
+                server, include_capabilities=False, include_resources=True, include_prompts=True, user_id=user_id
+            )
+            if captured.tools is None:
+                raise ValueError("Failed to fetch tools from server; server status unchanged")
+            _apply_capture(server, captured)
+
+        server.config["enabled"] = enabled
 
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        await server.save()
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
+            raise ConcurrentModificationException(
+                "This MCP server was modified or deleted during toggle; reload and retry"
+            )
         logger.info(f"Toggled server {server.serverName} (ID: {server.id}) enabled to {enabled}")
 
         # When enabling, always force a full sync — Weaviate may be empty even if the content hash
@@ -1093,6 +1029,7 @@ class ServerServiceV1:
         if not server:
             raise ValueError("Server not found")
 
+        snapshot = server.updatedAt
         tool_functions = _extract_config_field(server, "toolFunctions", {})
         known_tool_names = {td.get("mcpToolName", key) for key, td in tool_functions.items()}
 
@@ -1102,12 +1039,18 @@ class ServerServiceV1:
             return server
 
         had_pending_sync = server.vectorSyncPendingAt is not None
+        old_hash = server.vectorContentHash
         server.registryDisabledTools = sorted(new_disabled)
         marker = self._mark_vector_sync_pending(server)
-        await server.save()
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
+            raise ConcurrentModificationException(
+                "This MCP server was modified or deleted while updating its disabled tools; reload and retry"
+            )
 
         self._schedule_tool_enabled_sync(
-            VectorSyncPlan(doc=server, marker=marker, full_resync=had_pending_sync),
+            VectorSyncPlan(
+                doc=server, marker=marker, full_resync=had_pending_sync or server.vectorContentHash != old_hash
+            ),
             new_disabled,
             previous_disabled,
         )
@@ -1313,6 +1256,7 @@ class ServerServiceV1:
             - server: Updated server document
             - status: "success" or "failed"
             - status_message: Human-readable status message
+            - write_conflicted: On failure, whether the server changed before the error could be recorded
             - last_checked: Timestamp of the refresh attempt
             - response_time_ms: Response time (always None for MCP connections)
 
@@ -1329,6 +1273,7 @@ class ServerServiceV1:
         if not server:
             raise ValueError("Server not found")
 
+        snapshot = server.updatedAt
         now = _get_current_utc_time()
 
         # Use the same validation as registration: retrieve tools, resources, prompts, and capabilities
@@ -1346,11 +1291,16 @@ class ServerServiceV1:
             server.errorMessage = tool_error or "Failed to retrieve capabilities"
             # Do NOT update lastConnected on failure - only update on success
 
-            await server.save()
+            error_recorded = await guarded_set(server, expected={"updatedAt": snapshot})
+            if not error_recorded:
+                logger.info(
+                    "Server %s changed or was deleted during refresh; not recording the refresh error", server_id
+                )
 
             return {
                 "server": server,
                 "status": "failed",
+                "write_conflicted": not error_recorded,
                 "status_message": tool_error or "Failed to retrieve capabilities",
                 "last_checked": now,
                 "response_time_ms": None,
@@ -1368,46 +1318,14 @@ class ServerServiceV1:
         # ONLY update lastConnected on success
         server.lastConnected = now
 
-        # Update capabilities, tools, resources, and prompts in config
-        config = server.config or {}
-        if capabilities:
-            config["capabilities"] = json.dumps(capabilities)
-
-        # Update toolFunctions if tools were retrieved. tool_list=[] is a legitimate zero-tools
-        # success result (e.g. a server reconfigured to serve only resources/prompts) distinct
-        # from the tool_list is None failure case handled above — it must still clear stale
-        # toolFunctions/tools/numTools and prune registryDisabledTools, not skip this block.
-        if tool_list is not None:
-            # Convert tool_list to toolFunctions format
-            tool_functions = _convert_tool_list_to_functions(tool_list, server.serverName)
-            config["toolFunctions"] = tool_functions
-
-            # Drop disabled-tool names that no longer exist downstream. When this prunes anything,
-            # the tool set itself changed, so page_content (hence vectorContentHash) changed too, and
-            # the vector-sync plan built below already takes the full-rebuild branch.
-            known_tool_names = {td.get("mcpToolName", key) for key, td in tool_functions.items()}
-            server.registryDisabledTools = [t for t in (server.registryDisabledTools or []) if t in known_tool_names]
-
-            # Update tools string (comma-separated tool names)
-            tool_names = [tool.get("name", "") for tool in tool_list if tool.get("name")]
-            config["tools"] = ", ".join(tool_names) if tool_names else ""
-
-            # Update numTools at root level
-            server.numTools = len(tool_functions)
-            logger.info(f"Updated {len(tool_functions)} tools for {server.serverName} during capabilities refresh")
-
-        # Store resources, resource templates and prompts; a failed listing keeps the stored value.
-        config.update(_captured_listings(captured, server.config))
-        logger.info(
-            f"Updated {_count(captured.resources)} resources, {_count(captured.resource_templates)} resource templates "
-            f"and {_count(captured.prompts)} prompts for {server.serverName} during capabilities refresh"
-        )
-
-        server.config = config
+        _apply_capture(server, captured)
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        await server.save()
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
+            raise ConcurrentModificationException(
+                "This MCP server was modified or deleted during refresh; reload and retry"
+            )
         plan = VectorSyncPlan(
             doc=server, marker=marker, full_resync=had_pending_sync or server.vectorContentHash != old_hash
         )

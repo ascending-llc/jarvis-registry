@@ -13,7 +13,11 @@ from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import status as http_status
 
-from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException, FederatedResourceReadOnlyException
+from registry_pkgs.core.exceptions import (
+    ConcurrentModificationException,
+    EmbeddingReindexInProgressException,
+    FederatedResourceReadOnlyException,
+)
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import RoleBits
@@ -28,8 +32,10 @@ from ....schemas.acl_schema import ResourcePermissions
 from ....schemas.enums import ConnectionState
 from ....schemas.errors import (
     ErrorCode,
+    concurrent_modification_error,
     create_error_detail,
     federated_resource_read_only_error,
+    is_transient_transaction_error,
     reindex_in_progress_error,
 )
 from ....schemas.server_api_schemas import (
@@ -58,6 +64,8 @@ from ....services.server_service import ServerServiceV1
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_TRANSACTION_CONFLICT_MESSAGE = "The MCP server was modified concurrently; reload and retry"
 
 
 def get_user_context(user_context: CurrentUser):
@@ -526,6 +534,8 @@ async def update_server(
         raise reindex_in_progress_error() from exc
     except FederatedResourceReadOnlyException as exc:
         raise federated_resource_read_only_error(exc) from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -545,6 +555,8 @@ async def update_server(
     except HTTPException:
         raise
     except Exception as e:
+        if is_transient_transaction_error(e):
+            raise concurrent_modification_error(ConcurrentModificationException(_TRANSACTION_CONFLICT_MESSAGE)) from e
         logger.error(f"Error updating server {server_id}: {e}", exc_info=True)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error while updating server"
@@ -617,6 +629,8 @@ async def delete_server(
     except HTTPException:
         raise
     except Exception as e:
+        if is_transient_transaction_error(e):
+            raise concurrent_modification_error(ConcurrentModificationException(_TRANSACTION_CONFLICT_MESSAGE)) from e
         logger.error(f"Error deleting server {server_id}: {e}", exc_info=True)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error while deleting server"
@@ -658,6 +672,8 @@ async def toggle_server(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -783,6 +799,8 @@ async def update_server_tools(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
         if "not found" in error_msg.lower():
@@ -847,6 +865,8 @@ async def refresh_server_capabilities(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 

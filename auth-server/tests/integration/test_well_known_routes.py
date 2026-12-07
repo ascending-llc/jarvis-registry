@@ -221,7 +221,7 @@ class TestWellKnownRoutes:
             "servers-read",
             "agents-read",
             "agents-write",
-            "servers-write",  # 更新：从 server-write（单数）改为 servers-write（复数）
+            "servers-write",  # Renamed from server-write (singular) to servers-write (plural)
             "servers-share",
             "agents-share",
             "system-ops",
