@@ -70,7 +70,9 @@ from .vector_sync_helpers import VectorSyncBusyError, VectorSyncPlan, sync_pendi
 
 logger = logging.getLogger(__name__)
 
-_VECTOR_SYNC_MARKER_FIELDS = ("vectorSyncPendingAt", "vectorSyncAttempts")
+# Written whole with every fresh marker: the vector-sync reconciler increments vectorSyncAttempts without
+# advancing updatedAt, so a diff against the loaded state could leave the old backoff on the new marker.
+_SYNC_MARKER_FIELDS = ("vectorSyncPendingAt", "vectorSyncAttempts")
 
 
 def _extract_config_field(server: ExtendedMCPServer, field: str, default: Any = None) -> Any:
@@ -693,7 +695,8 @@ class ServerServiceV1:
             old_hash = server.vectorContentHash
             had_pending_sync = server.vectorSyncPendingAt is not None
             marker = self._mark_vector_sync_pending(server) if listings else None
-            if not await self._write_with_current_tags(server, snapshot, mark_on_content_change=marker is None):
+            force_fields = _SYNC_MARKER_FIELDS if marker is not None else ()
+            if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=force_fields):
                 logger.info("Server %s changed or was deleted during registration capability discovery", server_id)
                 return
             if marker is not None:
@@ -722,42 +725,6 @@ class ServerServiceV1:
         server.vectorSyncPendingAt = marker
         server.vectorSyncAttempts = 0
         return marker
-
-    async def _write_with_current_tags(
-        self, server: ExtendedMCPServer, snapshot: datetime | None, *, mark_on_content_change: bool = False
-    ) -> bool:
-        """Write with the latest tags. Callers stamp a sync marker up front or request one on content changes."""
-        stored_hash = server.vectorContentHash
-        stored_sync = server.vectorSyncPendingAt, server.vectorSyncAttempts
-
-        async def write(tag_filter: dict[str, Any]) -> bool:
-            # The reconciler can increment attempts without advancing updatedAt. A fresh marker owns a fresh counter.
-            force_fields: tuple[str, ...] = _VECTOR_SYNC_MARKER_FIELDS
-            if mark_on_content_change:
-                # Without a vector plan, the marker must commit with any hash change, even on the first write.
-                server.refresh_content_hash()
-                if server.vectorContentHash != stored_hash:
-                    self._mark_vector_sync_pending(server)
-                else:
-                    # A tag edit may have been reverted between the two attempts.
-                    server.vectorSyncPendingAt, server.vectorSyncAttempts = stored_sync
-                    force_fields = ()
-            return await guarded_set(server, expected={"updatedAt": snapshot, **tag_filter}, force_fields=force_fields)
-
-        # Older servers may omit the default empty tag list.
-        tag_filter = {"tags": server.tags} if server.tags else {"$or": [{"tags": []}, {"tags": {"$exists": False}}]}
-        if await write(tag_filter):
-            return True
-
-        # Reuse the capture only for the same version. Recheck the observed tags in the retry itself.
-        current = await ExtendedMCPServer.get_pymongo_collection().find_one(
-            {"_id": server.id, "updatedAt": snapshot}, {"tags": 1}
-        )
-        if current is None:
-            return False
-        # The model represents an unset tag list as []; the retry can persist that empty list.
-        server.tags = current.get("tags", [])
-        return await write({"tags": current.get("tags", {"$exists": False})})
 
     def _spawn_background_task(self, coro: Any, name: str, *, fallback: str = VECTOR_SYNC_SKIPPED_FALLBACK) -> None:
         """Spawn a post-commit task through the tracker; tolerate shutdown, and an unwired tracker in tests.
@@ -896,7 +863,7 @@ class ServerServiceV1:
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
         if not await guarded_set(
-            server, expected={"updatedAt": snapshot}, force_fields=_VECTOR_SYNC_MARKER_FIELDS, session=session
+            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS, session=session
         ):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted during update; reload and retry"
@@ -1000,7 +967,7 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        if not await self._write_with_current_tags(server, snapshot):
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted during toggle; reload and retry"
             )
@@ -1075,7 +1042,7 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         server.registryDisabledTools = sorted(new_disabled)
         marker = self._mark_vector_sync_pending(server)
-        if not await self._write_with_current_tags(server, snapshot):
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted while updating its disabled tools; reload and retry"
             )
@@ -1324,7 +1291,7 @@ class ServerServiceV1:
             server.errorMessage = tool_error or "Failed to retrieve capabilities"
             # Do NOT update lastConnected on failure - only update on success
 
-            error_recorded = await self._write_with_current_tags(server, snapshot, mark_on_content_change=True)
+            error_recorded = await guarded_set(server, expected={"updatedAt": snapshot})
             if not error_recorded:
                 logger.info(
                     "Server %s changed or was deleted during refresh; not recording the refresh error", server_id
@@ -1355,7 +1322,7 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        if not await self._write_with_current_tags(server, snapshot):
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted during refresh; reload and retry"
             )

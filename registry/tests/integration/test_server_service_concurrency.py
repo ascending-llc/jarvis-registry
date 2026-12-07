@@ -66,7 +66,8 @@ async def _compete(server: ExtendedMCPServer, race: str) -> dict[str, Any] | Non
         assert (await collection.delete_one(query)).deleted_count == 1
         return None
     changes = {
-        "tags": ["concurrent"],
+        # Outside page_content, so a raw write that leaves updatedAt alone keeps the content hash exact.
+        "numStars": 7,
         "registryOAuth": {
             "revision": "concurrent",
             "serverUrl": server.config["url"],
@@ -153,155 +154,10 @@ async def test_mcp_write_race(
             {
                 "_id": server.id,
                 "registryOAuth": as_written_by_competitor["registryOAuth"],
-                "tags": ["concurrent"],
+                "numStars": 7,
                 **expected_write,
             }
         )
-
-
-@pytest.mark.parametrize("operation", ["registration", "refresh"])
-@pytest.mark.parametrize(
-    ("stored_tags", "change_tags"),
-    [(["original"], True), (None, True), (None, False)],
-    ids=["tagged-server", "legacy-missing-tags", "unchanged-legacy-server"],
-)
-async def test_same_capture_uses_latest_tags_for_vector_sync(
-    mongo: AsyncMongoClient, service: ServerServiceV1, operation: str, stored_tags: list[str] | None, change_tags: bool
-) -> None:
-    prompts = [{"name": "summarize"}]
-    server = await ExtendedMCPServer(
-        serverName="same-capture",
-        normalizedServerName="same-capture",
-        author=PydanticObjectId(),
-        tags=stored_tags or [],
-        config={
-            "url": "https://mcp.example.test",
-            "capabilities": "{}",
-            "tools": "",
-            "toolFunctions": {},
-            "prompts": prompts,
-        },
-    ).insert()
-    collection = ExtendedMCPServer.get_pymongo_collection()
-    query = {"_id": server.id}
-    if stored_tags is None:
-        await collection.update_one(query, {"$unset": {"tags": ""}})
-
-    async def capture(loaded: ExtendedMCPServer, **kwargs: Any) -> MCPServerData:
-        if change_tags:
-            # Only the raw writer changes embedding content, without advancing updatedAt.
-            result = await collection.update_one(
-                {**query, "updatedAt": loaded.updatedAt}, {"$set": {"tags": ["concurrent"]}}
-            )
-            assert result.modified_count == 1
-        return MCPServerData(tools=[], resources=None, prompts=prompts, capabilities={})
-
-    with (
-        patch.object(service, "retrieve_from_server", side_effect=capture) as fetch,
-        patch.object(service, "schedule_vector_sync") as schedule,
-    ):
-        if operation == "registration":
-            await service.fetch_registration_capabilities(server.id, "user")
-        else:
-            assert (await service.refresh_server_capabilities(str(server.id)))["status"] == "success"
-
-    fetch.assert_awaited_once()
-    schedule.assert_called_once()
-    stored = await ExtendedMCPServer.get(server.id)
-    assert stored is not None
-    assert stored.tags == (["concurrent"] if change_tags else [])
-    assert stored.vectorSyncPendingAt is not None
-    stored_hash = stored.vectorContentHash
-    stored.refresh_content_hash()
-    assert stored_hash == stored.vectorContentHash
-    assert (stored_hash != server.vectorContentHash) is change_tags
-    assert schedule.call_args.args[0].full_resync is change_tags
-
-
-@pytest.mark.parametrize("operation", ["refresh-failure", "registration-without-listings"])
-@pytest.mark.parametrize("tag_edit", ["before-load", "during-capture", "unchanged"])
-async def test_tag_changes_queue_vector_work_on_paths_without_a_plan(
-    server: ExtendedMCPServer, service: ServerServiceV1, operation: str, tag_edit: str
-) -> None:
-    collection = ExtendedMCPServer.get_pymongo_collection()
-    query = {"_id": server.id}
-    committed: list[tuple[str | None, datetime | None]] = []
-    original_hash = server.vectorContentHash
-
-    async def edit_tags() -> None:
-        result = await collection.update_one(query, {"$set": {"tags": ["new-tag"]}})
-        assert result.modified_count == 1
-
-    async def capture(loaded: ExtendedMCPServer, **kwargs: Any) -> MCPServerData:
-        if tag_edit == "during-capture":
-            await edit_tags()
-        if operation == "refresh-failure":
-            return MCPServerData(None, None, None, None, error_message="upstream unavailable")
-        return MCPServerData(tools=[], resources=None, prompts=None, capabilities={"tools": {}})
-
-    async def observe_committed_write(loaded: ExtendedMCPServer, **kwargs: Any) -> bool:
-        written = await guarded_set(loaded, **kwargs)
-        if written:
-            # These values are merged from Mongo's find_one_and_update result.
-            committed.append((loaded.vectorContentHash, loaded.vectorSyncPendingAt))
-        return written
-
-    if tag_edit == "before-load":
-        await edit_tags()
-    with (
-        patch.object(service, "retrieve_from_server", side_effect=capture) as fetch,
-        patch("registry.services.server_service.guarded_set", side_effect=observe_committed_write),
-        patch.object(service, "schedule_vector_sync") as schedule,
-    ):
-        if operation == "refresh-failure":
-            result = await service.refresh_server_capabilities(str(server.id))
-            assert result["status"] == "failed"
-            assert result["status_message"] == "upstream unavailable"
-            assert result["write_conflicted"] is False
-        else:
-            assert await service.fetch_registration_capabilities(server.id, "user") is None
-
-    fetch.assert_awaited_once()
-    schedule.assert_not_called()
-    stored = await ExtendedMCPServer.get(server.id)
-    assert stored is not None
-    if operation == "refresh-failure":
-        assert stored.errorMessage == "upstream unavailable"
-    else:
-        assert stored.config["capabilities"] == '{"tools": {}}'
-    changed = tag_edit != "unchanged"
-    assert stored.tags == (["new-tag"] if changed else [])
-    assert (stored.vectorSyncPendingAt is not None) is changed
-    stored_hash = stored.vectorContentHash
-    assert (stored_hash != original_hash) is changed
-    assert committed == [(stored_hash, stored.vectorSyncPendingAt)]
-    stored.refresh_content_hash()
-    assert stored.vectorContentHash == stored_hash
-
-
-async def test_reverted_tag_edit_preserves_existing_vector_retry(
-    server: ExtendedMCPServer, service: ServerServiceV1
-) -> None:
-    collection = ExtendedMCPServer.get_pymongo_collection()
-    query = {"_id": server.id}
-    prior_marker = server.updatedAt.replace(microsecond=0) - timedelta(hours=1)
-    await collection.update_one(
-        query, {"$set": {"tags": ["temporary"], "vectorSyncPendingAt": prior_marker, "vectorSyncAttempts": 3}}
-    )
-
-    async def revert_tags(loaded: ExtendedMCPServer, **kwargs: Any) -> MCPServerData:
-        assert loaded.tags == ["temporary"]
-        await collection.update_one(query, {"$set": {"tags": server.tags}})
-        return MCPServerData(None, None, None, None, error_message="upstream unavailable")
-
-    with patch.object(service, "retrieve_from_server", side_effect=revert_tags):
-        result = await service.refresh_server_capabilities(str(server.id))
-
-    assert result["write_conflicted"] is False
-    stored = await ExtendedMCPServer.get(server.id)
-    assert stored.tags == server.tags
-    assert stored.vectorContentHash == server.vectorContentHash
-    assert (stored.vectorSyncPendingAt, stored.vectorSyncAttempts) == (prior_marker, 3)
 
 
 @pytest.mark.parametrize("refresh_succeeds", [True, False], ids=["new-marker", "keep-backoff"])
@@ -348,49 +204,6 @@ async def test_refresh_racing_vector_requeue_preserves_marker_and_attempts_toget
         assert committed == [(requeued_marker, 1)]
 
 
-@pytest.mark.parametrize("operation", ["registration", "refresh"])
-@pytest.mark.parametrize("second_write", ["update", "delete", "unversioned"])
-async def test_second_race_during_capture_retry(
-    server: ExtendedMCPServer, service: ServerServiceV1, operation: str, second_write: str
-) -> None:
-    collection = ExtendedMCPServer.get_pymongo_collection()
-    query = {"_id": server.id}
-    attempts = 0
-    after_second_write = None
-
-    async def capture(loaded: ExtendedMCPServer, **kwargs: Any) -> MCPServerData:
-        # Force the initial tag guard to miss, keeping the captured configuration version valid.
-        await collection.update_one(query, {"$set": {"tags": ["first edit"]}})
-        return MCPServerData(tools=[], resources=None, prompts=[], capabilities={})
-
-    async def race_on_retry(loaded: ExtendedMCPServer, **kwargs: Any) -> bool:
-        nonlocal attempts, after_second_write
-        attempts += 1
-        if attempts == 2:
-            after_second_write = await _compete(loaded, second_write)
-        return await guarded_set(loaded, **kwargs)
-
-    with (
-        patch.object(service, "retrieve_from_server", side_effect=capture) as fetch,
-        patch("registry.services.server_service.guarded_set", side_effect=race_on_retry),
-        patch.object(service, "schedule_vector_sync") as schedule,
-    ):
-        if operation == "registration":
-            await service.fetch_registration_capabilities(server.id, "user")
-        else:
-            with pytest.raises(ConcurrentModificationException):
-                await service.refresh_server_capabilities(str(server.id))
-
-    fetch.assert_awaited_once()
-    schedule.assert_not_called()
-    assert attempts == 2
-    if second_write == "delete":
-        assert await collection.count_documents({}) == 0
-    else:
-        assert after_second_write is not None
-        assert await collection.find_one(query) == after_second_write
-
-
 @pytest.mark.parametrize("race", ["update", "delete", "unversioned", "before-load"])
 async def test_patch_in_transaction(
     mongo: AsyncMongoClient, server: ExtendedMCPServer, service: ServerServiceV1, race: str
@@ -432,7 +245,7 @@ async def test_patch_in_transaction(
     else:
         stored = await collection.find_one(query)
         assert stored["path"] == "/updated"
-        assert stored["tags"] == ["concurrent"]
+        assert stored["numStars"] == 7
         assert stored["registryOAuth"] == competitor["registryOAuth"]
 
 

@@ -171,12 +171,12 @@ async def test_last_recapture_attempt_only_expires_for_the_current_configuration
         _patch(collection),
         patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
         patch.object(service, "retrieve_from_server", AsyncMock(return_value=capture)),
-        patch.object(service, "_write_with_current_tags", return_value=guard_matches) as write,
+        patch("registry.services.server_service.guarded_set", AsyncMock(return_value=guard_matches)) as write,
         caplog.at_level(logging.INFO, logger=rrr.__name__),
     ):
         await rec._run_pass()
 
-    write.assert_awaited_once_with(server, server.updatedAt, mark_on_content_change=True)
+    write.assert_awaited_once_with(server, expected={"updatedAt": server.updatedAt})
     if guard_matches:
         assert "$unset" in collection.update_one.await_args.args[1]
         assert "recaptured=0 failed=1 conflicted=0" in caplog.text

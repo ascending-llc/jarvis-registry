@@ -17,7 +17,7 @@ from registry.core.mcp_client import MCPServerData
 from registry.schemas.server_api_schemas import ServerCreateRequest, ServerUpdateRequest
 from registry.services.background_task_tracker import BackgroundTaskTracker
 from registry.services.background_task_tracker import TrackerShutdownError as _TrackerShutdownError
-from registry.services.server_service import ServerServiceV1
+from registry.services.server_service import _SYNC_MARKER_FIELDS, ServerServiceV1
 from registry.utils.crypto_utils import encrypt_auth_fields
 from registry_pkgs.core.exceptions import ConcurrentModificationException, EmbeddingReindexInProgressException
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -61,122 +61,6 @@ def guarded_write() -> Iterator[AsyncMock]:
     with patch("registry.services.server_service.guarded_set", new_callable=AsyncMock) as write:
         write.return_value = True
         yield write
-
-
-@pytest.fixture
-def write_with_tags() -> Iterator[AsyncMock]:
-    with patch.object(ServerServiceV1, "_write_with_current_tags", new_callable=AsyncMock) as write:
-        write.return_value = True
-        yield write
-
-
-class TestWriteWithCurrentTags:
-    @pytest.fixture
-    def server(self) -> ExtendedMCPServer:
-        server = ExtendedMCPServer.model_construct(
-            id=PydanticObjectId(),
-            serverName="tagged-server",
-            updatedAt=datetime.now(UTC),
-            tags=["old"],
-            config={"prompts": [{"name": "summarize"}]},
-        )
-        server.refresh_content_hash()
-        return server
-
-    @pytest.fixture
-    def service(self) -> ServerServiceV1:
-        return ServerServiceV1(Mock(), Mock(), Mock(), Mock())
-
-    @pytest.mark.parametrize(
-        ("tags", "condition"),
-        [
-            (["b", "a"], {"tags": ["b", "a"]}),
-            ([], {"$or": [{"tags": []}, {"tags": {"$exists": False}}]}),
-        ],
-    )
-    async def test_guards_the_version_and_loaded_tags_on_first_write(
-        self,
-        service: ServerServiceV1,
-        server: ExtendedMCPServer,
-        guarded_write: AsyncMock,
-        tags: list[str],
-        condition: dict[str, object],
-    ) -> None:
-        server.tags = tags
-        server.refresh_content_hash()
-        snapshot = server.updatedAt
-        with patch.object(ExtendedMCPServer, "get_pymongo_collection") as collection:
-            assert await service._write_with_current_tags(server, snapshot, mark_on_content_change=True)
-
-        guarded_write.assert_awaited_once_with(server, expected={"updatedAt": snapshot, **condition}, force_fields=())
-        collection.assert_not_called()
-        assert server.vectorSyncPendingAt is None
-
-    @pytest.mark.parametrize(
-        ("current", "retry_tags", "mark", "retry_matches"),
-        [
-            ({"tags": ["c", "b"]}, ["c", "b"], True, True),
-            ({"tags": []}, [], False, True),
-            ({}, {"$exists": False}, True, True),
-            ({"tags": ["second"]}, ["second"], False, False),
-        ],
-        ids=["tag-edit", "cleared-tags", "removed-field", "second-race"],
-    )
-    async def test_retries_once_with_the_observed_tags_and_original_version(
-        self,
-        service: ServerServiceV1,
-        server: ExtendedMCPServer,
-        guarded_write: AsyncMock,
-        current: dict[str, list[str]],
-        retry_tags: list[str] | dict[str, bool],
-        mark: bool,
-        retry_matches: bool,
-    ) -> None:
-        snapshot = server.updatedAt
-        staged_tags: list[list[str]] = []
-        if not mark:
-            service._mark_vector_sync_pending(server)
-
-        def write(doc: ExtendedMCPServer, *, expected: dict[str, object], force_fields: tuple[str, ...]) -> bool:
-            staged_tags.append(list(doc.tags))
-            assert expected["updatedAt"] == snapshot
-            assert force_fields == (("vectorSyncPendingAt", "vectorSyncAttempts") if doc.vectorSyncPendingAt else ())
-            # The shared helper runs its timestamp hook even when the guard misses.
-            doc.updatedAt = datetime(2026, 1, 1, tzinfo=UTC)
-            return retry_matches if len(staged_tags) == 2 else False
-
-        guarded_write.side_effect = write
-        find_one = AsyncMock(return_value=current)
-        with patch.object(ExtendedMCPServer, "get_pymongo_collection", return_value=Mock(find_one=find_one)):
-            assert (
-                await service._write_with_current_tags(server, snapshot, mark_on_content_change=mark) is retry_matches
-            )
-
-        find_one.assert_awaited_once_with({"_id": server.id, "updatedAt": snapshot}, {"tags": 1})
-        assert staged_tags == [["old"], current.get("tags", [])]
-        assert [args.kwargs["expected"] for args in guarded_write.await_args_list] == [
-            {"updatedAt": snapshot, "tags": ["old"]},
-            {"updatedAt": snapshot, "tags": retry_tags},
-        ]
-        assert server.vectorSyncPendingAt is not None
-
-    async def test_version_change_or_delete_does_not_retry(
-        self,
-        service: ServerServiceV1,
-        server: ExtendedMCPServer,
-        guarded_write: AsyncMock,
-    ) -> None:
-        snapshot = server.updatedAt
-        guarded_write.return_value = False
-        find_one = AsyncMock(return_value=None)
-        with patch.object(ExtendedMCPServer, "get_pymongo_collection", return_value=Mock(find_one=find_one)):
-            assert not await service._write_with_current_tags(server, snapshot, mark_on_content_change=True)
-
-        guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": snapshot, "tags": ["old"]}, force_fields=()
-        )
-        find_one.assert_awaited_once_with({"_id": server.id, "updatedAt": snapshot}, {"tags": 1})
-        assert server.vectorSyncPendingAt is None
 
 
 @pytest.mark.unit
@@ -232,7 +116,7 @@ class TestFetchRegistrationCapabilities:
         self,
         service: ServerServiceV1,
         server: ExtendedMCPServer,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         capabilities: dict[str, object],
         resources: list[dict[str, str]] | None,
         prompts: list[dict[str, str]] | None,
@@ -257,7 +141,9 @@ class TestFetchRegistrationCapabilities:
             include_prompts=True,
             user_id="user-1",
         )
-        write_with_tags.assert_awaited_once_with(server, snapshot, mark_on_content_change=False)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS
+        )
         expected_config = {
             **original_config,
             "capabilities": json.dumps(capabilities),
@@ -284,19 +170,19 @@ class TestFetchRegistrationCapabilities:
         self,
         service: ServerServiceV1,
         server: ExtendedMCPServer,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         pending: bool,
         hash_changed: bool,
     ) -> None:
         server.vectorContentHash = "old"
         server.vectorSyncPendingAt = datetime.now(UTC) if pending else None
 
-        def write(doc: ExtendedMCPServer, snapshot: datetime, **_: object) -> bool:
+        def write(doc: ExtendedMCPServer, **_: object) -> bool:
             assert doc.vectorSyncPendingAt is not None
             doc.vectorContentHash = "new" if hash_changed else "old"
             return True
 
-        write_with_tags.side_effect = write
+        guarded_write.side_effect = write
         with (
             patch.object(service, "retrieve_from_server", AsyncMock(return_value=_captured([], [], [], {}))),
             patch.object(service, "schedule_vector_sync") as schedule,
@@ -307,7 +193,7 @@ class TestFetchRegistrationCapabilities:
         assert plan.full_resync is (pending or hash_changed)
 
     async def test_no_vector_sync_when_no_listing_was_captured(
-        self, service: ServerServiceV1, server: ExtendedMCPServer, write_with_tags: AsyncMock
+        self, service: ServerServiceV1, server: ExtendedMCPServer, guarded_write: AsyncMock
     ) -> None:
         captured = MCPServerData([], None, None, {"tools": {}}, resource_templates=None)
 
@@ -317,14 +203,14 @@ class TestFetchRegistrationCapabilities:
         ):
             await service.fetch_registration_capabilities(server.id, "user-1")
 
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt, mark_on_content_change=True)
+        guarded_write.assert_awaited_once_with(server, expected={"updatedAt": server.updatedAt}, force_fields=())
         assert server.vectorSyncPendingAt is None
         schedule.assert_not_called()
 
     async def test_capture_is_discarded_on_guard_miss(
-        self, service: ServerServiceV1, server: ExtendedMCPServer, write_with_tags: AsyncMock
+        self, service: ServerServiceV1, server: ExtendedMCPServer, guarded_write: AsyncMock
     ) -> None:
-        write_with_tags.return_value = False
+        guarded_write.return_value = False
         snapshot = server.updatedAt
         with (
             patch.object(service, "retrieve_from_server", AsyncMock(return_value=_captured([], [], [], {}))),
@@ -332,11 +218,13 @@ class TestFetchRegistrationCapabilities:
         ):
             await service.fetch_registration_capabilities(server.id, "user-1")
 
-        write_with_tags.assert_awaited_once_with(server, snapshot, mark_on_content_change=False)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS
+        )
         schedule.assert_not_called()
 
     async def test_deleted_before_task_starts(
-        self, service: ServerServiceV1, server: ExtendedMCPServer, load: AsyncMock, write_with_tags: AsyncMock
+        self, service: ServerServiceV1, server: ExtendedMCPServer, load: AsyncMock, guarded_write: AsyncMock
     ) -> None:
         load.return_value = None
         with patch.object(service, "retrieve_from_server") as fetch:
@@ -344,17 +232,19 @@ class TestFetchRegistrationCapabilities:
 
         load.assert_awaited_once_with(server.id)
         fetch.assert_not_awaited()
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
 
     async def test_omits_requires_init_when_upstream_did_not_report_it(
-        self, service: ServerServiceV1, server: ExtendedMCPServer, write_with_tags: AsyncMock
+        self, service: ServerServiceV1, server: ExtendedMCPServer, guarded_write: AsyncMock
     ) -> None:
         with patch.object(
             service, "retrieve_from_server", AsyncMock(return_value=_captured([], [], [], {"tools": {}}))
         ):
             await service.fetch_registration_capabilities(server.id, "user-1")
 
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt, mark_on_content_change=False)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
         assert "requiresInit" not in server.config
 
     @pytest.mark.parametrize("transport_type", ["sse", "streamable-http"])
@@ -362,7 +252,7 @@ class TestFetchRegistrationCapabilities:
         self,
         service: ServerServiceV1,
         server: ExtendedMCPServer,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         transport_type: str,
     ) -> None:
         server.config.update(type=transport_type, headers={"X-Test": "custom-value"})
@@ -397,7 +287,9 @@ class TestFetchRegistrationCapabilities:
         assert headers["X-Test"] == "custom-value"
         assert all(isinstance(value, str) for value in headers.values())
         assert set(headers).isdisjoint({"tags", "type", "apiKey", "headers"})
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt, mark_on_content_change=False)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
         assert json.loads(server.config["capabilities"]) == result.capabilities
         assert server.config["resources"] == result.resources
         assert server.config["prompts"] == result.prompts
@@ -410,7 +302,7 @@ class TestFetchRegistrationCapabilities:
         self,
         service: ServerServiceV1,
         server: ExtendedMCPServer,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         config: dict[str, object],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -422,7 +314,7 @@ class TestFetchRegistrationCapabilities:
             await service.fetch_registration_capabilities(server.id, "user-1")
 
         fetch.assert_not_awaited()
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
         if config:
             assert "Skipping registration capabilities fetch for OAuth server" in caplog.text
 
@@ -431,7 +323,7 @@ class TestFetchRegistrationCapabilities:
         self,
         service: ServerServiceV1,
         server: ExtendedMCPServer,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         load: AsyncMock,
         failure: str,
         caplog: pytest.LogCaptureFixture,
@@ -439,7 +331,7 @@ class TestFetchRegistrationCapabilities:
         if failure == "load":
             load.side_effect = RuntimeError("read failed")
         if failure == "update":
-            write_with_tags.side_effect = RuntimeError("update failed")
+            guarded_write.side_effect = RuntimeError("update failed")
 
         async def retrieve(_: ExtendedMCPServer, **__: object) -> MCPServerData:
             if failure == "error-tuple":
@@ -458,15 +350,15 @@ class TestFetchRegistrationCapabilities:
 
         assert "Registration capabilities fetch failed" in caplog.text
         if failure == "update":
-            write_with_tags.assert_awaited_once()
+            guarded_write.assert_awaited_once()
         else:
-            write_with_tags.assert_not_awaited()
+            guarded_write.assert_not_awaited()
 
     async def test_skips_write_when_reindex_starts_during_fetch(
         self,
         service: ServerServiceV1,
         server: ExtendedMCPServer,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         reindex_active: list[bool],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -480,7 +372,7 @@ class TestFetchRegistrationCapabilities:
         ):
             await service.fetch_registration_capabilities(server.id, "user-1")
 
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
         assert "during an embedding reindex" in caplog.text
 
 
@@ -527,7 +419,7 @@ class TestScheduleRegistrationCapabilities:
 @pytest.mark.unit
 @pytest.mark.servers
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("write_with_tags")
+@pytest.mark.usefixtures("guarded_write")
 class TestRefreshServerCapabilities:
     """Test suite for refresh_server_capabilities service method."""
 
@@ -572,9 +464,7 @@ class TestRefreshServerCapabilities:
         return service
 
     @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
-    async def test_refresh_server_capabilities_success(
-        self, server_service, mock_server, federation_id, write_with_tags
-    ):
+    async def test_refresh_server_capabilities_success(self, server_service, mock_server, federation_id, guarded_write):
         """测试成功获取服务器能力"""
         from unittest.mock import patch
 
@@ -622,16 +512,20 @@ class TestRefreshServerCapabilities:
                     assert mock_server.lastError is None
                     assert mock_server.errorMessage is None
 
-                    write_with_tags.assert_awaited_once_with(mock_server, mock_server.updatedAt)
+                    guarded_write.assert_awaited_once_with(
+                        mock_server,
+                        expected={"updatedAt": mock_server.updatedAt},
+                        force_fields=_SYNC_MARKER_FIELDS,
+                    )
 
     @pytest.mark.parametrize("guard_hits", [True, False])
     async def test_refresh_server_capabilities_mcp_unreachable(
-        self, server_service, mock_server, write_with_tags, guard_hits
+        self, server_service, mock_server, guarded_write, guard_hits
     ):
         """测试 MCP 服务器不可达时的失败路径"""
         from unittest.mock import patch
 
-        write_with_tags.return_value = guard_hits
+        guarded_write.return_value = guard_hits
         # 保存初始的 lastConnected 值
         initial_last_connected = mock_server.lastConnected
 
@@ -665,16 +559,14 @@ class TestRefreshServerCapabilities:
                     # 验证 errorMessage 被设置
                     assert mock_server.errorMessage == error_message
 
-                    write_with_tags.assert_awaited_once_with(
-                        mock_server, mock_server.updatedAt, mark_on_content_change=True
-                    )
+                    guarded_write.assert_awaited_once_with(mock_server, expected={"updatedAt": mock_server.updatedAt})
 
     @pytest.mark.parametrize("previous_requires_init", [True, False, None], ids=["stateful", "stateless", "unknown"])
     async def test_failed_probe_preserves_requires_init_when_saved(
         self,
         server_service: ServerServiceV1,
         mock_server: Mock,
-        write_with_tags: AsyncMock,
+        guarded_write: AsyncMock,
         previous_requires_init: bool | None,
     ) -> None:
         mock_server.config["url"] = "https://mcp.example.com/mcp"
@@ -693,12 +585,12 @@ class TestRefreshServerCapabilities:
 
         assert result["status"] == "failed"
         assert mock_server.config == original_config
-        write_with_tags.assert_awaited_once_with(mock_server, mock_server.updatedAt, mark_on_content_change=True)
+        guarded_write.assert_awaited_once_with(mock_server, expected={"updatedAt": mock_server.updatedAt})
         sync.assert_not_called()
 
     @pytest.mark.parametrize("requires_init", [True, False], ids=["stateful", "stateless"])
     async def test_successful_probe_updates_requires_init_when_saved(
-        self, server_service: ServerServiceV1, mock_server: Mock, write_with_tags: AsyncMock, requires_init: bool
+        self, server_service: ServerServiceV1, mock_server: Mock, guarded_write: AsyncMock, requires_init: bool
     ) -> None:
         mock_server.config.update({"url": "https://mcp.example.com/mcp", "requiresInit": not requires_init})
         probe_result = MCPServerData([], [], [], {}, requires_init=requires_init)
@@ -713,12 +605,14 @@ class TestRefreshServerCapabilities:
 
         assert result["status"] == "success"
         assert mock_server.config["requiresInit"] is requires_init
-        write_with_tags.assert_awaited_once_with(mock_server, mock_server.updatedAt)
+        guarded_write.assert_awaited_once_with(
+            mock_server, expected={"updatedAt": mock_server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
 
     async def test_successful_capture_loses_guard_without_recording_error(
-        self, server_service: ServerServiceV1, mock_server: Mock, write_with_tags: AsyncMock
+        self, server_service: ServerServiceV1, mock_server: Mock, guarded_write: AsyncMock
     ) -> None:
-        write_with_tags.return_value = False
+        guarded_write.return_value = False
         snapshot = mock_server.updatedAt
         with (
             patch.object(server_service, "get_server_by_id", return_value=mock_server),
@@ -730,7 +624,9 @@ class TestRefreshServerCapabilities:
         ):
             await server_service.refresh_server_capabilities("srv-1", user_id="user-1")
 
-        write_with_tags.assert_awaited_once_with(mock_server, snapshot)
+        guarded_write.assert_awaited_once_with(
+            mock_server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS
+        )
         assert mock_server.lastError is None
         assert mock_server.errorMessage is None
         sync.assert_not_called()
@@ -1298,7 +1194,7 @@ class TestReindexGate:
 @pytest.mark.unit
 @pytest.mark.servers
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("write_with_tags")
+@pytest.mark.usefixtures("guarded_write")
 class TestUpdateDisabledTools:
     """Test suite for update_disabled_tools and refresh-time pruning."""
 
@@ -1333,7 +1229,7 @@ class TestUpdateDisabledTools:
         return server
 
     @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
-    async def test_drops_unknown_tool_names(self, federation_id, write_with_tags):
+    async def test_drops_unknown_tool_names(self, federation_id, guarded_write):
         """Submitted names that are not current tools are silently dropped, not persisted."""
         service, _ = self._make_service()
         server = self._make_server()
@@ -1345,7 +1241,9 @@ class TestUpdateDisabledTools:
                 result = await service.update_disabled_tools("srv-1", ["read_file", "ghost_tool"])
 
         assert result.registryDisabledTools == ["read_file"]  # ghost_tool dropped, sorted
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
         # Only the real newly-disabled tool is scheduled for the Weaviate push; the marker is set first.
         mock_schedule.assert_called_once_with(ANY, {"read_file"}, set())
         assert mock_schedule.call_args.args[0].full_resync is False
@@ -1364,7 +1262,7 @@ class TestUpdateDisabledTools:
         assert server.registryDisabledTools == ["write_file"]
         mock_schedule.assert_called_once_with(ANY, {"write_file"}, {"read_file"})
 
-    async def test_noop_when_unchanged_skips_write_and_weaviate(self, write_with_tags):
+    async def test_noop_when_unchanged_skips_write_and_weaviate(self, guarded_write):
         """Submitting the same effective list is an idempotent no-op."""
         service, _ = self._make_service()
         server = self._make_server(disabled=["read_file"])
@@ -1373,7 +1271,7 @@ class TestUpdateDisabledTools:
             with patch.object(service, "_schedule_tool_enabled_sync") as mock_schedule:
                 await service.update_disabled_tools("srv-1", ["read_file"])
 
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
         mock_schedule.assert_not_called()
 
     @pytest.mark.parametrize("pending", [False, True])
@@ -1393,15 +1291,15 @@ class TestUpdateDisabledTools:
         assert server.vectorSyncAttempts == 0
         assert plan.marker == server.vectorSyncPendingAt
 
-    async def test_changed_content_hash_rebuilds_vectors_after_tool_toggle(self, write_with_tags: AsyncMock) -> None:
+    async def test_changed_content_hash_rebuilds_vectors_after_tool_toggle(self, guarded_write: AsyncMock) -> None:
         service, _ = self._make_service()
         server = self._make_server()
 
-        def write(doc: ExtendedMCPServer, snapshot: datetime) -> bool:
-            doc.vectorContentHash = "updated-after-tag-change"
+        def write(doc: ExtendedMCPServer, **_: object) -> bool:
+            doc.vectorContentHash = "updated-after-tool-change"
             return True
 
-        write_with_tags.side_effect = write
+        guarded_write.side_effect = write
         with (
             patch.object(service, "get_server_by_id", return_value=server),
             patch.object(service, "schedule_vector_sync") as schedule,
@@ -1411,10 +1309,10 @@ class TestUpdateDisabledTools:
         (plan,) = schedule.call_args.args
         assert plan.full_resync is True
 
-    async def test_a_guard_miss_does_not_schedule_tool_updates(self, write_with_tags: AsyncMock) -> None:
+    async def test_a_guard_miss_does_not_schedule_tool_updates(self, guarded_write: AsyncMock) -> None:
         service, _ = self._make_service()
         server = self._make_server()
-        write_with_tags.return_value = False
+        guarded_write.return_value = False
         with (
             patch.object(service, "get_server_by_id", return_value=server),
             patch.object(service, "_schedule_tool_enabled_sync") as schedule,
@@ -1422,7 +1320,9 @@ class TestUpdateDisabledTools:
         ):
             await service.update_disabled_tools("srv-1", ["read_file"])
 
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
         schedule.assert_not_called()
 
     async def test_server_not_found_raises(self):
@@ -1502,7 +1402,7 @@ class TestOAuthReAuthRequired:
         assert build.await_args.kwargs["interactive"] is False
         fetch.assert_not_called()
 
-    async def test_toggle_enable_reraises_oauth_without_writing(self, write_with_tags):
+    async def test_toggle_enable_reraises_oauth_without_writing(self, guarded_write):
         from registry_pkgs.oauth.errors import OAuthReAuthRequiredError
 
         service = self._make_service()
@@ -1519,12 +1419,12 @@ class TestOAuthReAuthRequired:
 
         assert exc_info.value is error
         assert server.config["enabled"] is False
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
         sync.assert_not_called()
 
     @pytest.mark.parametrize("already_enabled", [True, False])
     async def test_failed_enable_keeps_previous_status_without_writing(
-        self, already_enabled: bool, write_with_tags: AsyncMock
+        self, already_enabled: bool, guarded_write: AsyncMock
     ) -> None:
         service = self._make_service()
         server = self._oauth_server()
@@ -1542,9 +1442,9 @@ class TestOAuthReAuthRequired:
                 await service.toggle_server_status(server_id="srv-1", enabled=True, user_id="user-1")
 
         assert server.config == original_config
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
 
-    async def test_refresh_leaves_server_error_fields_untouched_and_does_not_write(self, write_with_tags):
+    async def test_refresh_leaves_server_error_fields_untouched_and_does_not_write(self, guarded_write):
         from registry_pkgs.oauth.errors import OAuthReAuthRequiredError
 
         service = self._make_service()
@@ -1563,7 +1463,7 @@ class TestOAuthReAuthRequired:
 
         assert server.lastError == "previous"
         assert server.errorMessage == "previous message"
-        write_with_tags.assert_not_awaited()
+        guarded_write.assert_not_awaited()
         sync.assert_not_called()
 
 
@@ -1727,7 +1627,7 @@ class TestRegistryOAuthLifecycleOnUpdate:
 @pytest.mark.servers
 @pytest.mark.asyncio
 @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
-async def test_toggle_enable_marks_pending_and_forces_full_resync(federation_id, write_with_tags):
+async def test_toggle_enable_marks_pending_and_forces_full_resync(federation_id, guarded_write):
     """Enabling a server marks it pending in the same save and forces a full resync even when the
     content hash is unchanged."""
     service = ServerServiceV1(user_service=Mock(), token_service=Mock(), oauth_service=Mock(), mcp_server_repo=Mock())
@@ -1749,7 +1649,9 @@ async def test_toggle_enable_marks_pending_and_forces_full_resync(federation_id,
     ):
         await service.toggle_server_status(server_id="srv-1", enabled=True, user_id="u")
 
-    write_with_tags.assert_awaited_once_with(server, server.updatedAt)
+    guarded_write.assert_awaited_once_with(
+        server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+    )
     fetch.assert_awaited_once_with(
         server, include_capabilities=False, include_resources=True, include_prompts=True, user_id="u"
     )
@@ -1763,12 +1665,12 @@ async def test_toggle_enable_marks_pending_and_forces_full_resync(federation_id,
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_toggle_guard_miss_skips_vector_sync(enabled: bool, write_with_tags: AsyncMock) -> None:
+async def test_toggle_guard_miss_skips_vector_sync(enabled: bool, guarded_write: AsyncMock) -> None:
     service = ServerServiceV1(Mock(), Mock(), Mock(), Mock())
     server = ExtendedMCPServer.model_construct(
         id=PydanticObjectId(), serverName="test", config={"enabled": not enabled}, updatedAt=datetime.now(UTC)
     )
-    write_with_tags.return_value = False
+    guarded_write.return_value = False
     with (
         patch.object(service, "get_server_by_id", return_value=server),
         patch.object(service, "retrieve_from_server", return_value=_captured([], [], [], None)) as fetch,
@@ -1777,7 +1679,9 @@ async def test_toggle_guard_miss_skips_vector_sync(enabled: bool, write_with_tag
     ):
         await service.toggle_server_status(str(server.id), enabled, "user-1")
 
-    write_with_tags.assert_awaited_once_with(server, server.updatedAt)
+    guarded_write.assert_awaited_once_with(
+        server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+    )
     assert fetch.await_count == int(enabled)
     schedule.assert_not_called()
 
@@ -1928,7 +1832,7 @@ async def test_update_server_persists_marker_in_same_write_and_resets_attempts(g
 @pytest.mark.unit
 @pytest.mark.servers
 @pytest.mark.asyncio
-async def test_refresh_capabilities_persists_marker_in_same_write_and_resets_attempts(write_with_tags):
+async def test_refresh_capabilities_persists_marker_in_same_write_and_resets_attempts(guarded_write):
     service = ServerServiceV1(user_service=Mock(), token_service=Mock(), oauth_service=Mock(), mcp_server_repo=Mock())
     server = Mock(spec=ExtendedMCPServer)
     server.id = "srv-1"
@@ -1943,7 +1847,7 @@ async def test_refresh_capabilities_persists_marker_in_same_write_and_resets_att
     server.vectorSyncAttempts = 5
     server.vectorContentHash = "old-hash"
     server.numTools = 0
-    saved = _record_marker(write_with_tags)
+    saved = _record_marker(guarded_write)
 
     with (
         patch.object(service, "get_server_by_id", return_value=server),
@@ -2040,7 +1944,7 @@ class TestRetrieveFromServerCapture:
         assert captured.tools is None
         assert record.call_args.kwargs["success"] is False
 
-    async def test_enable_writes_templates_and_keeps_failed_listings(self, write_with_tags: AsyncMock) -> None:
+    async def test_enable_writes_templates_and_keeps_failed_listings(self, guarded_write: AsyncMock) -> None:
         service = self._service()
         server = self._server(resources=[{"uri": "a://old"}], prompts=[{"name": "old"}])
         captured = MCPServerData(
@@ -2058,13 +1962,15 @@ class TestRetrieveFromServerCapture:
         ):
             await service.toggle_server_status(str(server.id), enabled=True, user_id="user-1")
 
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
 
         assert server.config["resources"] == [{"uri": "a://old"}]
         assert server.config["resourceTemplates"] == [{"uriTemplate": "repo://{name}"}]
         assert server.config["prompts"] == []
 
-    async def test_enable_succeeds_for_server_without_tools(self, write_with_tags: AsyncMock) -> None:
+    async def test_enable_succeeds_for_server_without_tools(self, guarded_write: AsyncMock) -> None:
         service = self._service()
         server = self._server(toolFunctions={"old": {}}, tools="old")
         captured = MCPServerData(
@@ -2082,7 +1988,9 @@ class TestRetrieveFromServerCapture:
         ):
             await service.toggle_server_status(str(server.id), enabled=True, user_id="user-1")
 
-        write_with_tags.assert_awaited_once_with(server, server.updatedAt)
+        guarded_write.assert_awaited_once_with(
+            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        )
 
         assert server.config["toolFunctions"] == {}
         assert server.config["tools"] == ""
