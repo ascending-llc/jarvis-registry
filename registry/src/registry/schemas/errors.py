@@ -10,8 +10,12 @@ from typing import Any
 from fastapi import HTTPException
 from fastapi import status as http_status
 from pydantic import BaseModel, Field
+from pymongo.errors import PyMongoError
 
-from registry_pkgs.core.exceptions import FederatedResourceReadOnlyException
+from registry_pkgs.core.exceptions import ConcurrentModificationException, FederatedResourceReadOnlyException
+
+TRANSIENT_TRANSACTION_ERROR_LABEL = "TransientTransactionError"
+CONCURRENT_MODIFICATION_MESSAGE = "The resource was modified concurrently; reload and retry"
 
 # Conservative client backoff for the embedding-reindex maintenance gate. The
 # server-side poll interval is 1s, but clients should not hammer the endpoint.
@@ -96,6 +100,7 @@ class ErrorCode:
     OAUTH_REQUIRED = "oauth_required"
 
     FEDERATED_RESOURCE_READ_ONLY = "federated_resource_read_only"
+    CONCURRENT_MODIFICATION = "concurrent_modification"
     CONFLICT = "conflict"
     NOT_FOUND = "not_found"
     RATE_LIMITED = "rate_limited"
@@ -139,6 +144,24 @@ def federated_resource_read_only_error(exc: FederatedResourceReadOnlyException) 
         status_code=http_status.HTTP_409_CONFLICT,
         detail=create_error_detail(ErrorCode.FEDERATED_RESOURCE_READ_ONLY, str(exc)),
     )
+
+
+def concurrent_modification_error(exc: ConcurrentModificationException) -> HTTPException:
+    """Build the 409 returned when a guarded write lost a race (the resource changed or was deleted)."""
+    return HTTPException(
+        status_code=http_status.HTTP_409_CONFLICT,
+        detail=create_error_detail(ErrorCode.CONCURRENT_MODIFICATION, str(exc)),
+    )
+
+
+def is_transient_transaction_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is a pymongo error labelled ``TransientTransactionError`` (e.g. a write conflict).
+
+    pymongo has no exception class for it; it is an error label. Routes that open a transaction with
+    ``start_transaction()`` map it to ``concurrent_modification_error(ConcurrentModificationException(
+    CONCURRENT_MODIFICATION_MESSAGE))``. ``with_transaction()`` already retries these errors itself.
+    """
+    return isinstance(exc, PyMongoError) and exc.has_error_label(TRANSIENT_TRANSACTION_ERROR_LABEL)
 
 
 def reindex_in_progress_error() -> HTTPException:

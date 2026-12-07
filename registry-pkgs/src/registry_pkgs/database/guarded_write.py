@@ -1,0 +1,194 @@
+"""Guarded (compare-and-set) writes for Beanie documents.
+
+Beanie's ``Document.save()`` ``$set``s every top-level field with ``upsert=True``. A service that loads a
+document, does slow work and then saves it reverts whatever another writer (another pod, Jarvis Chat, a raw
+``update_one``) changed in the meantime, and re-inserts a document that was deleted in the meantime.
+
+``guarded_set`` writes only what this document changed, and only if the stored document still matches the
+``expected`` filter (typically ``{"updatedAt": <value as loaded>}``). ``GuardedDocumentMixin`` blocks the
+unguarded instance writes on a model once every caller has been converted.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from typing import Any, NoReturn
+
+from beanie import Document
+from beanie.odm.actions import ActionDirections, ActionRegistry, EventTypes
+from beanie.odm.utils.dump import get_dict
+from beanie.odm.utils.parsing import merge_models, parse_obj
+from pymongo import ReturnDocument
+from pymongo.asynchronous.client_session import AsyncClientSession
+
+_REVISION_FIELD = "revision_id"
+_ID_FIELD = "_id"
+_MISSING: Any = object()
+
+
+def _is_safe_key(key: Any) -> bool:
+    """A dict key can be addressed as a dotted path segment only if it is a plain string with no ``.``/``$``."""
+    return isinstance(key, str) and key != "" and "." not in key and not key.startswith("$")
+
+
+def _diff(
+    old: Mapping[str, Any],
+    new: Mapping[str, Any],
+    prefix: str,
+    to_set: dict[str, Any],
+    to_unset: dict[str, str],
+) -> None:
+    """Collect ``$set``/``$unset`` paths that turn ``old`` into ``new``.
+
+    Nested dicts are recursed into (dotted paths); lists and scalars are replaced whole. Keys removed from a
+    nested dict are unset by dotted path. Top-level removals are handled by the caller, which applies the same
+    rule (only keys present in ``old``).
+    """
+    for key, new_value in new.items():
+        path = f"{prefix}{key}"
+        old_value = old.get(key, _MISSING)
+        if old_value is _MISSING:
+            to_set[path] = new_value
+        elif isinstance(old_value, dict) and isinstance(new_value, dict) and _all_safe_keys(old_value, new_value):
+            _diff(old_value, new_value, f"{path}.", to_set, to_unset)
+        elif old_value != new_value:
+            to_set[path] = new_value
+    for key in old:
+        if key not in new:
+            to_unset[f"{prefix}{key}"] = ""
+
+
+def _all_safe_keys(*dicts: Mapping[Any, Any]) -> bool:
+    # A key containing "." or starting with "$" cannot be addressed by path, so the dict is replaced whole.
+    return all(_is_safe_key(key) for d in dicts for key in d)
+
+
+def _resolve_path(data: Mapping[str, Any], path: str) -> Any:
+    current: Any = data
+    for part in path.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _build_update(
+    old: Mapping[str, Any] | None,
+    new: Mapping[str, Any],
+    fields: Collection[str] | None,
+) -> dict[str, dict[str, Any]]:
+    to_set: dict[str, Any] = {}
+    to_unset: dict[str, str] = {}
+    if fields is not None:
+        for path in fields:
+            value = _resolve_path(new, path)
+            if value is None:
+                to_unset[path] = ""
+            else:
+                to_set[path] = value
+    elif old is not None:
+        _diff(old, new, "", to_set, to_unset)
+
+    for reserved in (_ID_FIELD, _REVISION_FIELD):
+        to_set.pop(reserved, None)
+        to_unset.pop(reserved, None)
+
+    update: dict[str, dict[str, Any]] = {}
+    if to_set:
+        update["$set"] = to_set
+    if to_unset:
+        update["$unset"] = to_unset
+    return update
+
+
+async def guarded_set(
+    doc: Document,
+    *,
+    expected: Mapping[str, Any],
+    fields: Collection[str] | None = None,
+    session: AsyncClientSession | None = None,
+) -> bool:
+    """Write ``doc``'s changes only if the stored document still matches ``expected``.
+
+    The model's before-``Update`` hooks run first (as with ``save()``), so ``updatedAt`` and derived fields such
+    as a content hash are refreshed. The update is then built:
+
+    - ``fields is None`` (default): diff the saved state (as loaded) against the current state. Changed
+      top-level keys are ``$set``; nested dicts are diffed into dotted paths; keys removed from a nested dict
+      are ``$unset`` by dotted path; top-level keys removed since the load (e.g. set to ``None`` on a
+      ``keep_nulls = False`` model) are ``$unset``. A field that was absent from the saved state is never
+      unset, so fields written meanwhile by raw writers survive.
+    - ``fields`` given: ``$set`` exactly those top-level or dotted paths from the current state; paths whose
+      value is ``None`` are ``$unset``.
+
+    The write is ``find_one_and_update({"_id": doc.id, **expected}, ...)`` without upsert. On success the
+    stored document is merged back into ``doc`` (including fields other writers changed since the load) and
+    its saved state is reset, so a follow-up ``guarded_set(doc, expected={"updatedAt": doc.updatedAt})``
+    matches.
+
+    ``expected`` values must be the values as loaded, or as merged back by the last successful
+    ``guarded_set``. Never use an ``updatedAt`` the caller stamped by hand after the load: it was never
+    stored, so the guard always misses.
+
+    Returns ``True`` when written (or when there was nothing to write). Returns ``False`` when no document
+    matched: it either changed since the load or was deleted. ``doc`` is then left as mutated; the caller
+    should discard it and decide whether to raise, retry or skip.
+
+    Raises:
+        ValueError: ``doc.id`` is ``None``.
+        RuntimeError: ``fields`` is ``None`` and ``doc`` has no saved state (e.g. it was built with
+            the constructor instead of being loaded, or the model has no state management), so no diff can be computed.
+    """
+    if doc.id is None:
+        raise ValueError(f"guarded_set requires a persisted {type(doc).__name__} (id is None)")
+    old = doc.get_saved_state()
+    if fields is None and old is None:
+        raise RuntimeError(
+            f"guarded_set on {type(doc).__name__} needs a saved state to diff against; pass explicit fields="
+        )
+
+    await ActionRegistry.run_actions(doc, EventTypes.UPDATE, ActionDirections.BEFORE, exclude=[])
+
+    new = get_dict(doc, to_db=True, keep_nulls=doc.get_settings().keep_nulls, exclude={_REVISION_FIELD})
+    update = _build_update(old, new, fields)
+    if not update:
+        return True
+
+    result = await doc.get_pymongo_collection().find_one_and_update(
+        {_ID_FIELD: doc.id, **expected},
+        update,
+        return_document=ReturnDocument.AFTER,
+        session=session,
+    )
+    if result is None:
+        return False
+
+    merge_models(doc, parse_obj(type(doc), result))
+    doc._save_state()
+    return True
+
+
+class GuardedDocumentMixin:
+    """Block unguarded instance writes on a model; writes must go through ``guarded_set``.
+
+    ``save()``/``save_changes()``/``replace()`` overwrite fields other writers changed since the load (and
+    ``save()`` re-inserts a deleted document). Instance ``set()``/``update()`` filter only on ``_id``, so they
+    are unguarded too. ``insert()``, ``delete()`` and class-level query updates stay allowed.
+
+    List it before ``Document`` in the bases: ``class Model(GuardedDocumentMixin, Document)``.
+    """
+
+    def save(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise TypeError(f"{type(self).__name__} writes must go through guarded_set")
+
+    def save_changes(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise TypeError(f"{type(self).__name__} writes must go through guarded_set")
+
+    def replace(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise TypeError(f"{type(self).__name__} writes must go through guarded_set")
+
+    def set(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise TypeError(f"{type(self).__name__} writes must go through guarded_set")
+
+    def update(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise TypeError(f"{type(self).__name__} writes must go through guarded_set")
