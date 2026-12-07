@@ -79,6 +79,7 @@ class SkillSyncService:
             source_id=source.id,
             client_id=source.githubAppClientId,
             client_secret=client_secret,
+            expected_config_revision=source.configRevision,
         )
 
     async def create_source_with_owner_acl(

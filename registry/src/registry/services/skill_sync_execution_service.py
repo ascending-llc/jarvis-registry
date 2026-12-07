@@ -6,10 +6,12 @@ import asyncio
 import logging
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.database.leased_job import Lease, LeaseLostError
 from registry_pkgs.models import ExtendedSkill as Skill
 from registry_pkgs.models.enums import (
@@ -102,6 +104,7 @@ class SkillSyncExecutionService:
             source_id=source.id,
             client_id=source.githubAppClientId,
             client_secret=client_secret,
+            expected_config_revision=job.requestSnapshot.configRevision,
         )
         if access_token is None:
             await self._fail_job(
@@ -146,8 +149,19 @@ class SkillSyncExecutionService:
             await skill_sync_repository.transition_or_raise(
                 lease, {"phase": job.phase.value, "startedAt": job.startedAt}
             )
+            loaded_sync_status = str(source.syncStatus)
             source.syncStatus = SkillSyncStateMachine.transition_to_syncing(source.status, source.syncStatus)
-            await source.save()
+            written = await guarded_set(
+                source,
+                expected={
+                    "status": SkillSyncSourceStatus.ACTIVE.value,
+                    "syncStatus": loaded_sync_status,
+                    "configRevision": request_snapshot.configRevision,
+                },
+            )
+            if not written:
+                await self._fail_job(source, job, lease, "Source configuration changed before execution")
+                return
 
             tarball_path = Path(extraction_dir) / "tarball.tar.gz"
             commit_sha = await self._github_service.download_tarball(
@@ -230,7 +244,11 @@ class SkillSyncExecutionService:
                 source.syncStatus = sync_status_before
                 await self._source_crud_service.mark_sync_failed(source, message)
 
-            await self._save_source_after_finalize(source, on_failure=mark_source_failed)
+            await self._save_source_after_finalize(
+                source,
+                expected={"syncStatus": SkillSyncStatus.SYNCING.value},
+                on_failure=mark_source_failed,
+            )
         except GitHubDownloadError as exc:
             logger.exception("GitHub download failed for source %s", source.id)
             if exc.error_code == SkillSyncJobErrorCode.GITHUB_AUTH_FAILED:
@@ -291,7 +309,11 @@ class SkillSyncExecutionService:
                 source.deletedAt = None
                 await self._source_crud_service.restore_after_delete_failure(source, message)
 
-            await self._save_source_after_finalize(source, on_failure=restore_source)
+            await self._save_source_after_finalize(
+                source,
+                expected={"status": SkillSyncSourceStatus.DELETING.value},
+                on_failure=restore_source,
+            )
         except LeaseLostError:
             # Another owner re-claimed this job; the fence already blocks our writes. Hand it back to
             # the runner instead of mislabelling the handoff as a delete failure (and don't touch source).
@@ -312,6 +334,7 @@ class SkillSyncExecutionService:
     async def _save_source_after_finalize(
         source: SkillSyncSource,
         *,
+        expected: Mapping[str, Any],
         on_failure: Callable[[str], Awaitable[None]],
     ) -> None:
         """Save the source once its job is terminal, recording a failure on the source only.
@@ -319,16 +342,23 @@ class SkillSyncExecutionService:
         ``_finalize_job`` released the lease, so this failure must not reach the job-failure handlers:
         re-finalizing the job would raise ``LeaseLostError`` and leave the source SYNCING/DELETING for
         good. ``on_failure`` moves the source to a retryable state instead; if that also fails, it is
-        logged only.
+        logged only. A guard miss means another writer moved the source on, so ``on_failure`` is skipped.
         """
         try:
-            await source.save()
+            written = await guarded_set(source, expected=expected)
         except Exception as exc:
             logger.exception("Saving source %s after finalizing its job failed", source.id)
             try:
                 await on_failure(f"Internal error: {exc}")
             except Exception:
                 logger.exception("Recording the failure on source %s failed", source.id)
+            return
+        if not written:
+            logger.warning(
+                "Skipping post-finalize save for source %s: stored state no longer matches %s",
+                source.id,
+                expected,
+            )
 
     async def _fail_job(
         self,
