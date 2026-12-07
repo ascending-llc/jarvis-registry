@@ -539,3 +539,40 @@ def test_list_skills_includes_scan_summary(skill_app):
     assert item["scanSummary"]["scanStatus"] == "completed"
     assert item["scanSummary"]["stale"] is True
     skill_app.scan_service.summaries_for.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("method", "path_template", "json_body", "service_method"),
+    [
+        ("post", "/api/v1/skills/{skill_id}/toggle", {"enabled": False}, "toggle_skill"),
+        ("patch", "/api/v1/skills/{skill_id}", {"description": "updated"}, "update_skill"),
+        ("put", "/api/v1/skills/{skill_id}/files/scripts/run.sh", {"content": "echo hi"}, "upsert_skill_file"),
+        ("delete", "/api/v1/skills/{skill_id}/files/scripts/run.sh", None, "delete_skill_file"),
+        ("delete", "/api/v1/skills/{skill_id}", None, "delete_skill"),
+    ],
+)
+def test_skill_routes_return_structured_409_on_concurrent_modification(
+    skill_app,
+    method: str,
+    path_template: str,
+    json_body: dict | None,
+    service_method: str,
+):
+    from registry.schemas.errors import concurrent_modification_error
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    getattr(skill_app.service, service_method).side_effect = concurrent_modification_error(
+        ConcurrentModificationException("Skill was modified concurrently; reload and retry")
+    )
+
+    request_kwargs = {"json": json_body} if json_body is not None else {}
+    response = getattr(skill_app.client, method)(
+        path_template.format(skill_id=PydanticObjectId()),
+        **request_kwargs,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "error": "concurrent_modification",
+        "message": "Skill was modified concurrently; reload and retry",
+    }

@@ -1,9 +1,10 @@
 from datetime import UTC, datetime
 
-from beanie import Document, Insert, Replace, Save, before_event
+from beanie import Document, Insert, Replace, Save, SaveChanges, Update, before_event
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import IndexModel
 
+from ..database.guarded_write import GuardedDocumentMixin
 from .enums import SkillSyncJobStatus, SkillSyncProviderType, SkillSyncSourceStatus, SkillSyncStatus
 
 
@@ -24,7 +25,7 @@ class SkillSyncSourceLastSync(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-class SkillSyncSource(Document):
+class SkillSyncSource(GuardedDocumentMixin, Document):
     providerType: SkillSyncProviderType = SkillSyncProviderType.GITHUB
     displayName: str
     description: str | None = None
@@ -57,7 +58,7 @@ class SkillSyncSource(Document):
             IndexModel([("displayName", "text"), ("description", "text")]),
         ]
 
-    @before_event(Insert, Replace, Save)
+    @before_event(Insert, Replace, Save, SaveChanges, Update)
     async def update_timestamps(self) -> None:
         self.updatedAt = datetime.now(UTC)
 

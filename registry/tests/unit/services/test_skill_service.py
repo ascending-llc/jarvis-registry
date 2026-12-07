@@ -47,8 +47,14 @@ def _make_skill(*, created_by_registry: bool = True) -> MagicMock:
     skill.createdByRegistry = created_by_registry
     skill.enabled = True
     skill.updatedAt = None
-    skill.save = AsyncMock()
     return skill
+
+
+@pytest.fixture(autouse=True)
+def guarded_set_stub(monkeypatch):
+    mock = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.skill_service.guarded_set", mock)
+    return mock
 
 
 def _async_context(value: object) -> MagicMock:
@@ -210,7 +216,7 @@ async def test_delete_rejects_chat_created_skill(mock_mongodb, acl_service, user
 
 
 @pytest.mark.asyncio
-async def test_toggle_requires_edit_and_saves(acl_service, user_service):
+async def test_toggle_requires_edit_and_saves(acl_service, user_service, guarded_set_stub):
     skill = _make_skill()
     service = SkillService(acl_service, user_service)
     service._get_existing_skill = AsyncMock(return_value=skill)
@@ -219,7 +225,21 @@ async def test_toggle_requires_edit_and_saves(acl_service, user_service):
 
     assert result.enabled is False
     acl_service.check_user_permission.assert_awaited_once()
-    skill.save.assert_awaited_once_with()
+    guarded_set_stub.assert_awaited_once_with(skill, expected={"updatedAt": None})
+
+
+@pytest.mark.asyncio
+async def test_toggle_guard_miss_returns_409_concurrent_modification(acl_service, user_service, guarded_set_stub):
+    guarded_set_stub.return_value = False
+    skill = _make_skill()
+    service = SkillService(acl_service, user_service)
+    service._get_existing_skill = AsyncMock(return_value=skill)
+
+    with pytest.raises(HTTPException) as exc:
+        await service.toggle_skill(skill.id, False, _USER_ID)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "concurrent_modification"
 
 
 @pytest.mark.asyncio
@@ -302,6 +322,7 @@ async def test_update_accepts_frontmatter_only_and_replaces_existing_value(
     mock_mongodb,
     acl_service,
     user_service,
+    guarded_set_stub,
 ):
     skill = _make_skill()
     session = _configure_transaction(mock_mongodb)
@@ -329,7 +350,7 @@ async def test_update_accepts_frontmatter_only_and_replaces_existing_value(
     }
     assert skill.allowedTools == ["Read", "Grep"]
     assert skill.version == 2
-    skill.save.assert_awaited_once_with(session=session)
+    guarded_set_stub.assert_awaited_once_with(skill, expected={"updatedAt": None}, session=session)
 
 
 @pytest.mark.asyncio
@@ -338,6 +359,7 @@ async def test_update_invalid_frontmatter_returns_422_without_saving(
     mock_mongodb,
     acl_service,
     user_service,
+    guarded_set_stub,
 ):
     skill = _make_skill()
     _configure_transaction(mock_mongodb)
@@ -356,7 +378,7 @@ async def test_update_invalid_frontmatter_returns_422_without_saving(
     assert skill.description == "description"
     assert skill.frontmatter == {"license": "Apache-2.0"}
     assert skill.version == 1
-    skill.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -365,6 +387,7 @@ async def test_update_without_frontmatter_preserves_existing_frontmatter(
     mock_mongodb,
     acl_service,
     user_service,
+    guarded_set_stub,
 ):
     skill = _make_skill()
     session = _configure_transaction(mock_mongodb)
@@ -376,7 +399,29 @@ async def test_update_without_frontmatter_preserves_existing_frontmatter(
 
     assert skill.description == "Updated"
     assert skill.frontmatter == {"license": "Apache-2.0"}
-    skill.save.assert_awaited_once_with(session=session)
+    guarded_set_stub.assert_awaited_once_with(skill, expected={"updatedAt": None}, session=session)
+
+
+@pytest.mark.asyncio
+@patch("registry.services.skill_service.MongoDB")
+async def test_update_guard_miss_returns_409_concurrent_modification(
+    mock_mongodb,
+    acl_service,
+    user_service,
+    guarded_set_stub,
+):
+    guarded_set_stub.return_value = False
+    skill = _make_skill()
+    _configure_transaction(mock_mongodb)
+    service = SkillService(acl_service, user_service)
+    service._get_existing_skill = AsyncMock(return_value=skill)
+    service._list_skill_files = AsyncMock(return_value=[])
+
+    with pytest.raises(HTTPException) as exc:
+        await service.update_skill(skill.id, SkillUpdateRequest(description="Updated"), _USER_ID)
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"] == "concurrent_modification"
 
 
 @pytest.mark.asyncio
@@ -431,6 +476,7 @@ async def test_update_duplicate_name_returns_409_without_saving(
     mock_mongodb,
     acl_service,
     user_service,
+    guarded_set_stub,
 ):
     skill = _make_skill()
     _configure_transaction(mock_mongodb)
@@ -442,7 +488,7 @@ async def test_update_duplicate_name_returns_409_without_saving(
         await service.update_skill(skill.id, SkillUpdateRequest(name="existing-skill"), _USER_ID)
 
     assert exc_info.value.status_code == 409
-    skill.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 def _make_named_skill(name: str, author_id: str = _USER_ID) -> MagicMock:
@@ -788,7 +834,7 @@ def _agg_query(result):
 @patch("registry.services.skill_service.SkillFile")
 @patch("registry.services.skill_service.Skill")
 async def test_upsert_skill_file_creates_new_file(
-    mock_skill_cls, mock_skillfile_cls, mock_mongodb, mock_enqueue, acl_service, user_service
+    mock_skill_cls, mock_skillfile_cls, mock_mongodb, mock_enqueue, acl_service, user_service, guarded_set_stub
 ):
     skill = _make_skill(created_by_registry=True)
     skill.fileCount = 0
@@ -827,7 +873,7 @@ async def test_upsert_skill_file_creates_new_file(
     assert metadata.isExecutable is True
     assert skill.fileCount == 1
     assert skill.version == 2
-    skill.save.assert_awaited_once_with(session=session)
+    guarded_set_stub.assert_awaited_once_with(skill, expected={"updatedAt": None}, session=session)
     mock_enqueue.assert_awaited_once_with(
         skill.id, trigger=SkillScanTriggerType.AUTO, requested_by=_USER_ID, session=session
     )
@@ -1057,13 +1103,13 @@ async def test_delete_skill_file_rejects_non_inline_target(
 @patch("registry.services.skill_service.SkillFile")
 @patch("registry.services.skill_service.Skill")
 async def test_upsert_skill_file_write_conflict_returns_409(
-    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service
+    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service, guarded_set_stub
 ):
     from pymongo.errors import OperationFailure
 
     skill = _make_skill(created_by_registry=True)
     skill.fileCount = 0
-    skill.save = AsyncMock(side_effect=OperationFailure("WriteConflict", code=112))
+    guarded_set_stub.side_effect = OperationFailure("WriteConflict", code=112)
     mock_skill_cls.find_one = AsyncMock(return_value=skill)
     _configure_transaction(mock_mongodb)
     mock_skillfile_cls.find_one = AsyncMock(return_value=None)
@@ -1085,7 +1131,8 @@ async def test_upsert_skill_file_write_conflict_returns_409(
         )
 
     assert exc.value.status_code == 409
-    assert "concurrent" in exc.value.detail.lower()
+    assert exc.value.detail["error"] == "concurrent_modification"
+    assert "concurrent" in exc.value.detail["message"].lower()
 
 
 @pytest.mark.asyncio
@@ -1123,13 +1170,13 @@ async def test_delete_skill_file_missing_skill_returns_404(mock_skill_cls, mock_
 @patch("registry.services.skill_service.SkillFile")
 @patch("registry.services.skill_service.Skill")
 async def test_delete_skill_file_write_conflict_returns_409(
-    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service
+    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service, guarded_set_stub
 ):
     from pymongo.errors import OperationFailure
 
     skill = _make_skill(created_by_registry=True)
     skill.fileCount = 1
-    skill.save = AsyncMock(side_effect=OperationFailure("WriteConflict", code=112))
+    guarded_set_stub.side_effect = OperationFailure("WriteConflict", code=112)
     mock_skill_cls.find_one = AsyncMock(return_value=skill)
     _configure_transaction(mock_mongodb)
 
@@ -1144,7 +1191,8 @@ async def test_delete_skill_file_write_conflict_returns_409(
         await SkillService(acl_service, user_service).delete_skill_file(skill.id, "scripts/run.sh", _USER_ID)
 
     assert exc.value.status_code == 409
-    assert "concurrent" in exc.value.detail.lower()
+    assert exc.value.detail["error"] == "concurrent_modification"
+    assert "concurrent" in exc.value.detail["message"].lower()
 
 
 # -----------------------------
@@ -1188,7 +1236,7 @@ async def test_create_skill_file_insert_failure_skips_acl_grant(
 @patch("registry.services.skill_service.SkillFile")
 @patch("registry.services.skill_service.Skill")
 async def test_upsert_skill_file_insert_failure_skips_skill_update(
-    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service
+    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service, guarded_set_stub
 ):
     skill = _make_skill(created_by_registry=True)
     skill.fileCount = 0
@@ -1209,7 +1257,7 @@ async def test_upsert_skill_file_insert_failure_skips_skill_update(
             skill.id, "scripts/run.sh", SkillFileUpsertRequest(content="x"), _USER_ID
         )
 
-    skill.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1217,7 +1265,7 @@ async def test_upsert_skill_file_insert_failure_skips_skill_update(
 @patch("registry.services.skill_service.SkillFile")
 @patch("registry.services.skill_service.Skill")
 async def test_delete_skill_file_delete_failure_skips_skill_update(
-    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service
+    mock_skill_cls, mock_skillfile_cls, mock_mongodb, acl_service, user_service, guarded_set_stub
 ):
     skill = _make_skill(created_by_registry=True)
     skill.fileCount = 1
@@ -1233,7 +1281,7 @@ async def test_delete_skill_file_delete_failure_skips_skill_update(
     with pytest.raises(RuntimeError):
         await SkillService(acl_service, user_service).delete_skill_file(skill.id, "scripts/run.sh", _USER_ID)
 
-    skill.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 # --- AS-1890: origin classification and resolution ---
@@ -1451,13 +1499,16 @@ async def test_update_skill_write_conflict_returns_409(mock_mongodb, mock_enqueu
         await service.update_skill(skill.id, SkillUpdateRequest(description="Updated"), _USER_ID)
 
     assert exc.value.status_code == 409
-    assert "concurrent" in exc.value.detail.lower()
+    assert exc.value.detail["error"] == "concurrent_modification"
+    assert "concurrent" in exc.value.detail["message"].lower()
 
 
 @pytest.mark.asyncio
 @patch("registry.services.skill_service.enqueue_skill_scan", new_callable=AsyncMock)
 @patch("registry.services.skill_service.MongoDB")
-async def test_update_skill_noop_does_not_enqueue(mock_mongodb, mock_enqueue, acl_service, user_service):
+async def test_update_skill_noop_does_not_enqueue(
+    mock_mongodb, mock_enqueue, acl_service, user_service, guarded_set_stub
+):
     skill = _make_skill()
     _configure_transaction(mock_mongodb)
     service = SkillService(acl_service, user_service)
@@ -1467,7 +1518,7 @@ async def test_update_skill_noop_does_not_enqueue(mock_mongodb, mock_enqueue, ac
     await service.update_skill(skill.id, SkillUpdateRequest(), _USER_ID)
 
     mock_enqueue.assert_not_awaited()
-    skill.save.assert_not_awaited()
+    guarded_set_stub.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1528,4 +1579,5 @@ async def test_delete_skill_write_conflict_returns_409(
         await service.delete_skill(skill.id, _USER_ID)
 
     assert exc.value.status_code == 409
-    assert "concurrent" in exc.value.detail.lower()
+    assert exc.value.detail["error"] == "concurrent_modification"
+    assert "concurrent" in exc.value.detail["message"].lower()

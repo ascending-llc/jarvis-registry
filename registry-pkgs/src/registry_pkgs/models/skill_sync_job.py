@@ -34,6 +34,7 @@ class SkillSyncApplySummary(BaseModel):
     skillsCreated: int = 0
     skillsUpdated: int = 0
     skillsDeleted: int = 0
+    skillsSkippedDeleted: int = 0
     skillsFailed: int = 0
     filesCreated: int = 0
     filesUpdated: int = 0

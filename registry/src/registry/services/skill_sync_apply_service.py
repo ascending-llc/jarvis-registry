@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from typing import Literal
 
 from beanie import PydanticObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import ExtendedSkill as Skill
 from registry_pkgs.models import ExtendedSkillFile as SkillFile
@@ -56,8 +59,8 @@ class SkillSyncApplyService:
 
     Transactions run through ``with_transaction``, which retries transient errors (e.g. a
     WriteConflict with a concurrent writer) for up to 120 seconds. Each transaction body
-    must therefore be safe to rerun: it re-reads files, writes whole documents with values
-    fixed before the first attempt, and builds new documents on every attempt.
+    must therefore be safe to rerun: it re-reads the skill and its files, computes the
+    next version from the committed document, and builds new documents on every attempt.
     """
 
     def __init__(self, acl_service: ACLService, user_service: UserService) -> None:
@@ -204,7 +207,9 @@ class SkillSyncApplyService:
         summary: SkillSyncApplySummary,
         job: SkillSyncJob,
     ) -> None:
-        async def _apply_one(discovered: DiscoveredSkill) -> tuple[bool, tuple[int, int, int]]:
+        async def _apply_one(
+            discovered: DiscoveredSkill,
+        ) -> tuple[Literal["created", "updated", "deleted"], tuple[int, int, int]]:
             existing = existing_by_upstream.get(f"{source_id_str}:{discovered.upstream_id}")
             return await self._apply_discovered_skill(
                 existing=existing,
@@ -243,8 +248,10 @@ class SkillSyncApplyService:
                 )
                 continue
 
-            created, file_counts = outcome.result
-            if created:
+            outcome_kind, file_counts = outcome.result
+            if outcome_kind == "deleted":
+                summary.skillsSkippedDeleted += 1
+            elif outcome_kind == "created":
                 summary.skillsCreated += 1
                 summary.filesCreated += file_counts[0] + file_counts[1]
             else:
@@ -344,12 +351,12 @@ class SkillSyncApplyService:
         author_id: PydanticObjectId,
         author_name: str,
         now: datetime,
-    ) -> tuple[bool, tuple[int, int, int]]:
+    ) -> tuple[Literal["created", "updated", "deleted"], tuple[int, int, int]]:
         """Create or update one skill and synchronize all auxiliary files atomically."""
-        # Computed once: a retried attempt must not bump the version again.
-        next_version = (existing.version or 0) + 1 if existing is not None else 1
 
-        async def _write(session: AsyncClientSession) -> tuple[bool, tuple[int, int, int]]:
+        async def _write(
+            session: AsyncClientSession,
+        ) -> tuple[Literal["created", "updated", "deleted"], tuple[int, int, int]]:
             if existing is None:
                 skill = await self._create_skill(
                     discovered,
@@ -361,17 +368,22 @@ class SkillSyncApplyService:
                     now,
                     session=session,
                 )
+                outcome_kind: Literal["created", "updated"] = "created"
             else:
+                fresh = await Skill.find_one({"_id": existing.id}, session=session)
+                if fresh is None:
+                    return "deleted", (0, 0, 0)
                 await self._update_skill(
-                    existing,
+                    fresh,
                     discovered,
                     commit_sha,
                     request_snapshot,
                     now,
-                    version=next_version,
+                    version=(fresh.version or 0) + 1,
                     session=session,
                 )
-                skill = existing
+                skill = fresh
+                outcome_kind = "updated"
             file_counts = await self._sync_skill_files(skill.id, discovered, now, session=session)
             await enqueue_skill_scan(
                 skill.id,
@@ -379,7 +391,7 @@ class SkillSyncApplyService:
                 requested_by=None,
                 session=session,
             )
-            return existing is None, file_counts
+            return outcome_kind, file_counts
 
         async with MongoDB.get_client().start_session() as session:
             return await session.with_transaction(_write)
@@ -448,6 +460,7 @@ class SkillSyncApplyService:
         version: int,
         session: AsyncClientSession,
     ) -> None:
+        snapshot = existing.updatedAt
         existing.description = discovered.description
         existing.body = discovered.body
         existing.frontmatter = discovered.frontmatter
@@ -466,7 +479,9 @@ class SkillSyncApplyService:
         }
         existing.version = version
         existing.updatedAt = now
-        await existing.save(session=session)
+        written = await guarded_set(existing, expected={"updatedAt": snapshot}, session=session)
+        if not written:
+            raise ConcurrentModificationException(f"Skill {existing.id} was modified concurrently")
 
     @staticmethod
     def _new_skill_file(

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi import status as http_status
 from fastapi.responses import RedirectResponse
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.models.enums import (
     SkillSyncStateMachine,
     SkillSyncTriggerType,
@@ -27,7 +28,13 @@ from ....deps import (
     get_skill_sync_token_service,
 )
 from ....schemas.acl_schema import ResourcePermissions
-from ....schemas.errors import ErrorCode, create_error_detail
+from ....schemas.errors import (
+    CONCURRENT_MODIFICATION_MESSAGE,
+    ErrorCode,
+    concurrent_modification_error,
+    create_error_detail,
+    is_transient_transaction_error,
+)
 from ....schemas.server_api_schemas import PaginationMetadata
 from ....schemas.skill_sync_api_schemas import (
     SkillSyncAuthorizationResponse,
@@ -336,12 +343,18 @@ async def update_source(
         )
     except HTTPException:
         raise
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(
             http_status.HTTP_409_CONFLICT,
             detail=create_error_detail(ErrorCode.CONFLICT, str(exc)),
         ) from exc
     except Exception as exc:
+        if is_transient_transaction_error(exc):
+            raise concurrent_modification_error(
+                ConcurrentModificationException(CONCURRENT_MODIFICATION_MESSAGE)
+            ) from exc
         logger.exception("Failed to update skill sync source %s", source_id)
         raise HTTPException(
             http_status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -380,12 +393,18 @@ async def delete_source(
         return SkillSyncDeleteResponse(sourceId=str(source.id), jobId=str(job.id), status="deleting")
     except HTTPException:
         raise
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(
             http_status.HTTP_409_CONFLICT,
             detail=create_error_detail(ErrorCode.CONFLICT, str(exc)),
         ) from exc
     except Exception as exc:
+        if is_transient_transaction_error(exc):
+            raise concurrent_modification_error(
+                ConcurrentModificationException(CONCURRENT_MODIFICATION_MESSAGE)
+            ) from exc
         logger.exception("Failed to delete skill sync source %s", source_id)
         raise HTTPException(
             http_status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -446,12 +465,18 @@ async def sync_source(
         return SkillSyncTriggerResponse(job=_to_job_response(result.job))
     except HTTPException:
         raise
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(
             http_status.HTTP_409_CONFLICT,
             detail=create_error_detail(ErrorCode.CONFLICT, str(exc)),
         ) from exc
     except Exception as exc:
+        if is_transient_transaction_error(exc):
+            raise concurrent_modification_error(
+                ConcurrentModificationException(CONCURRENT_MODIFICATION_MESSAGE)
+            ) from exc
         logger.exception("Failed to trigger skill sync for %s", source_id)
         raise HTTPException(
             http_status.HTTP_500_INTERNAL_SERVER_ERROR,

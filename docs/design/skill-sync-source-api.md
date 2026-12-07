@@ -223,7 +223,7 @@
         "configRevision": 1
       },
       "discoverySummary": { "discoveredSkillCount": 12, "discoveredFileCount": 8, "skippedPaths": [] },
-      "applySummary": { "skillsCreated": 12, "skillsUpdated": 0, "skillsDeleted": 0, "skillsFailed": 0, "filesCreated": 8, "filesUpdated": 0, "filesDeleted": 0 },
+      "applySummary": { "skillsCreated": 12, "skillsUpdated": 0, "skillsDeleted": 0, "skillsSkippedDeleted": 0, "skillsFailed": 0, "filesCreated": 8, "filesUpdated": 0, "filesDeleted": 0 },
       "skillErrors": [],
       "errorCode": null,
       "error": null,
@@ -304,7 +304,7 @@ When `syncAfterUpdate=true` and sync starts successfully, returns `SkillSyncTrig
       "paths": ["src/skills/"],
     },
     "discoverySummary": { "discoveredSkillCount": 0, "discoveredFileCount": 0, "skippedPaths": [] },
-    "applySummary": { "skillsCreated": 0, "skillsUpdated": 0, "skillsDeleted": 0, "skillsFailed": 0, "filesCreated": 0, "filesUpdated": 0, "filesDeleted": 0 },
+    "applySummary": { "skillsCreated": 0, "skillsUpdated": 0, "skillsDeleted": 0, "skillsSkippedDeleted": 0, "skillsFailed": 0, "filesCreated": 0, "filesUpdated": 0, "filesDeleted": 0 },
     "skillErrors": [],
     "errorCode": null,
     "error": null,
@@ -522,6 +522,7 @@ This is the GitHub OAuth redirect target. It is a **single constant URL for the 
     "skillsCreated": 0,
     "skillsUpdated": 0,
     "skillsDeleted": 0,
+    "skillsSkippedDeleted": 0,
     "skillsFailed": 0,
     "filesCreated": 0,
     "filesUpdated": 0,
@@ -536,6 +537,8 @@ This is the GitHub OAuth redirect target. It is a **single constant URL for the 
   "updatedAt": "2026-08-19T10:01:15Z"
 }
 ```
+
+- `applySummary.skillsSkippedDeleted`: Skills deleted after the sync started; not re-created
 
 **Error**:
 - `403` User does not have VIEW permission on the source
