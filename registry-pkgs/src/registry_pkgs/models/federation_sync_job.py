@@ -45,8 +45,8 @@ class FederationApplySummary(BaseModel):
 
 class FederationSyncJob(LeasedDocumentMixin, Document):
     """
-    Federation 同步任务表
-    用于记录每一次：
+    Federation sync job collection.
+    Records each run of:
     - initial_sync
     - full_sync
     - config_resync

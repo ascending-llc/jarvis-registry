@@ -142,7 +142,14 @@ class SkillSyncOAuthService:
         if payload.get("error") or not payload.get("access_token"):
             raise ValueError(payload.get("error_description") or "GitHub OAuth token exchange failed")
         tokens = OAuthTokens(**payload)
-        await self._token_service.store_tokens(user_id=flow.user_id, source_id=source.id, tokens=tokens)
+        stored = await self._token_service.store_tokens(
+            user_id=flow.user_id,
+            source_id=source.id,
+            tokens=tokens,
+            expected_config_revision=source.configRevision,
+        )
+        if not stored:
+            raise ValueError("Skill sync source configuration changed during authorization; authorize again")
 
         key = self._completed_marker_key(decoded["flow_id"])
         # Hash the state: it carries the flow's security token.

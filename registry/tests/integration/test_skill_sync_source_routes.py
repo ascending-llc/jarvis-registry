@@ -323,6 +323,7 @@ def test_job_response_serializes_summaries(skill_sync_route_context) -> None:
         "skillsCreated": 1,
         "skillsUpdated": 1,
         "skillsDeleted": 0,
+        "skillsSkippedDeleted": 0,
         "skillsFailed": 0,
         "filesCreated": 3,
         "filesUpdated": 0,
@@ -653,7 +654,8 @@ def test_update_full_unchanged_payload_keeps_tokens_and_revision(skill_sync_rout
         "registry.services.skill_sync_source_crud_service.decrypt_value",
         lambda _value: "secret",
     )
-    ctx.source.save = AsyncMock()
+    guarded_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.skill_sync_source_crud_service.guarded_set", guarded_mock)
     ctx.source_service.update_source = SkillSyncSourceCrudService().update_source
     payload = {
         "displayName": "Skills",
@@ -668,5 +670,75 @@ def test_update_full_unchanged_payload_keeps_tokens_and_revision(skill_sync_rout
     response = ctx.client.put(f"/skill-sync-sources/{ctx.source.id}", json=payload)
     assert response.status_code == 200
     ctx.token_service.delete_source_tokens.assert_not_awaited()
-    ctx.source.save.assert_not_awaited()
+    guarded_mock.assert_not_awaited()
     assert ctx.source.configRevision == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "path_suffix", "json_body", "service_attr", "method_name"),
+    [
+        ("put", "", {"displayName": "Renamed"}, "source_service", "update_source"),
+        ("delete", "", None, "skill_sync_service", "delete_source_with_skills"),
+        ("post", "/sync", None, "skill_sync_service", "trigger_sync"),
+    ],
+)
+def test_source_routes_map_concurrent_modification_to_409(
+    skill_sync_route_context,
+    method: str,
+    path_suffix: str,
+    json_body: dict | None,
+    service_attr: str,
+    method_name: str,
+) -> None:
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    ctx = skill_sync_route_context
+    setattr(
+        getattr(ctx, service_attr),
+        method_name,
+        AsyncMock(side_effect=ConcurrentModificationException("source changed")),
+    )
+
+    request_kwargs = {"json": json_body} if json_body is not None else {}
+    response = getattr(ctx.client, method)(f"/skill-sync-sources/{ctx.source.id}{path_suffix}", **request_kwargs)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"error": "concurrent_modification", "message": "source changed"}
+
+
+@pytest.mark.parametrize(
+    ("method", "path_suffix", "json_body", "service_attr", "method_name"),
+    [
+        ("put", "", {"displayName": "Renamed"}, "source_service", "update_source"),
+        ("delete", "", None, "skill_sync_service", "delete_source_with_skills"),
+        ("post", "/sync", None, "skill_sync_service", "trigger_sync"),
+    ],
+)
+def test_source_routes_map_transient_transaction_error_to_409_and_plain_pymongo_error_to_500(
+    skill_sync_route_context,
+    method: str,
+    path_suffix: str,
+    json_body: dict | None,
+    service_attr: str,
+    method_name: str,
+) -> None:
+    from pymongo.errors import PyMongoError
+
+    ctx = skill_sync_route_context
+    transient = PyMongoError("WriteConflict")
+    transient._add_error_label("TransientTransactionError")
+    setattr(getattr(ctx, service_attr), method_name, AsyncMock(side_effect=transient))
+
+    request_kwargs = {"json": json_body} if json_body is not None else {}
+    response = getattr(ctx.client, method)(f"/skill-sync-sources/{ctx.source.id}{path_suffix}", **request_kwargs)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["error"] == "concurrent_modification"
+
+    non_transient = PyMongoError("network blip")
+    setattr(getattr(ctx, service_attr), method_name, AsyncMock(side_effect=non_transient))
+
+    response_500 = getattr(ctx.client, method)(f"/skill-sync-sources/{ctx.source.id}{path_suffix}", **request_kwargs)
+
+    assert response_500.status_code == 500
+    assert response_500.json()["detail"]["error"] == "internal_error"

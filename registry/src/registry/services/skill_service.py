@@ -15,6 +15,8 @@ from pydantic import ValidationError
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import ExtendedSkill as Skill
 from registry_pkgs.models import ExtendedSkillFile as SkillFile
@@ -39,6 +41,7 @@ from ..models.skill_frontmatter import (
     parse_claude_code_frontmatter,
 )
 from ..schemas.acl_schema import ResourcePermissions
+from ..schemas.errors import concurrent_modification_error
 from ..schemas.skill_api_schemas import (
     SkillCreateRequest,
     SkillFileContentResponse,
@@ -56,7 +59,13 @@ from .access_control_service import ACLService
 logger = logging.getLogger(__name__)
 
 _UNAVAILABLE_FILE_REASON = "File content is not available in Registry because it was created in Jarvis Chat."
+_CONCURRENT_MODIFICATION_MESSAGE = "Skill was modified concurrently; reload and retry"
 _MONGO_WRITE_CONFLICT_CODE = 112
+
+
+def _skill_conflict() -> HTTPException:
+    """Build the 409 returned when a skill write lost a race with another writer."""
+    return concurrent_modification_error(ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE))
 
 
 def _is_write_conflict(exc: OperationFailure) -> bool:
@@ -594,6 +603,7 @@ class SkillService:
                     skill = await Skill.find_one({"_id": skill_id}, session=mongo_session)
                     if skill is None:
                         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Skill not found")
+                    snapshot = skill.updatedAt
                     await self.acl_service.check_user_permission(
                         user_id=object_user_id,
                         resource_type=RegistryResourceType.SKILL.value,
@@ -645,7 +655,8 @@ class SkillService:
                     skill.fileCount = existing_count + (1 if created else 0)
                     skill.version += 1
                     skill.updatedAt = now
-                    await skill.save(session=mongo_session)
+                    if not await guarded_set(skill, expected={"updatedAt": snapshot}, session=mongo_session):
+                        raise _skill_conflict()
                     await enqueue_skill_scan(
                         skill_id,
                         trigger=SkillScanTriggerType.AUTO,
@@ -654,10 +665,7 @@ class SkillService:
                     )
         except OperationFailure as e:
             if _is_write_conflict(e):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Skill was modified concurrently; please retry",
-                ) from e
+                raise _skill_conflict() from e
             raise
         return _file_metadata(saved), created
 
@@ -676,6 +684,7 @@ class SkillService:
                     skill = await Skill.find_one({"_id": skill_id}, session=mongo_session)
                     if skill is None:
                         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Skill not found")
+                    snapshot = skill.updatedAt
                     await self.acl_service.check_user_permission(
                         user_id=object_user_id,
                         resource_type=RegistryResourceType.SKILL.value,
@@ -702,7 +711,8 @@ class SkillService:
                     skill.fileCount = await SkillFile.find({"skillId": skill_id}, session=mongo_session).count()
                     skill.version += 1
                     skill.updatedAt = now
-                    await skill.save(session=mongo_session)
+                    if not await guarded_set(skill, expected={"updatedAt": snapshot}, session=mongo_session):
+                        raise _skill_conflict()
                     await enqueue_skill_scan(
                         skill_id,
                         trigger=SkillScanTriggerType.AUTO,
@@ -711,10 +721,7 @@ class SkillService:
                     )
         except OperationFailure as e:
             if _is_write_conflict(e):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Skill was modified concurrently; please retry",
-                ) from e
+                raise _skill_conflict() from e
             raise
 
     async def update_skill(
@@ -724,11 +731,8 @@ class SkillService:
         user_id: str | None,
     ) -> tuple[Skill, list[SkillFile], ResourcePermissions]:
         object_user_id = require_user_id(user_id)
-        # _get_existing_skill loads the document via find_one, which seeds Beanie's
-        # state management snapshot.  The subsequent save() therefore emits an
-        # incremental $set instead of a full-document replace, preserving any
-        # Chat-only fields that are not modelled on ExtendedSkill.
         skill = await self._get_existing_skill(skill_id)
+        snapshot = skill.updatedAt
         updates = data.model_dump(exclude_unset=True)
         frontmatter_update = updates.pop("frontmatter", None)
         _nullable_fields = {"displayTitle"}
@@ -792,7 +796,8 @@ class SkillService:
                         skill.allowedTools = validated_frontmatter.allowedTools
                     skill.version += 1
                     skill.updatedAt = datetime.now(UTC)
-                    await skill.save(session=mongo_session)
+                    if not await guarded_set(skill, expected={"updatedAt": snapshot}, session=mongo_session):
+                        raise _skill_conflict()
                     await enqueue_skill_scan(
                         skill_id,
                         trigger=SkillScanTriggerType.AUTO,
@@ -808,10 +813,7 @@ class SkillService:
             # scan can abort this edit with a WriteConflict; surface it as a retryable 409 like the
             # file write paths, not a generic 500.
             if _is_write_conflict(e):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Skill was modified concurrently; please retry",
-                ) from e
+                raise _skill_conflict() from e
             raise
 
         return skill, await self._list_skill_files(skill_id), permissions
@@ -846,10 +848,7 @@ class SkillService:
             # can abort this deletion with a WriteConflict; surface it as a retryable 409 like the
             # other skill write paths, not a generic 500.
             if _is_write_conflict(e):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Skill was modified concurrently; please retry",
-                ) from e
+                raise _skill_conflict() from e
             raise
 
     async def toggle_skill(
@@ -859,6 +858,7 @@ class SkillService:
         user_id: str | None,
     ) -> Skill:
         skill = await self._get_existing_skill(skill_id)
+        snapshot = skill.updatedAt
         await self.acl_service.check_user_permission(
             user_id=require_user_id(user_id),
             resource_type=RegistryResourceType.SKILL.value,
@@ -867,7 +867,8 @@ class SkillService:
         )
         skill.enabled = enabled
         skill.updatedAt = datetime.now(UTC)
-        await skill.save()
+        if not await guarded_set(skill, expected={"updatedAt": snapshot}):
+            raise _skill_conflict()
         return skill
 
     @staticmethod

@@ -45,7 +45,7 @@ Once AS-2062 to AS-2066 land:
 
 | Resource | Endpoints |
 |---|---|
-| MCP servers | `PATCH /servers/{server_id}`, `POST /servers/{server_id}/toggle`, `PATCH /servers/{server_id}/tools`, `POST /servers/{server_id}/refresh` |
+| MCP servers | `PATCH /servers/{server_id}`, `DELETE /servers/{server_id}`, `POST /servers/{server_id}/toggle`, `PATCH /servers/{server_id}/tools`, `POST /servers/{server_id}/refresh` |
 | A2A agents | `PATCH /agents/{agent_id}`, `POST /agents/{agent_id}/toggle`, `POST /agents/{agent_id}/refresh`, `POST /agents/{agent_id}/wellknown` |
 | Skill sync sources | `PUT /skill-sync-sources/{source_id}`, `POST /skill-sync-sources/{source_id}/sync`, `DELETE /skill-sync-sources/{source_id}` |
 | Skills | `PATCH /skills/{skill_id}`, `DELETE /skills/{skill_id}`, `POST /skills/{skill_id}/toggle`, `PUT /skills/{skill_id}/files/{file_path}`, `DELETE /skills/{skill_id}/files/{file_path}` |
@@ -54,11 +54,12 @@ Once AS-2062 to AS-2066 land:
 
 ## 5. Refresh endpoints
 
-A refresh (`POST /servers/{server_id}/refresh`, `POST /agents/{agent_id}/refresh`) that loses the race
-returns `409 concurrent_modification`, not the endpoint's refresh-failed response (the service-level
-`status: "failed"`, which the server refresh route surfaces as `400 capabilities_refresh_failed`), and records
-no `lastError` on the resource. The upstream fetch itself may have succeeded; its result was discarded because the resource
-changed meanwhile. Reload and refresh again.
+When the upstream fetch succeeds but the resource changes before the result can be stored,
+`POST /servers/{server_id}/refresh` and `POST /agents/{agent_id}/refresh` return `409 concurrent_modification`.
+The service discards the fetched result and leaves the resource's error status untouched. Reload and refresh again.
+
+When the upstream MCP fetch itself fails, the server refresh route returns `400 capabilities_refresh_failed`.
+The service records the upstream error only if the server still matches the configuration it used for the fetch.
 
 ## 6. Known remaining concurrency gaps (deferred)
 

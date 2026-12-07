@@ -9,6 +9,8 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 
 from registry.utils.crypto_utils import decrypt_value, encrypt_value
 from registry_pkgs.core.crypto_utils import is_encrypted
+from registry_pkgs.core.exceptions import ConcurrentModificationException
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models.enums import (
     SkillSyncProviderType,
     SkillSyncSourceStatus,
@@ -20,6 +22,7 @@ from registry_pkgs.models.skill_sync_source import SkillSyncSource, SkillSyncSou
 
 logger = logging.getLogger(__name__)
 
+_CONCURRENT_MODIFICATION_MESSAGE = "Skill sync source was modified concurrently; reload and retry"
 _SECRET_FIELD = "githubAppClientSecret"  # nosec B105 - request field name, not a secret
 # Request field name -> SkillSyncSource attribute, for fields stored as-is.
 _PLAIN_FIELD_MAP = {
@@ -173,6 +176,7 @@ class SkillSyncSourceCrudService:
         changed = self._changed_fields(source, changes)
         if not changed:
             return source, changed
+        loaded_revision = source.configRevision
         for name in changed & _PLAIN_FIELD_MAP.keys():
             setattr(source, _PLAIN_FIELD_MAP[name], changes[name])
         if _SECRET_FIELD in changed:
@@ -180,7 +184,13 @@ class SkillSyncSourceCrudService:
         if self._SYNC_CONFIG_FIELDS & changed:
             source.configRevision += 1
         source.updatedBy = updated_by
-        await source.save(session=session)
+        written = await guarded_set(
+            source,
+            expected={"configRevision": loaded_revision, "status": SkillSyncSourceStatus.ACTIVE.value},
+            session=session,
+        )
+        if not written:
+            raise ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
         return source, changed
 
     async def mark_sync_pending(
@@ -189,9 +199,21 @@ class SkillSyncSourceCrudService:
         *,
         session: AsyncClientSession | None = None,
     ) -> SkillSyncSource:
+        loaded_revision = source.configRevision
+        loaded_sync_status = str(source.syncStatus)
         source.syncStatus = SkillSyncStateMachine.transition_to_sync_pending(source.status, source.syncStatus)
         source.syncMessage = None
-        await source.save(session=session)
+        written = await guarded_set(
+            source,
+            expected={
+                "configRevision": loaded_revision,
+                "syncStatus": loaded_sync_status,
+                "status": SkillSyncSourceStatus.ACTIVE.value,
+            },
+            session=session,
+        )
+        if not written:
+            raise ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
         return source
 
     async def mark_sync_failed(
@@ -203,7 +225,13 @@ class SkillSyncSourceCrudService:
     ) -> SkillSyncSource:
         source.syncStatus = SkillSyncStateMachine.transition_to_sync_failed(source.syncStatus)
         source.syncMessage = message
-        await source.save(session=session)
+        written = await guarded_set(
+            source,
+            expected={"syncStatus": {"$in": [SkillSyncStatus.PENDING.value, SkillSyncStatus.SYNCING.value]}},
+            session=session,
+        )
+        if not written:
+            logger.warning("Skipping mark_sync_failed for source %s: source is no longer running a sync", source.id)
         return source
 
     async def mark_deleting(
@@ -212,10 +240,17 @@ class SkillSyncSourceCrudService:
         *,
         session: AsyncClientSession | None = None,
     ) -> SkillSyncSource:
+        loaded_sync_status = str(source.syncStatus)
         source.syncStatus = SkillSyncStateMachine.transition_to_sync_pending(source.status, source.syncStatus)
         source.status = SkillSyncStateMachine.transition_to_deleting(source.status)
         source.syncMessage = None
-        await source.save(session=session)
+        written = await guarded_set(
+            source,
+            expected={"status": SkillSyncSourceStatus.ACTIVE.value, "syncStatus": loaded_sync_status},
+            session=session,
+        )
+        if not written:
+            raise ConcurrentModificationException(_CONCURRENT_MODIFICATION_MESSAGE)
         return source
 
     async def restore_after_delete_failure(self, source: SkillSyncSource, message: str) -> SkillSyncSource:
@@ -223,5 +258,9 @@ class SkillSyncSourceCrudService:
         source.syncStatus = SkillSyncStatus.FAILED
         source.syncMessage = message
         source.updatedAt = datetime.now(UTC)
-        await source.save()
+        written = await guarded_set(source, expected={"status": SkillSyncSourceStatus.DELETING.value})
+        if not written:
+            logger.warning(
+                "Skipping restore_after_delete_failure for source %s: status is no longer deleting", source.id
+            )
         return source

@@ -475,8 +475,8 @@ class WorkflowNodeType(StrEnum):
 # PENDING ──→ RUNNING ──→ COMPLETED
 #                │
 #                ├──→ FAILED
-#                ├──→ SKIPPED (on_error="skip" 时)
-#                └──→ CANCELLED (workflow 被 cancel)
+#                ├──→ SKIPPED (when on_error="skip")
+#                └──→ CANCELLED (the workflow is cancelled)
 
 
 class WorkflowRunStatus(StrEnum):

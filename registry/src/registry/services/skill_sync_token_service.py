@@ -8,6 +8,8 @@ from beanie import PydanticObjectId
 
 from registry.utils.crypto_utils import decrypt_value, encrypt_value
 from registry_pkgs.models import Token
+from registry_pkgs.models.enums import SkillSyncSourceStatus
+from registry_pkgs.models.skill_sync_source import SkillSyncSource
 from registry_pkgs.models.token_type import TokenType
 from registry_pkgs.oauth.schemas import OAuthTokens
 
@@ -49,6 +51,7 @@ class SkillSyncTokenService:
         source_id: str | PydanticObjectId,
         client_id: str,
         client_secret: str,
+        expected_config_revision: int,
     ) -> str | None:
         """Try access token → refresh fallback → None (caller must re-authorize)."""
         user_object_id = PydanticObjectId(user_id)
@@ -83,7 +86,14 @@ class SkillSyncTokenService:
         except (httpx2.HTTPError, ValueError):
             logger.exception("Failed to refresh GitHub token for skill sync source %s", source_id)
             return None
-        await self.store_tokens(user_id=user_id, source_id=source_id, tokens=tokens)
+        stored = await self.store_tokens(
+            user_id=user_id,
+            source_id=source_id,
+            tokens=tokens,
+            expected_config_revision=expected_config_revision,
+        )
+        if not stored:
+            return None
         return tokens.access_token
 
     async def is_connected(self, *, user_id: str, source_id: str | PydanticObjectId) -> bool:
@@ -137,7 +147,22 @@ class SkillSyncTokenService:
         user_id: str,
         source_id: str | PydanticObjectId,
         tokens: OAuthTokens,
-    ) -> None:
+        expected_config_revision: int,
+    ) -> bool:
+        source = await SkillSyncSource.find_one(
+            {
+                "_id": PydanticObjectId(source_id),
+                "configRevision": expected_config_revision,
+                "status": SkillSyncSourceStatus.ACTIVE.value,
+            }
+        )
+        if source is None:
+            logger.info(
+                "Skipping token store for skill sync source %s: source missing, inactive, or configRevision != %s",
+                source_id,
+                expected_config_revision,
+            )
+            return False
         identifier = build_skill_sync_token_identifier(source_id)
         user_object_id = PydanticObjectId(user_id)
         coros = []
@@ -165,6 +190,7 @@ class SkillSyncTokenService:
             )
         if coros:
             await asyncio.gather(*coros)
+        return True
 
     async def _upsert_token(
         self,
