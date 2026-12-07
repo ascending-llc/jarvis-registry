@@ -43,6 +43,11 @@ jobs:
           for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping")' && break; sleep 1; done
           docker exec mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
           for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 1; done
+          if ! docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true; then
+            echo "::error::MongoDB replica set did not become primary within 30s"
+            docker logs mongo
+            exit 1
+          fi
 
       - name: Run all tests and generate coverage report (registry + auth-server + packages)
         env:
