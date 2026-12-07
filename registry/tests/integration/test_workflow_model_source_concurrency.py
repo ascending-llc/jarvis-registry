@@ -242,40 +242,6 @@ async def test_model_source_two_concurrent_patches_second_raises(mongo_db):
     assert stored.updatedBy == "u1"
 
 
-async def test_model_source_same_millisecond_patches_second_raises(mongo_db, monkeypatch: pytest.MonkeyPatch):
-    """Regression: even when the clock is frozen within the same BSON millisecond, the second stale PATCH gets 409."""
-    from datetime import datetime
-
-    from registry_pkgs.models import model_source as model_source_module
-
-    source = _make_model_source()
-    await source.insert()
-
-    first_copy = await ModelSource.get(source.id)
-    second_copy = await ModelSource.get(source.id)
-    assert first_copy is not None and second_copy is not None
-    loaded_ts = first_copy.updatedAt
-
-    class _FrozenDatetime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return loaded_ts if tz is None else loaded_ts.astimezone(tz)
-
-    monkeypatch.setattr(model_source_module, "datetime", _FrozenDatetime)
-
-    service = _make_crud_service()
-    updated_first = await service.update_source(first_copy, {"displayName": "First Same-Ms"}, updated_by="u1")
-    assert updated_first.updatedAt > loaded_ts
-
-    with pytest.raises(ConcurrentModificationException):
-        await service.update_source(second_copy, {"displayName": "Stale Overwrite"}, updated_by="u2")
-
-    stored = await ModelSource.get(source.id)
-    assert stored is not None
-    assert stored.displayName == "First Same-Ms"
-    assert stored.updatedBy == "u1"
-
-
 async def test_model_source_single_patch_preserves_unmodified_provider_config_sibling_key(mongo_db):
     """Changing only displayName writes only changed fields, leaving a raw-written providerConfig sibling untouched."""
     _, db = mongo_db

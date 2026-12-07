@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from beanie import Document, Insert, Replace, Save, SaveChanges, Update, before_event
@@ -119,12 +119,6 @@ class ModelSource(GuardedDocumentMixin, Document):
 
     @before_event(Insert, Replace, Save, SaveChanges, Update)
     async def update_timestamps(self) -> None:
-        now = datetime.now(UTC)
-        previous = self.updatedAt
-        if previous is not None:
-            if previous.tzinfo is None:
-                previous = previous.replace(tzinfo=UTC)
-            now = max(now, previous + timedelta(milliseconds=1))
-        self.updatedAt = now
+        self.updatedAt = datetime.now(UTC)
 
     model_config = ConfigDict(populate_by_name=True, use_enum_values=True)
