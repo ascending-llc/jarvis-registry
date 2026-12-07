@@ -2,10 +2,12 @@ import logging
 import os
 import shutil
 import tempfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import yaml
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader, Sum
 
 from registry_pkgs.core.config import TelemetryConfig
 from registry_pkgs.telemetry.metrics_client import (
@@ -262,6 +264,42 @@ class TestGenericMetricMethods:
             mock_logger.warning.assert_called_once()
             assert "nonexistent_counter" in str(mock_logger.warning.call_args)
 
+    def test_create_up_down_counter_registers_metric(self, mock_meter):
+        """Test that create_up_down_counter registers a new up-down counter."""
+        _, meter_instance = mock_meter
+        client = OTelMetricsClient("test-service")
+
+        first = client.create_up_down_counter(name="streams_active", description="Open streams", unit="1")
+        second = client.create_up_down_counter("streams_active", "Different description")
+
+        assert first is second
+        meter_instance.create_up_down_counter.assert_called_once_with(
+            name="streams_active", description="Open streams", unit="1"
+        )
+
+    def test_record_up_down_counter_adds_value(self, mock_meter):
+        """Test that record_up_down_counter adds positive and negative values alike."""
+        _, meter_instance = mock_meter
+        client = OTelMetricsClient("test-service")
+
+        mock_up_down = MagicMock()
+        client._up_down_counters["streams_active"] = mock_up_down
+
+        client.record_up_down_counter("streams_active", 1.0, {"label": "value"})
+        client.record_up_down_counter("streams_active", -1.0, {"label": "value"})
+
+        assert mock_up_down.add.call_args_list == [call(1.0, {"label": "value"}), call(-1.0, {"label": "value"})]
+
+    def test_record_up_down_counter_warns_for_unregistered(self, mock_meter):
+        """Test that record_up_down_counter warns when the metric is not registered."""
+        _, meter_instance = mock_meter
+        client = OTelMetricsClient("test-service")
+
+        with patch("registry_pkgs.telemetry.metrics_client.logger") as mock_logger:
+            client.record_up_down_counter("nonexistent_gauge", 1.0)
+            mock_logger.warning.assert_called_once()
+            assert "nonexistent_gauge" in str(mock_logger.warning.call_args)
+
     def test_record_histogram_records_value(self, mock_meter):
         """Test that record_histogram records value to registered histogram."""
         _, meter_instance = mock_meter
@@ -318,6 +356,18 @@ class TestGenericMetricMethods:
         client.record_metric("auto_counter", 3.0, {"key": "val"})
 
         mock_counter.add.assert_called_once_with(3.0, {"key": "val"})
+
+    def test_record_metric_detects_up_down_counter(self, mock_meter):
+        """Test that record_metric auto-detects and records to an up-down counter."""
+        _, meter_instance = mock_meter
+        client = OTelMetricsClient("test-service")
+
+        mock_up_down = MagicMock()
+        client._up_down_counters["auto_gauge"] = mock_up_down
+
+        client.record_metric("auto_gauge", -1.0, {"key": "val"})
+
+        mock_up_down.add.assert_called_once_with(-1.0, {"key": "val"})
 
     def test_record_metric_detects_histogram(self, mock_meter):
         """Test that record_metric auto-detects and records to histogram."""
@@ -427,6 +477,10 @@ class TestGenericMetricMethods:
                 {"name": "disabled_counter", "description": "Disabled", "capture": False},
                 {"name": "enabled_counter", "description": "Enabled", "capture": True},
             ],
+            "up_down_counters": [
+                {"name": "disabled_gauge", "description": "Disabled", "capture": False},
+                {"name": "enabled_gauge", "description": "Enabled"},  # Default is true
+            ],
             "histograms": [
                 {"name": "disabled_histogram", "description": "Disabled", "capture": False},
                 {"name": "enabled_histogram", "description": "Enabled"},  # Default is true
@@ -437,10 +491,12 @@ class TestGenericMetricMethods:
 
         # Disabled metrics should not be registered
         assert "disabled_counter" not in client._counters
+        assert "disabled_gauge" not in client._up_down_counters
         assert "disabled_histogram" not in client._histogram_configs
 
         # Enabled metrics should be registered
         assert "enabled_counter" in client._counters
+        assert "enabled_gauge" in client._up_down_counters
         assert "enabled_histogram" in client._histogram_configs
 
     def test_capture_flag_defaults_to_true(self, mock_meter):
@@ -450,13 +506,49 @@ class TestGenericMetricMethods:
         config = {
             "counters": [
                 {"name": "no_capture_flag", "description": "No flag specified"},
-            ]
+            ],
+            "up_down_counters": [{"name": "no_capture_flag_gauge", "description": "No flag specified"}],
         }
 
         client = OTelMetricsClient("test-service", config=config)
 
         # Should be registered since capture defaults to true
         assert "no_capture_flag" in client._counters
+        assert "no_capture_flag_gauge" in client._up_down_counters
+
+
+@pytest.mark.unit
+@pytest.mark.metrics
+def test_up_down_counter_from_config_exports_a_value_that_can_fall():
+    """A real provider exports the up-down counter as a sum that may decrease, unlike a counter."""
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    config = {"up_down_counters": [{"name": "streams_active", "description": "Open streams", "unit": "1"}]}
+
+    try:
+        with patch(
+            "registry_pkgs.telemetry.metrics_client.metrics.get_meter",
+            return_value=provider.get_meter("up-down-test"),
+        ):
+            client = create_metrics_client("registry", config=config)
+            client.record_up_down_counter("streams_active", 1, {"server_name": "github"})
+            client.record_up_down_counter("streams_active", -1, {"server_name": "github"})
+
+        metrics_data = reader.get_metrics_data()
+        exported = [
+            metric
+            for resource_metrics in metrics_data.resource_metrics
+            for scope_metrics in resource_metrics.scope_metrics
+            for metric in scope_metrics.metrics
+        ]
+        assert [(metric.name, metric.description, metric.unit) for metric in exported] == [
+            ("streams_active", "Open streams", "1")
+        ]
+        assert isinstance(exported[0].data, Sum)
+        assert not exported[0].data.is_monotonic
+        assert exported[0].data.data_points[0].value == 0
+    finally:
+        provider.shutdown()
 
 
 # Fixture: create temp dir, chdir, create config/metrics/{service_name}.yml, cleanup after
