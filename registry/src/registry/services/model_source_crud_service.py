@@ -9,7 +9,9 @@ from pydantic import BaseModel
 
 from registry.utils.crypto_utils import encrypt_value
 from registry_pkgs.core.crypto_utils import is_encrypted
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.database.embedding_reindex_job_repository import get_active_embedding_reindex_job
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models.enums import ModelSourceMode, ModelSourceProviderType
 from registry_pkgs.models.model_source import (
     AnthropicModelConfig,
@@ -198,6 +200,7 @@ class ModelSourceCrudService:
         *,
         updated_by: str | None,
     ) -> ModelSource:
+        snapshot = source.updatedAt
         if "displayName" in changes:
             source.displayName = changes["displayName"]
         if "description" in changes:
@@ -232,7 +235,9 @@ class ModelSourceCrudService:
         # Anthropic source to embedding mode, or switching mode on an Anthropic source.
         self._validate_config_for_mode(source.providerConfig, source.mode)
         source.updatedBy = updated_by
-        await source.save()
+        written = await guarded_set(source, expected={"deletedAt": None, "updatedAt": snapshot})
+        if not written:
+            raise ConcurrentModificationException("Model source was modified or deleted concurrently; reload and retry")
         return source
 
     async def _reject_disallowed_provider_on_skill_scan_source(
@@ -343,6 +348,9 @@ class ModelSourceCrudService:
 
     @staticmethod
     async def soft_delete(source: ModelSource) -> ModelSource:
+        snapshot = source.updatedAt
         source.deletedAt = datetime.now(UTC)
-        await source.save()
+        written = await guarded_set(source, expected={"deletedAt": None, "updatedAt": snapshot})
+        if not written:
+            raise ConcurrentModificationException("Model source was modified or deleted concurrently; reload and retry")
         return source

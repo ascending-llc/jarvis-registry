@@ -10,6 +10,7 @@ from beanie import Document, PydanticObjectId
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pymongo import ASCENDING, IndexModel
 
+from registry_pkgs.database.guarded_write import GuardedDocumentMixin
 from registry_pkgs.database.leased_job import LeasedDocumentMixin
 from registry_pkgs.models.enums import (
     NodeRunStatus,
@@ -498,7 +499,7 @@ def _validate_references_exist(nodes: list[WorkflowNode], all_names: set[str]) -
             _validate_references_exist(choice.steps, all_names)
 
 
-class WorkflowDefinition(Document):
+class WorkflowDefinition(GuardedDocumentMixin, Document):
     name: str
     description: str | None = None
     canvas: WorkflowCanvas = Field(default_factory=WorkflowCanvas)
