@@ -60,3 +60,49 @@ The service discards the fetched result and leaves the resource's error status u
 
 When the upstream MCP fetch itself fails, the server refresh route returns `400 capabilities_refresh_failed`.
 The service records the upstream error only if the server still matches the configuration it used for the fetch.
+
+## 6. Known remaining concurrency gaps (deferred)
+
+The following lower-severity or cross-repo concurrency findings were identified during AS-2061–AS-2066 and are deliberately deferred:
+
+1. **Group `memberIds` overwritten by a stale directory snapshot.**
+   - **Where:** `registry/src/registry/services/group_service.py:121-145` (`ensure_group_principal_exists` calls `group.set({"memberIds": member_oids})` after a slow directory call).
+   - **Race:** Login sync writes the same field in `_add_user_to_known_groups` (`registry/src/registry/services/group_service.py:65`) and `_remove_user_from_stale_groups` (`:119`).
+   - **Consequence:** A removed member regains group ACL access until their next login.
+   - **Intended fix:** Compute the delta and apply `$addToSet` / `$pullAll`, or guard on a membership revision.
+
+2. **Duplicate ACL entries.**
+   - **Where:** `registry/src/registry/services/access_control_service.py:116-156` (`_upsert_acl_entry` does find-then-insert) and `registry-pkgs/src/registry_pkgs/models/_generated/acl_entry.py` (`aclentries` has no unique index).
+   - **Race:** Two concurrent upserts for the same principal and resource both miss the find and insert separate documents.
+   - **Consequence:** A subsequent permission downgrade leaves the higher permission on the duplicate document.
+   - **Intended fix:** A migration (the collection is Jarvis Chat-owned) that de-duplicates existing rows and creates a unique index on `(principalType, principalId, resourceType, resourceId)`, followed by an atomic upsert.
+
+3. **Zero-owner write skew.**
+   - **Where:** `registry/src/registry/services/access_control_service.py:695` (`validate_at_least_one_owner_remains`).
+   - **Race:** Reads the current owner set and then deletes outside a shared resource lock, so two concurrent removals of different owners both pass validation.
+   - **Consequence:** A resource can be left with zero owners.
+   - **Intended fix:** Lock the resource by writing a guard document inside the same transaction.
+
+4. **Device-code status overwrite.**
+   - **Where:** `_finish_device_callback` and `_finish_device_failure` (`auth-server/src/auth_server/routes/oauth_flow.py:396-406,419-427`) call `update_device_code` (`registry-pkgs/src/registry_pkgs/core/oauth_state_store.py:433-447`).
+   - **Race:** Concurrent state transitions write the device-code payload with no compare on `status`.
+   - **Consequence:** A denied or failed device code can be flipped to approved.
+   - **Intended fix:** A Redis Lua compare-and-set guarded on `status == "pending"`.
+
+5. **Duplicate `NodeRun` rows.**
+   - **Where:** `NodeRun.Settings.indexes` (`registry-pkgs/src/registry_pkgs/models/workflow.py:592`, non-unique `(workflow_run_id, node_id)` index) and writers that find then `save()`/`insert()`: `_record_attempt_start` / `_record_attempt_result` (`registry-pkgs/src/registry_pkgs/workflows/control/wrapper.py:346-395`), `_upsert_node_run` (`registry-pkgs/src/registry_pkgs/workflows/persistence.py:280-332`), and `_finalize_dangling_node_runs` (`registry-pkgs/src/registry_pkgs/workflows/runner.py:663-671`).
+   - **Race:** Concurrent writers for the same `(workflow_run_id, node_id)` could both miss the find and insert duplicate rows. Writes are serialized by the run lease today.
+   - **Consequence:** Duplicate node-run records if the lease assumption is ever violated or relaxed.
+   - **Intended fix:** Add a unique index on `(workflow_run_id, node_id)` and switch writers to upsert if the lease assumption ever changes.
+
+6. **Model-source in-use check, then act.**
+   - **Where:** `registry/src/registry/api/v1/model_source/model_source_routes.py:274-282` (`delete_model_source` checks `is_in_use`, then soft-deletes) and `registry/src/registry/services/model_gateway_selection_service.py:40-51` (`set_default_workflow_model` validates, then writes).
+   - **Race:** A workflow save or selection update referencing the model source can land between the `is_in_use` check and the soft delete.
+   - **Consequence:** A gateway selection or workflow node points at a soft-deleted model source.
+   - **Intended fix:** Use a reference-guard document, or re-check references inside a single transaction.
+
+7. **Jarvis Chat stale writes.**
+   - **Where:** `jarvis-api/packages/data-schemas/src/methods/mcpServer.ts:325-335` (Chat's `updateMCPServer` `$set`s the entire `config` from its edit form).
+   - **Race:** A stale Chat edit form submits after a concurrent Registry write to the same MCP server document.
+   - **Consequence:** The stale Chat form reverts the Registry write.
+   - **Intended fix:** Owned by the Jarvis Chat team (e.g., guard the update on `updatedAt`).

@@ -16,8 +16,10 @@ from bson.errors import InvalidId
 from fastapi import HTTPException
 from pymongo import ReturnDocument
 from pymongo.asynchronous.client_session import AsyncClientSession
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.database.leased_job import Lease
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models.a2a_agent import A2AAgent
@@ -46,6 +48,7 @@ from registry_pkgs.workflows.run_lease import workflow_run_lease_repository
 from registry_pkgs.workflows.runner import definition_from_snapshot
 from registry_pkgs.workflows.types import BUILTIN_EXECUTOR_KEYS
 
+from ..schemas.errors import is_transient_transaction_error
 from ..schemas.workflow_api_schemas import WorkflowCreateRequest, WorkflowUpdateRequest
 from ..services.access_control_service import ACLService
 
@@ -709,21 +712,47 @@ class WorkflowService:
             workflow = await self.get_workflow_by_id(workflow_id)
             if workflow.enabled == enabled:
                 return workflow
+            loaded_version = workflow.version
             workflow.enabled = enabled
             workflow.updated_at = datetime.now(UTC)
 
             if not enabled:
                 async with MongoDB.get_client().start_session() as session:
                     async with await session.start_transaction():
-                        await workflow.save(session=session)
+                        written = await guarded_set(
+                            workflow,
+                            fields={"enabled", "updated_at"},
+                            expected={"version": loaded_version},
+                            session=session,
+                        )
+                        if not written:
+                            raise ConcurrentModificationException(
+                                "Workflow was modified or deleted concurrently; reload and retry"
+                            )
                         await self._cascade_disable_schedules(workflow.id, session=session)
             else:
-                await workflow.save()
+                written = await guarded_set(
+                    workflow,
+                    fields={"enabled", "updated_at"},
+                    expected={"version": loaded_version},
+                    session=None,
+                )
+                if not written:
+                    raise ConcurrentModificationException(
+                        "Workflow was modified or deleted concurrently; reload and retry"
+                    )
 
             logger.info(f"Toggled workflow {workflow.name} (ID: {workflow.id}) enabled to {enabled}")
             return workflow
 
         except ValueError:
+            raise
+        except ConcurrentModificationException:
+            raise
+        except PyMongoError as exc:
+            # A write conflict in the disable transaction is an expected race; the route maps it to 409.
+            if not is_transient_transaction_error(exc):
+                logger.exception("Error toggling workflow %s", workflow_id)
             raise
         except Exception:
             logger.exception("Error toggling workflow %s", workflow_id)

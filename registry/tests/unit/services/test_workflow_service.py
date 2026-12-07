@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from beanie import PydanticObjectId
 from fastapi import HTTPException
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from registry.schemas.acl_schema import ResourcePermissions
 from registry.schemas.workflow_api_schemas import (
@@ -1764,14 +1764,18 @@ async def test_update_workflow_403_on_new_executor_prevents_db_write(monkeypatch
 
 @pytest.mark.asyncio
 async def test_toggle_workflow_status_cascade_disables_schedules(monkeypatch: pytest.MonkeyPatch):
-    """Disabling a workflow must cascade-disable all its enabled schedules."""
+    """Disabling a workflow must use guarded_set on version and cascade-disable all its enabled schedules."""
     fake_wf = _FakeWorkflow()
     fake_wf.enabled = True
+    fake_wf.version = 5
 
     async def fake_get(self, workflow_id, session=None):
         return fake_wf
 
     monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+
+    guarded_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(workflow_service, "guarded_set", guarded_mock)
 
     cascade_called = {}
 
@@ -1787,20 +1791,97 @@ async def test_toggle_workflow_status_cascade_disables_schedules(monkeypatch: py
     )
 
     assert result.enabled is False
+    guarded_mock.assert_awaited_once()
+    args, kwargs = guarded_mock.await_args
+    assert args == (fake_wf,)
+    assert kwargs["fields"] == {"enabled", "updated_at"}
+    assert kwargs["expected"] == {"version": 5}
+    assert kwargs["session"] is not None
     assert cascade_called["workflow_id"] == fake_wf.id
     assert cascade_called["has_session"] is True
 
 
 @pytest.mark.asyncio
-async def test_toggle_workflow_status_enable_does_not_cascade(monkeypatch: pytest.MonkeyPatch):
-    """Enabling a workflow must NOT call _cascade_disable_schedules."""
+async def test_toggle_workflow_status_disable_conflict_skips_cascade(monkeypatch: pytest.MonkeyPatch):
+    """When guarded_set returns False on disable, raise ConcurrentModificationException and do not cascade."""
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
     fake_wf = _FakeWorkflow()
-    fake_wf.enabled = False
+    fake_wf.enabled = True
+    fake_wf.version = 5
 
     async def fake_get(self, workflow_id, session=None):
         return fake_wf
 
     monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+    guarded_mock = AsyncMock(return_value=False)
+    monkeypatch.setattr(workflow_service, "guarded_set", guarded_mock)
+
+    cascade_mock = AsyncMock()
+    monkeypatch.setattr(WorkflowService, "_cascade_disable_schedules", staticmethod(cascade_mock))
+    monkeypatch.setattr(workflow_service.MongoDB, "get_client", _FakeTxnClient)
+
+    with pytest.raises(ConcurrentModificationException):
+        await WorkflowService(acl_service=AsyncMock()).toggle_workflow_status(
+            workflow_id=str(fake_wf.id), enabled=False
+        )
+
+    guarded_mock.assert_awaited_once()
+    cascade_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("error", "expect_logged"),
+    [
+        pytest.param(
+            OperationFailure("WriteConflict", code=112, details={"errorLabels": ["TransientTransactionError"]}),
+            False,
+            id="transient-not-logged",
+        ),
+        pytest.param(OperationFailure("boom", code=2), True, id="non-transient-logged"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_toggle_workflow_status_logs_only_non_transient_mongo_errors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: OperationFailure, expect_logged: bool
+):
+    """A transient write conflict in the disable transaction is re-raised without an error log (the route maps it
+    to 409); any other Mongo error is still logged."""
+    fake_wf = _FakeWorkflow()
+    fake_wf.enabled = True
+    fake_wf.version = 5
+
+    async def fake_get(self, workflow_id, session=None):
+        return fake_wf
+
+    monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+    monkeypatch.setattr(workflow_service, "guarded_set", AsyncMock(side_effect=error))
+    monkeypatch.setattr(workflow_service.MongoDB, "get_client", _FakeTxnClient)
+
+    with caplog.at_level(logging.ERROR, logger=workflow_service.__name__), pytest.raises(OperationFailure) as exc_info:
+        await WorkflowService(acl_service=AsyncMock()).toggle_workflow_status(
+            workflow_id=str(fake_wf.id), enabled=False
+        )
+
+    assert exc_info.value is error
+    logged = any("Error toggling workflow" in r.getMessage() for r in caplog.records)
+    assert logged is expect_logged
+
+
+@pytest.mark.asyncio
+async def test_toggle_workflow_status_enable_does_not_cascade(monkeypatch: pytest.MonkeyPatch):
+    """Enabling a workflow must use guarded_set without a session and NOT call _cascade_disable_schedules."""
+    fake_wf = _FakeWorkflow()
+    fake_wf.enabled = False
+    fake_wf.version = 3
+
+    async def fake_get(self, workflow_id, session=None):
+        return fake_wf
+
+    monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+
+    guarded_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(workflow_service, "guarded_set", guarded_mock)
 
     cascade_called = []
 
@@ -1814,7 +1895,32 @@ async def test_toggle_workflow_status_enable_does_not_cascade(monkeypatch: pytes
     )
 
     assert result.enabled is True
+    guarded_mock.assert_awaited_once_with(
+        fake_wf,
+        fields={"enabled", "updated_at"},
+        expected={"version": 3},
+        session=None,
+    )
     assert cascade_called == []
+
+
+@pytest.mark.asyncio
+async def test_toggle_workflow_status_enable_conflict_raises(monkeypatch: pytest.MonkeyPatch):
+    """When guarded_set returns False on enable, raise ConcurrentModificationException."""
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    fake_wf = _FakeWorkflow()
+    fake_wf.enabled = False
+    fake_wf.version = 3
+
+    async def fake_get(self, workflow_id, session=None):
+        return fake_wf
+
+    monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+    monkeypatch.setattr(workflow_service, "guarded_set", AsyncMock(return_value=False))
+
+    with pytest.raises(ConcurrentModificationException):
+        await WorkflowService(acl_service=AsyncMock()).toggle_workflow_status(workflow_id=str(fake_wf.id), enabled=True)
 
 
 @pytest.mark.asyncio
@@ -1843,16 +1949,17 @@ async def test_toggle_workflow_status_idempotent_skip(monkeypatch: pytest.Monkey
     """Toggling to the current state must return immediately without DB write."""
     fake_wf = _FakeWorkflow()
     fake_wf.enabled = True
-    fake_wf.saved = False
 
     async def fake_get(self, workflow_id, session=None):
         return fake_wf
 
     monkeypatch.setattr(WorkflowService, "get_workflow_by_id", fake_get)
+    guarded_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(workflow_service, "guarded_set", guarded_mock)
 
     result = await WorkflowService(acl_service=AsyncMock()).toggle_workflow_status(
         workflow_id=str(fake_wf.id), enabled=True
     )
 
     assert result is fake_wf
-    assert fake_wf.saved is False
+    guarded_mock.assert_not_awaited()

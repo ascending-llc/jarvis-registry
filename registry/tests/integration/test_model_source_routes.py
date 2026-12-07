@@ -260,12 +260,34 @@ def test_patch_mode_change_in_use_returns_409(ctx) -> None:
     assert response.status_code == 409
 
 
+def test_patch_concurrent_modification_returns_409(ctx) -> None:
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    ctx.crud.update_source = AsyncMock(
+        side_effect=ConcurrentModificationException("Model source was modified or deleted concurrently")
+    )
+    response = ctx.client.patch(f"/model-sources/{ctx.source.id}", json={"displayName": "Updated"})
+    assert response.status_code == 409
+    assert response.json()["detail"]["error"] == "concurrent_modification"
+
+
 def test_delete_soft_deletes(ctx) -> None:
     response = ctx.client.delete(f"/model-sources/{ctx.source.id}")
     assert response.status_code == 200
     body = response.json()
     assert body["deletedAt"] is not None
     ctx.crud.soft_delete.assert_awaited_once()
+
+
+def test_delete_concurrent_modification_returns_409(ctx) -> None:
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    ctx.crud.soft_delete = AsyncMock(
+        side_effect=ConcurrentModificationException("Model source was modified or deleted concurrently")
+    )
+    response = ctx.client.delete(f"/model-sources/{ctx.source.id}")
+    assert response.status_code == 409
+    assert response.json()["detail"]["error"] == "concurrent_modification"
 
 
 def test_delete_blocked_when_in_use(ctx) -> None:

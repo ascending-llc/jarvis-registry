@@ -1,10 +1,11 @@
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from beanie import Document, Insert, Replace, Save, before_event
+from beanie import Document, Insert, Replace, Save, SaveChanges, Update, before_event
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import IndexModel
 
+from ..database.guarded_write import GuardedDocumentMixin
 from .enums import ModelSourceMode, ModelSourceProviderType
 
 
@@ -94,7 +95,7 @@ ModelSourceProviderConfig = Annotated[
 ]
 
 
-class ModelSource(Document):
+class ModelSource(GuardedDocumentMixin, Document):
     displayName: str
     description: str | None = None
     tags: list[str] = Field(default_factory=list)
@@ -116,7 +117,7 @@ class ModelSource(Document):
             IndexModel([("displayName", "text"), ("description", "text")]),
         ]
 
-    @before_event(Insert, Replace, Save)
+    @before_event(Insert, Replace, Save, SaveChanges, Update)
     async def update_timestamps(self) -> None:
         self.updatedAt = datetime.now(UTC)
 

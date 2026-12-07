@@ -22,7 +22,13 @@ from registry.deps import (
     get_workflow_service,
 )
 from registry.schemas.acl_schema import ResourcePermissions
-from registry.schemas.errors import ErrorCode, create_error_detail
+from registry.schemas.errors import (
+    CONCURRENT_MODIFICATION_MESSAGE,
+    ErrorCode,
+    concurrent_modification_error,
+    create_error_detail,
+    is_transient_transaction_error,
+)
 from registry.schemas.workflow_api_schemas import (
     NodeRunOutput,
     PaginationMetadata,
@@ -51,6 +57,7 @@ from registry.services.workflow_control_service import WorkflowControlService
 from registry.services.workflow_reauth_service import collect_pending_oauth_authorizations
 from registry.services.workflow_run_launcher import WorkflowRunLauncher
 from registry.services.workflow_service import WorkflowService
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import PrincipalType
 from registry_pkgs.models.enums import RoleBits
@@ -453,6 +460,8 @@ async def toggle_workflow(
 
         return convert_to_detail(workflow)
 
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -472,7 +481,11 @@ async def toggle_workflow(
     except HTTPException:
         logger.exception("HTTPException in toggle_workflow")
         raise
-    except Exception:
+    except Exception as exc:
+        if is_transient_transaction_error(exc):
+            raise concurrent_modification_error(
+                ConcurrentModificationException(CONCURRENT_MODIFICATION_MESSAGE)
+            ) from exc
         logger.exception("Error toggling workflow %s", workflow_id)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,

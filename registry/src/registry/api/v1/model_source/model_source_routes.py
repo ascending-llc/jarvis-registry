@@ -4,6 +4,7 @@ import math
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi import status as http_status
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.models.embedding_reindex_job import EmbeddingReindexJob
 from registry_pkgs.models.enums import ModelSourceMode, ModelSourceProviderType
 from registry_pkgs.models.model_source import (
@@ -21,7 +22,7 @@ from ....deps import (
     get_model_gateway_selection_service,
     get_model_source_crud_service,
 )
-from ....schemas.errors import ErrorCode, create_error_detail
+from ....schemas.errors import ErrorCode, concurrent_modification_error, create_error_detail
 from ....schemas.model_source_api_schemas import (
     AnthropicModelConfigResponse,
     AwsBedrockModelConfigResponse,
@@ -246,6 +247,8 @@ async def update_model_source(
         return _to_detail(source, include_metadata=False)
     except HTTPException:
         raise
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(
             http_status.HTTP_409_CONFLICT,
@@ -280,6 +283,8 @@ async def delete_model_source(
         return ModelSourceDeleteResponse(id=str(source.id), deletedAt=source.deletedAt)
     except HTTPException:
         raise
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except Exception as exc:
         logger.exception("Failed to delete model source %s", model_source_id)
         raise HTTPException(

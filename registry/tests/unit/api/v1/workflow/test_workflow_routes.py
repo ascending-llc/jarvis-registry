@@ -1247,3 +1247,57 @@ async def test_trigger_run_maps_only_tracker_shutdown_to_503(monkeypatch, launch
 
     assert exc_info.value.status_code == expected_status
     assert exc_info.value.detail["error"] == expected_code
+
+
+@pytest.mark.asyncio
+async def test_toggle_workflow_maps_concurrent_modification_to_409():
+    from registry.schemas.workflow_api_schemas import WorkflowToggleRequest
+    from registry_pkgs.core.exceptions import ConcurrentModificationException
+
+    wf_id = str(PydanticObjectId())
+    user_context = {"user_id": str(PydanticObjectId()), "username": "u", "groups": [], "scopes": []}
+    mock_service = MagicMock()
+    mock_service.toggle_workflow_status = AsyncMock(
+        side_effect=ConcurrentModificationException("Workflow was modified or deleted concurrently; reload and retry")
+    )
+    mock_acl = MagicMock()
+    mock_acl.check_user_permission = AsyncMock(return_value=None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await workflow_routes.toggle_workflow(
+            workflow_id=wf_id,
+            data=WorkflowToggleRequest(enabled=False),
+            user_context=user_context,
+            workflow_service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["error"] == "concurrent_modification"
+
+
+@pytest.mark.asyncio
+async def test_toggle_workflow_maps_transient_transaction_error_to_409():
+    from pymongo.errors import OperationFailure
+
+    from registry.schemas.workflow_api_schemas import WorkflowToggleRequest
+
+    wf_id = str(PydanticObjectId())
+    user_context = {"user_id": str(PydanticObjectId()), "username": "u", "groups": [], "scopes": []}
+    write_conflict = OperationFailure("WriteConflict", code=112, details={"errorLabels": ["TransientTransactionError"]})
+    mock_service = MagicMock()
+    mock_service.toggle_workflow_status = AsyncMock(side_effect=write_conflict)
+    mock_acl = MagicMock()
+    mock_acl.check_user_permission = AsyncMock(return_value=None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await workflow_routes.toggle_workflow(
+            workflow_id=wf_id,
+            data=WorkflowToggleRequest(enabled=False),
+            user_context=user_context,
+            workflow_service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["error"] == "concurrent_modification"
