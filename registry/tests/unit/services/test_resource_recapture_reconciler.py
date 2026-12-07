@@ -1,5 +1,6 @@
 """Unit tests for the leader-leased resource-recapture reconciler (pass logic only)."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from beanie import PydanticObjectId
 
+from registry.core.mcp_client import MCPServerData
 from registry.services import resource_recapture_reconciler as rrr
 from registry.services.resource_recapture_reconciler import (
     RESOURCE_RECAPTURE_ATTEMPTS,
@@ -14,6 +16,8 @@ from registry.services.resource_recapture_reconciler import (
     ResourceRecaptureReconciler,
     needs_resource_recapture,
 )
+from registry.services.server_service import ServerServiceV1
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.models import ExtendedMCPServer
 from registry_pkgs.models.mcp_resource_capture import RESOURCE_CAPTURE_KEY, create_resource_capture
 
@@ -137,6 +141,48 @@ async def test_gives_up_after_max_attempts() -> None:
         await _reconciler(refresh=AsyncMock(side_effect=RuntimeError("down")))._run_pass()
 
     assert "$unset" in collection.update_one.await_args.args[1]
+
+
+async def test_conflicted_recapture_leaves_marker_and_attempts_for_next_pass(caplog: pytest.LogCaptureFixture) -> None:
+    doc = _doc(_SHARED, attempts=rrr._MAX_ATTEMPTS - 1)
+    refresh = AsyncMock(side_effect=ConcurrentModificationException("server changed"))
+    collection = _collection([doc])
+    with _patch(collection), caplog.at_level(logging.INFO, logger=rrr.__name__):
+        await _reconciler(refresh=refresh)._run_pass()
+
+    refresh.assert_awaited_once_with(str(doc["_id"]))
+    collection.update_one.assert_not_awaited()
+    assert "recaptured=0 failed=0 conflicted=1" in caplog.text
+
+
+@pytest.mark.parametrize("guard_matches", [False, True], ids=["config-changed", "config-current"])
+async def test_last_recapture_attempt_only_expires_for_the_current_configuration(
+    guard_matches: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    doc = _doc(_SHARED, attempts=rrr._MAX_ATTEMPTS - 1)
+    server = ExtendedMCPServer.model_construct(
+        id=doc["_id"], serverName="shared", config=_SHARED, updatedAt=datetime.now(UTC)
+    )
+    service = ServerServiceV1(user_service=Mock(), token_service=Mock(), oauth_service=Mock(), mcp_server_repo=None)
+    rec = ResourceRecaptureReconciler(server_service=service)
+    collection = _collection([doc])
+    capture = MCPServerData(None, None, None, None, "downstream unreachable")
+    with (
+        _patch(collection),
+        patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+        patch.object(service, "retrieve_from_server", AsyncMock(return_value=capture)),
+        patch.object(service, "_write_with_current_tags", return_value=guard_matches) as write,
+        caplog.at_level(logging.INFO, logger=rrr.__name__),
+    ):
+        await rec._run_pass()
+
+    write.assert_awaited_once_with(server, server.updatedAt, mark_on_content_change=True)
+    if guard_matches:
+        assert "$unset" in collection.update_one.await_args.args[1]
+        assert "recaptured=0 failed=1 conflicted=0" in caplog.text
+    else:
+        collection.update_one.assert_not_awaited()
+        assert "recaptured=0 failed=0 conflicted=1" in caplog.text
 
 
 async def test_full_batch_resumes_immediately() -> None:

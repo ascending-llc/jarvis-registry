@@ -2,6 +2,7 @@ import importlib
 import inspect
 import pkgutil
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
 from beanie import Document, Insert, Replace, Save, Update, before_event
@@ -16,6 +17,7 @@ from registry_pkgs.database.guarded_write import (
     _build_update,
     _changed_top_level_keys,
     _with_hook_fields,
+    guarded_set,
 )
 
 # --------------------------------------------------------------------------------------
@@ -112,6 +114,42 @@ def test_diff_never_touches_id_or_revision():
 
 def test_empty_diff_builds_empty_update():
     assert _build_update({"a": {"b": 1}}, {"a": {"b": 1}}, None) == {}
+
+
+def test_forced_fields_are_written_whole_and_other_changes_remain_dotted() -> None:
+    old = {"attempts": 0, "config": {"enabled": False, "unused": 1}, "status": {"failed": True, "code": 5}}
+    new = {"attempts": 0, "config": {"enabled": True}, "status": {"failed": False}}
+    assert _build_update(old, new, None, force_fields={"attempts", "config"}) == {
+        "$set": {"attempts": 0, "config": {"enabled": True}, "status.failed": False},
+        "$unset": {"status.code": ""},
+    }
+    assert old["config"] == {"enabled": False, "unused": 1}
+
+
+def test_forced_fields_distinguish_serialized_null_from_absent() -> None:
+    assert _build_update({"nullable": None}, {"nullable": None}, None, force_fields=["nullable", "absent"]) == {
+        "$set": {"nullable": None},
+        "$unset": {"absent": ""},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["config.enabled", "$set", "", "bad\x00key", "_id", "revision_id"])
+async def test_guarded_set_rejects_invalid_forced_top_level_fields(field: str) -> None:
+    doc = Mock(spec=Document, id=1)
+    with pytest.raises(ValueError, match="Invalid top-level field"):
+        await guarded_set(doc, expected={}, force_fields=[field])
+    doc.get_pymongo_collection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_guarded_set_rejects_string_and_mixed_field_modes() -> None:
+    doc = Mock(spec=Document, id=1)
+    with pytest.raises(ValueError, match="collection of top-level field names"):
+        await guarded_set(doc, expected={}, force_fields="attempts")
+    with pytest.raises(ValueError, match="only be used with the default diff"):
+        await guarded_set(doc, expected={}, fields=["name"], force_fields=["attempts"])
+    doc.get_pymongo_collection.assert_not_called()
 
 
 def test_explicit_fields_set_listed_paths_and_unset_none():

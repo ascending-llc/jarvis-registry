@@ -95,6 +95,7 @@ def _build_update(
     old: Mapping[str, Any] | None,
     new: Mapping[str, Any],
     fields: Collection[str] | None,
+    force_fields: Collection[str] = (),
 ) -> dict[str, dict[str, Any]]:
     to_set: dict[str, Any] = {}
     to_unset: dict[str, str] = {}
@@ -106,6 +107,9 @@ def _build_update(
             else:
                 to_set[path] = value
     elif old is not None:
+        if force_fields:
+            # A missing baseline value makes the diff set the whole field, or unset it if absent in new.
+            old = {**old, **dict.fromkeys(force_fields, _MISSING)}
         _diff(old, new, "", to_set, to_unset)
 
     for reserved in (_ID_FIELD, _REVISION_FIELD):
@@ -125,6 +129,7 @@ async def guarded_set(
     *,
     expected: Mapping[str, Any],
     fields: Collection[str] | None = None,
+    force_fields: Collection[str] = (),
     session: AsyncClientSession | None = None,
 ) -> bool:
     """Write ``doc``'s changes only if the stored document still matches ``expected``.
@@ -136,7 +141,9 @@ async def guarded_set(
       top-level keys are ``$set``; nested dicts are diffed into dotted paths; keys removed from a nested dict
       are ``$unset`` by dotted path; top-level keys removed since the load (e.g. set to ``None`` on a
       ``keep_nulls = False`` model) are ``$unset``. A field that was absent from the saved state is never
-      unset, so fields written meanwhile by raw writers survive.
+      unset, so fields written meanwhile by raw writers survive. To include a particular top-level
+      storage field even when unchanged, pass its name in ``force_fields``. Its entire value is set
+      from the serialized document, or unset if absent. The normal diff applies to all other fields.
     - ``fields`` given: ``$set`` those top-level or dotted paths from the current state; paths whose value is
       ``None`` are ``$unset``. Every top-level field a hook changed (``updatedAt``, a content hash) is added
       to the list, so the write still advances ``updatedAt`` and the next writer's guard sees the change. A
@@ -163,12 +170,20 @@ async def guarded_set(
     should discard it and decide whether to raise, retry or skip.
 
     Raises:
-        ValueError: ``doc.id`` is ``None``.
+        ValueError: ``doc.id`` is ``None``, ``force_fields`` contains unsafe or reserved names, or
+            both ``fields`` and nonempty ``force_fields`` are given.
         RuntimeError: ``fields`` is ``None`` and ``doc`` has no saved state (e.g. it was built with
             the constructor instead of being loaded, or the model has no state management), so no diff can be computed.
     """
     if doc.id is None:
         raise ValueError(f"guarded_set requires a persisted {type(doc).__name__} (id is None)")
+    if fields is not None and force_fields:
+        raise ValueError("force_fields can only be used with the default diff")
+    if isinstance(force_fields, (str, bytes)):
+        raise ValueError("force_fields must be a collection of top-level field names")
+    for key in force_fields:
+        if not _is_safe_key(key) or "\x00" in key or key in (_ID_FIELD, _REVISION_FIELD):
+            raise ValueError(f"Invalid top-level field in force_fields: {key!r}")
     old = doc.get_saved_state()
     if fields is None and old is None:
         raise RuntimeError(
@@ -185,7 +200,7 @@ async def guarded_set(
         fields = _with_hook_fields(fields, _changed_top_level_keys(before_hooks, after_hooks))
 
     new = get_dict(doc, to_db=True, keep_nulls=doc.get_settings().keep_nulls, exclude={_REVISION_FIELD})
-    update = _build_update(old, new, fields)
+    update = _build_update(old, new, fields, force_fields)
     if not update:
         return True
 

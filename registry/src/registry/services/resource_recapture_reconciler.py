@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from registry.services.embedding_maintenance_watcher import EmbeddingMaintenanceWatcher
 from registry.utils.concurrency import run_bounded
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.database.leased_job import Lease, LeasedJobRunner, LeasedRepository
 from registry_pkgs.models import ExtendedMCPServer, LeaderLease
 from registry_pkgs.models.leader_lease import (
@@ -51,6 +53,12 @@ _PROJECTION = {
     RESOURCE_RECAPTURE_PENDING_AT: 1,
     RESOURCE_RECAPTURE_ATTEMPTS: 1,
 }
+
+
+class _RecaptureOutcome(Enum):
+    RECAPTURED = auto()
+    FAILED = auto()
+    CONFLICTED = auto()
 
 
 def needs_resource_recapture(config: dict[str, Any] | None) -> bool:
@@ -121,10 +129,13 @@ class ResourceRecaptureReconciler:
             return False
 
         results = await run_bounded(docs, self._recapture, limit=_CONCURRENCY)
-        done = failed = 0
+        done = failed = conflicted = 0
         for result in results:
-            if result.ok and result.result:
+            if result.result is _RecaptureOutcome.RECAPTURED:
                 done += 1
+                continue
+            if result.result is _RecaptureOutcome.CONFLICTED:
+                conflicted += 1
                 continue
             failed += 1
             if not result.ok:
@@ -134,18 +145,27 @@ class ResourceRecaptureReconciler:
                     exc_info=result.exc_info,
                 )
             await self._requeue(result.item, now)
-        logger.info("Resource-recapture reconciler pass: recaptured=%d failed=%d", done, failed)
+        logger.info(
+            "Resource-recapture reconciler pass: recaptured=%d failed=%d conflicted=%d", done, failed, conflicted
+        )
         return len(docs) == _BATCH
 
-    async def _recapture(self, doc: dict[str, Any]) -> bool:
+    async def _recapture(self, doc: dict[str, Any]) -> _RecaptureOutcome:
         """Refresh one server unless it no longer needs it; clear its marker when its list is signed."""
         if needs_resource_recapture(doc.get("config")):
-            result = await self._server_service.refresh_server_capabilities(str(doc["_id"]))
+            try:
+                result = await self._server_service.refresh_server_capabilities(str(doc["_id"]))
+            except ConcurrentModificationException:
+                # Keep the marker due so the next pass reads the updated server.
+                return _RecaptureOutcome.CONFLICTED
+            if result.get("write_conflicted"):
+                # The upstream error belonged to the old configuration.
+                return _RecaptureOutcome.CONFLICTED
             server = result.get("server")
             if result.get("status") != "success" or needs_resource_recapture(getattr(server, "config", None)):
-                return False
+                return _RecaptureOutcome.FAILED
         await self._clear(doc)
-        return True
+        return _RecaptureOutcome.RECAPTURED
 
     @staticmethod
     async def _clear(doc: dict[str, Any]) -> None:

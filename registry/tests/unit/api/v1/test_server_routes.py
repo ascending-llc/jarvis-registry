@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from beanie import PydanticObjectId
 from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
+from pymongo.errors import OperationFailure
 
 from registry.api.v1.server import server_routes
 from registry.api.v1.server.server_routes import create_server, delete_server, update_server
@@ -19,7 +21,7 @@ from registry.schemas.server_api_schemas import (
 )
 from registry.services.background_task_tracker import BackgroundTaskTracker
 from registry.services.server_service import ServerServiceV1
-from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException
+from registry_pkgs.core.exceptions import ConcurrentModificationException, EmbeddingReindexInProgressException
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import RoleBits
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -242,10 +244,7 @@ async def test_create_server_returns_201_without_waiting_for_capabilities(
     if tracker_state == "running":
         release.set()
         await asyncio.wait_for(finished.wait(), timeout=1)
-        (copy, user_id), _ = service.fetch_registration_capabilities.call_args
-        assert copy is not server
-        assert copy.id == server.id
-        assert user_id == sample_user_context["user_id"]
+        service.fetch_registration_capabilities.assert_awaited_once_with(server.id, sample_user_context["user_id"])
     else:
         service.fetch_registration_capabilities.assert_not_awaited()
 
@@ -308,7 +307,8 @@ async def test_refresh_server_capabilities_success(sample_user_context):
 
 
 @pytest.mark.asyncio
-async def test_refresh_server_capabilities_failed():
+@pytest.mark.parametrize("write_conflicted", [False, True], ids=["error-recorded", "config-changed"])
+async def test_refresh_server_capabilities_failed(write_conflicted: bool) -> None:
     """Test failed server capabilities refresh returns HTTP 400"""
     from fastapi import HTTPException
 
@@ -324,6 +324,7 @@ async def test_refresh_server_capabilities_failed():
     mock_server_service.refresh_server_capabilities = AsyncMock(
         return_value={
             "status": "failed",
+            "write_conflicted": write_conflicted,
             "status_message": "Failed to connect to server",
         }
     )
@@ -338,7 +339,7 @@ async def test_refresh_server_capabilities_failed():
 
     # Verify HTTP 400 error
     assert exc_info.value.status_code == 400
-    assert "capabilities_refresh_failed" in str(exc_info.value.detail)
+    assert exc_info.value.detail == {"error": "capabilities_refresh_failed", "message": "Failed to connect to server"}
 
 
 @pytest.mark.asyncio
@@ -649,6 +650,63 @@ def _mock_mongo_transaction(mock_get_client: MagicMock) -> AsyncMock:
     return mock_session
 
 
+@pytest.mark.parametrize(
+    ("method", "suffix", "body", "service_method"),
+    [
+        ("PATCH", "", {"title": "New title"}, "update_server"),
+        ("POST", "/toggle", {"enabled": True}, "toggle_server_status"),
+        ("PATCH", "/tools", {"disabledTools": ["delete_repo"]}, "update_disabled_tools"),
+        ("POST", "/refresh", None, "refresh_server_capabilities"),
+    ],
+)
+def test_server_routes_return_concurrent_modification(
+    test_client: TestClient, sample_user_context: dict, method: str, suffix: str, body: dict | None, service_method: str
+) -> None:
+    test_client.app.dependency_overrides[server_routes.get_user_context] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.acl_service.check_user_permission = AsyncMock()
+    error = ConcurrentModificationException("The MCP server changed during this operation")
+    setattr(container.server_service, service_method, AsyncMock(side_effect=error))
+
+    with patch.object(server_routes.MongoDB, "get_client") as get_client:
+        _mock_mongo_transaction(get_client)
+        response = test_client.request(method, f"/api/v1/servers/{PydanticObjectId()}{suffix}", json=body)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"error": "concurrent_modification", "message": str(error)}
+    container.server_service.schedule_vector_sync.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+@pytest.mark.parametrize("transient", [True, False], ids=["labelled", "unlabelled"])
+def test_server_routes_map_transaction_errors(
+    test_client: TestClient, sample_user_context: dict, method: str, transient: bool
+) -> None:
+    test_client.app.dependency_overrides[server_routes.get_user_context] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.acl_service.check_user_permission = AsyncMock()
+    container.acl_service.delete_acl_entries_for_resource = AsyncMock(return_value=1)
+    container.server_service.update_server = AsyncMock(return_value=(_fake_mcp_server(), None))
+    container.server_service.delete_server = AsyncMock(return_value="test-server")
+
+    error = OperationFailure(
+        "commit failed", code=112, details={"errorLabels": ["TransientTransactionError"] if transient else []}
+    )
+    with patch.object(server_routes.MongoDB, "get_client") as get_client:
+        session = _mock_mongo_transaction(get_client)
+        session.start_transaction.return_value.__aexit__.side_effect = error
+        body = {"title": "New title"} if method == "PATCH" else None
+        response = test_client.request(method, f"/api/v1/servers/{PydanticObjectId()}", json=body)
+
+    if transient:
+        assert response.status_code == 409
+        assert response.json()["detail"]["error"] == "concurrent_modification"
+    else:
+        assert response.status_code == 500
+    container.server_service.schedule_vector_sync.assert_not_called()
+    container.server_service.schedule_vector_delete.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_create_server_route_returns_503_during_reindex(sample_server_request, sample_user_context):
     mock_server_service = MagicMock()
@@ -951,9 +1009,9 @@ async def test_update_server_tools_server_not_found():
 async def test_federation_managed_server_actions_return_conflict(route, kwargs, has_ref, sample_user_context):
     server = SimpleNamespace(
         id=PydanticObjectId(),
+        updatedAt=datetime.now(UTC),
         federationRefId=PydanticObjectId() if has_ref else None,
         federationMetadata=None if has_ref else make_agentcore_mcp_metadata(),
-        save=AsyncMock(),
         delete=AsyncMock(),
     )
     service = ServerServiceV1(
@@ -963,6 +1021,7 @@ async def test_federation_managed_server_actions_return_conflict(route, kwargs, 
     with (
         patch.object(server_routes.MongoDB, "get_client") as client,
         patch.object(ExtendedMCPServer, "get", AsyncMock(return_value=server)),
+        patch("registry.services.server_service.guarded_set") as write,
     ):
         _mock_mongo_transaction(client)
         with pytest.raises(HTTPException) as exc:
@@ -976,6 +1035,6 @@ async def test_federation_managed_server_actions_return_conflict(route, kwargs, 
 
     assert exc.value.status_code == 409
     assert exc.value.detail["error"] == "federated_resource_read_only"
-    server.save.assert_not_awaited()
+    write.assert_not_awaited()
     server.delete.assert_not_awaited()
     acl.delete_acl_entries_for_resource.assert_not_awaited()
