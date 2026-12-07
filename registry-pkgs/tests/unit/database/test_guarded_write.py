@@ -1,13 +1,22 @@
+import importlib
 import inspect
+import pkgutil
+from datetime import UTC, datetime
 
 import pytest
-from beanie import Document, Update
+from beanie import Document, Insert, Replace, Save, Update, before_event
 from beanie.odm.actions import ActionDirections, ActionRegistry, EventTypes
 from beanie.odm.utils.dump import get_dict
 from beanie.odm.utils.parsing import merge_models, parse_obj
 from pydantic import BaseModel
 
-from registry_pkgs.database.guarded_write import GuardedDocumentMixin, _build_update
+import registry_pkgs.models
+from registry_pkgs.database.guarded_write import (
+    GuardedDocumentMixin,
+    _build_update,
+    _changed_top_level_keys,
+    _with_hook_fields,
+)
 
 # --------------------------------------------------------------------------------------
 # Pins on the Beanie internals guarded_set relies on. A Beanie upgrade that moves or
@@ -113,6 +122,24 @@ def test_explicit_fields_set_listed_paths_and_unset_none():
     }
 
 
+def test_changed_top_level_keys_ignores_id_and_unchanged_keys():
+    before = {"_id": 1, "name": "a", "updatedAt": 1, "hash": None, "gone": 1}
+    after = {"_id": 2, "name": "a", "updatedAt": 2, "hash": "h"}
+    assert _changed_top_level_keys(before, after) == {"updatedAt", "hash", "gone"}
+
+
+def test_with_hook_fields_adds_hook_changed_keys():
+    assert _with_hook_fields(["tags", "config.enabled"], {"updatedAt"}) == ["tags", "config.enabled", "updatedAt"]
+
+
+def test_with_hook_fields_does_not_duplicate_a_listed_key():
+    assert _with_hook_fields(["updatedAt", "tags"], {"updatedAt"}) == ["tags", "updatedAt"]
+
+
+def test_with_hook_fields_replaces_nested_paths_under_a_hook_changed_key():
+    assert _with_hook_fields(["config.enabled", "tags"], {"config"}) == ["tags", "config"]
+
+
 # --------------------------------------------------------------------------------------
 # GuardedDocumentMixin
 # --------------------------------------------------------------------------------------
@@ -133,3 +160,71 @@ def test_mixin_leaves_insert_and_delete_to_beanie():
     for method in ("insert", "delete"):
         assert method not in GuardedDocumentMixin.__dict__
         assert getattr(_GuardedModel, method) is getattr(Document, method)
+
+
+# --------------------------------------------------------------------------------------
+# guarded_set runs only Update hooks. A guarded model whose updatedAt hook is registered
+# only for Insert/Replace/Save would never advance updatedAt, so its guard would never miss.
+# --------------------------------------------------------------------------------------
+
+
+def _has_update_timestamp_hook(model: type) -> bool:
+    for attr in dir(model):
+        if attr.startswith("_"):  # Beanie's init_actions skips underscore-prefixed hooks
+            continue
+        func = getattr(model, attr, None)
+        if (
+            inspect.isfunction(func)
+            and getattr(func, "has_action", False)
+            and func.action_direction == ActionDirections.BEFORE
+            and EventTypes.UPDATE in func.event_types
+            and "self.updatedAt" in inspect.getsource(func)
+        ):
+            return True
+    return False
+
+
+def _guarded_models_with_updated_at() -> list[type]:
+    for module in pkgutil.walk_packages(registry_pkgs.models.__path__, f"{registry_pkgs.models.__name__}."):
+        importlib.import_module(module.name)
+
+    found: list[type] = []
+    pending = list(GuardedDocumentMixin.__subclasses__())
+    while pending:
+        cls = pending.pop()
+        pending.extend(cls.__subclasses__())
+        if (
+            cls.__module__.startswith(f"{registry_pkgs.models.__name__}.")
+            and issubclass(cls, Document)
+            and "updatedAt" in cls.model_fields
+        ):
+            found.append(cls)
+    return found
+
+
+def test_guarded_models_stamp_updated_at_on_update():
+    # Not parametrized: until a model adopts the mixin the list is empty, which would be a permanent skip.
+    missing = [m.__name__ for m in _guarded_models_with_updated_at() if not _has_update_timestamp_hook(m)]
+    assert not missing, (
+        f"{missing} use GuardedDocumentMixin but no before-Update hook stamps updatedAt; "
+        "register the timestamp hook for Update so guarded_set advances updatedAt"
+    )
+
+
+def test_update_timestamp_hook_detection():
+    class _StampedOnUpdate(Document):
+        updatedAt: datetime | None = None
+
+        @before_event(Insert, Replace, Save, Update)
+        def update_timestamps(self) -> None:
+            self.updatedAt = datetime.now(UTC)
+
+    class _StampedOnSaveOnly(Document):
+        updatedAt: datetime | None = None
+
+        @before_event(Insert, Replace, Save)
+        def update_timestamps(self) -> None:
+            self.updatedAt = datetime.now(UTC)
+
+    assert _has_update_timestamp_hook(_StampedOnUpdate) is True
+    assert _has_update_timestamp_hook(_StampedOnSaveOnly) is False

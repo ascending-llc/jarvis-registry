@@ -188,6 +188,27 @@ async def test_explicit_fields_write_only_listed_paths(mongo):
     assert stored["name"] == "a"
 
 
+async def test_explicit_fields_also_write_hook_changed_fields(mongo):
+    thing = await _load_inserted()
+    loaded_updated_at = thing.updatedAt
+    other = await _Thing.get(thing.id)  # a second writer holding the same loaded state
+    assert other is not None
+
+    thing.tags = ["t"]
+    assert await guarded_set(thing, expected={"updatedAt": loaded_updated_at}, fields=["tags"]) is True
+
+    stored = await _stored(thing)
+    assert stored["tags"] == ["t"]
+    assert stored["updatedAt"] > loaded_updated_at
+    assert stored["contentHash"] == _hash(thing)
+    assert thing.updatedAt == stored["updatedAt"]
+
+    # updatedAt advanced, so the second writer's guard now misses instead of overwriting the change.
+    other.tags = ["lost"]
+    assert await guarded_set(other, expected={"updatedAt": loaded_updated_at}, fields=["tags"]) is False
+    assert (await _stored(thing))["tags"] == ["t"]
+
+
 async def test_works_inside_a_transaction(mongo):
     thing = await _load_inserted()
 

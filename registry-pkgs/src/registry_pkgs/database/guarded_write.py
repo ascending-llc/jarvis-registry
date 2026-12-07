@@ -72,6 +72,25 @@ def _resolve_path(data: Mapping[str, Any], path: str) -> Any:
     return current
 
 
+def _changed_top_level_keys(before: Mapping[str, Any], after: Mapping[str, Any]) -> set[str]:
+    """Top-level keys (other than ``_id``) whose value differs between two ``get_dict`` snapshots."""
+    keys = {key for key, value in after.items() if before.get(key, _MISSING) != value}
+    keys |= {key for key in before if key not in after}
+    keys.discard(_ID_FIELD)
+    return keys
+
+
+def _with_hook_fields(fields: Collection[str], hook_changed: Collection[str]) -> list[str]:
+    """Add the top-level keys the before-update hooks changed to an explicit ``fields`` list.
+
+    A listed path nested under a hook-changed key (``config.enabled`` when a hook rewrote ``config``) is
+    dropped, because the whole key is written instead and Mongo rejects overlapping paths in one update.
+    """
+    changed = set(hook_changed)
+    kept = [path for path in fields if path.split(".", 1)[0] not in changed]
+    return kept + sorted(changed)
+
+
 def _build_update(
     old: Mapping[str, Any] | None,
     new: Mapping[str, Any],
@@ -118,8 +137,10 @@ async def guarded_set(
       are ``$unset`` by dotted path; top-level keys removed since the load (e.g. set to ``None`` on a
       ``keep_nulls = False`` model) are ``$unset``. A field that was absent from the saved state is never
       unset, so fields written meanwhile by raw writers survive.
-    - ``fields`` given: ``$set`` exactly those top-level or dotted paths from the current state; paths whose
-      value is ``None`` are ``$unset``.
+    - ``fields`` given: ``$set`` those top-level or dotted paths from the current state; paths whose value is
+      ``None`` are ``$unset``. Every top-level field a hook changed (``updatedAt``, a content hash) is added
+      to the list, so the write still advances ``updatedAt`` and the next writer's guard sees the change. A
+      listed path nested under such a field is replaced by the whole field.
 
     The write is ``find_one_and_update({"_id": doc.id, **expected}, ...)`` without upsert. On success the
     stored document is merged back into ``doc`` (including fields other writers changed since the load) and
@@ -129,6 +150,11 @@ async def guarded_set(
     ``expected`` values must be the values as loaded, or as merged back by the last successful
     ``guarded_set``. Never use an ``updatedAt`` the caller stamped by hand after the load: it was never
     stored, so the guard always misses.
+
+    Only hooks registered for ``Update`` run (``@before_event(..., Update)``). A model whose ``updatedAt``
+    hook is registered only for ``Insert``/``Replace``/``Save`` is not stamped here, so a guard on
+    ``updatedAt`` never advances and concurrent writers all pass it. Register the hook for ``Update`` before
+    guarding such a model on ``updatedAt``.
 
     Returns ``True`` when written (or when there was nothing to write). Returns ``False`` when no document
     matched: it either changed since the load or was deleted. ``doc`` is then left as mutated; the caller
@@ -147,7 +173,14 @@ async def guarded_set(
             f"guarded_set on {type(doc).__name__} needs a saved state to diff against; pass explicit fields="
         )
 
-    await ActionRegistry.run_actions(doc, EventTypes.UPDATE, ActionDirections.BEFORE, exclude=[])
+    if fields is None:
+        await ActionRegistry.run_actions(doc, EventTypes.UPDATE, ActionDirections.BEFORE, exclude=[])
+    else:
+        # keep_nulls=True so a hook that sets a field to None is detected (and then unset).
+        before_hooks = get_dict(doc, to_db=True, keep_nulls=True, exclude={_REVISION_FIELD})
+        await ActionRegistry.run_actions(doc, EventTypes.UPDATE, ActionDirections.BEFORE, exclude=[])
+        after_hooks = get_dict(doc, to_db=True, keep_nulls=True, exclude={_REVISION_FIELD})
+        fields = _with_hook_fields(fields, _changed_top_level_keys(before_hooks, after_hooks))
 
     new = get_dict(doc, to_db=True, keep_nulls=doc.get_settings().keep_nulls, exclude={_REVISION_FIELD})
     update = _build_update(old, new, fields)
