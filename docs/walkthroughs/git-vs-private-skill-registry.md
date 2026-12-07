@@ -9,6 +9,8 @@ description: Decide when Git is enough for private agent skills and when Jarvis 
 
 [Jarvis Skill Gateway](../features/skill-gateway.md), part of ASCENDING's Jarvis Registry, provides a private catalog, skill versions and resource access controls. Its CLI synchronizes accessible skills into supported developer directories. It complements your repository review process rather than replacing it.
 
+[Request a Skill Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Fwalkthroughs%2Fgit-vs-private-skill-registry%2F){ .md-button .md-button--primary }
+
 ## Compare the responsibilities
 
 | Team need | Git repository workflow | Git plus Jarvis Skill Gateway |

@@ -886,3 +886,5 @@ Scopes come from `registry-pkgs/src/registry_pkgs/scopes.yml` `group_mappings`:
   missing permission.
 - `GET /skills` applies VIEW per item, as it does today; a user sees `scanSummary` only for the
   skills they can view.
+
+[Request a Skill Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Fdesign%2Fskill-scan-api%2F){ .md-button .md-button--primary }

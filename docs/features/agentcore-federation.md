@@ -1,6 +1,8 @@
 # AgentCore Federation
 AgentCore Federation connects an external Amazon Bedrock AgentCore gateway to Jarvis Registry so platform admins can import and govern resources from one control plane.
 
+[Request a Jarvis Registry demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fagentcore-federation%2F){ .md-button .md-button--primary }
+
 <div style="text-align: center; margin: 1.5rem 0; position: relative; display: inline-block;">
 	<a href="https://ascendingdc.com/jarvis-ai/videos/aws-agentcore-federation-with-jarvis-registry-access-governed-agents-from-any-interface/" target="_blank" rel="noopener noreferrer" style="display: inline-block; position: relative;">
 		<img src="https://img.youtube.com/vi/JTziFEg1vg0/maxresdefault.jpg" alt="AgentCore Federation — watch demo" style="max-width:100%; height:auto; display:block; border-radius:8px;" />

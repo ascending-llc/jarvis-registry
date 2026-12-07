@@ -4,6 +4,8 @@ Jarvis Registry's **MCP Gateway** is a single authenticated entry point for MCP-
 
 Jarvis Registry supports private deployment. Its identity, access-control, and observability features can support a customer's own compliance controls, but a private deployment does not itself confer SOC 2 or another certification. See the [Deployment Guide](../deployment-guide.md), [Security Control Design](../design/security-design.md), and [Observability](observability.md) for details.
 
+[Request an MCP Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fmcp-gateway-registry%2F){ .md-button .md-button--primary }
+
 ---
 
 ## What is an MCP Server?

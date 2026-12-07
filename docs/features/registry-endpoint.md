@@ -4,6 +4,8 @@ The Registry Endpoint is the single MCP entry point that AI copilots use to acce
 
 Instead of configuring every MCP server or A2A agent one by one, you connect your client once to Jarvis Registry. From there, discovery, authorization, token handling, and proxy routing are managed centrally.
 
+[Request an MCP Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fregistry-endpoint%2F){ .md-button .md-button--primary }
+
 ---
 
 ## One Endpoint for Multiple Copilots

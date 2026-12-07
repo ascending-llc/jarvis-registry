@@ -13,6 +13,8 @@ The outcomes below are **acceptance criteria to validate on your deployment**, n
 
 Use the [MCP Gateway guide](../features/mcp-gateway-registry.md) for registration and sharing, and [Registry Endpoint](../features/registry-endpoint.md) for client connection setup. This walkthrough adds a repeatable access check to those workflows.
 
+[Request an MCP Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Fwalkthroughs%2Fmcp-access-control%2F){ .md-button .md-button--primary }
+
 ## MCP permission test at a glance
 
 Use one private test server and two users with the same required gateway scopes. Keep the server owner allowed throughout the test.

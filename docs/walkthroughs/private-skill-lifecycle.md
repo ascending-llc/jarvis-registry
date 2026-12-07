@@ -15,6 +15,8 @@ Registry controls future access to its copy of a skill. A successful CLI sync re
 
 The steps below are acceptance checks to run in your configured test environment. They do not assert that a particular deployment or AI client has already passed. For product background, see [Skill Gateway](../features/skill-gateway.md) and [AI Skills CLI](../features/ai-skills-cli.md). For installation and authentication, use the CLI's [setup guide](https://github.com/ascending-llc/jarvis-registry-cli/blob/main/docs/setup.md) and [getting started guide](https://github.com/ascending-llc/jarvis-registry-cli/blob/main/docs/getting-started.md).
 
+[Request a Skill Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Fwalkthroughs%2Fprivate-skill-lifecycle%2F){ .md-button .md-button--primary }
+
 ## Private skill workflow at a glance
 
 ```text

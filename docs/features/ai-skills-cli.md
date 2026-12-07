@@ -6,6 +6,8 @@ The [Skill Gateway](skill-gateway.md) is where skills are authored, imported, go
 
 For installation, platform requirements, configuration, command reference, and troubleshooting, see the [Jarvis Registry CLI repository](https://github.com/ascending-llc/jarvis-registry-cli).
 
+[Request a Skill Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fai-skills-cli%2F){ .md-button .md-button--primary }
+
 ## Shared Workflow
 
 Configure the Registry and sign in:
