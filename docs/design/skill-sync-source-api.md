@@ -881,14 +881,13 @@ The regular suite runs deterministic unit tests and skips tests that require a l
 atomic worker leasing and transaction rollback against MongoDB itself:
 
 ```bash
-SKILL_SYNC_MONGO_INTEGRATION_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' \
+MONGO_INTEGRATION_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' \
   LOG_FORMAT='%(levelname)s:%(name)s:%(message)s' \
   uv run pytest registry/tests/integration/test_skill_sync_durability.py
 ```
 
 The shared lease library (`registry_pkgs.database.leased_job`) has its own real-MongoDB tests: two owners racing a
-claim, re-claim after expiry, same-owner re-claim rejecting the old lease token, `reap_one`, and lease release. They
-are gated on a separate variable:
+claim, re-claim after expiry, same-owner re-claim rejecting the old lease token, `reap_one`, and lease release:
 
 ```bash
 MONGO_INTEGRATION_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' \

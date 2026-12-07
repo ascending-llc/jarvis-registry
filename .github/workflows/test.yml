@@ -35,7 +35,23 @@ jobs:
       - name: Install dependencies with uv
         run: uv sync
 
+      # Real-Mongo integration suites skip unless MONGO_INTEGRATION_URI is set. Several use
+      # transactions, which need a replica set; job `services:` cannot pass --replSet, so start it here.
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.adminCommand("ping")' && break; sleep 1; done
+          docker exec mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 1; done
+          if ! docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true; then
+            echo "::error::MongoDB replica set did not become primary within 30s"
+            docker logs mongo
+            exit 1
+          fi
+
       - name: Run all tests and generate coverage report (registry + auth-server + packages)
+        env:
+          MONGO_INTEGRATION_URI: mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
         run: uv run poe test-all-cov
 
       - name: Upload coverage to Codecov

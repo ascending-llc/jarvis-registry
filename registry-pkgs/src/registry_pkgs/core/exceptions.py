@@ -10,6 +10,13 @@ class FederatedResourceReadOnlyException(McpGatewayException):
     """The resource is managed by its owning federation."""
 
 
+class ConcurrentModificationException(McpGatewayException):
+    """The resource changed or was deleted after it was read, so the write was not applied.
+
+    Deliberately not a ``ValueError``: a route's ``except ValueError`` must never turn it into a 400.
+    """
+
+
 class EmbeddingReindexInProgressException(McpGatewayException):
     """Raised when an embedding-dependent write or search is attempted while an
     embedding-model reindex is in progress."""

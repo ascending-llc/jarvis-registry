@@ -20,14 +20,16 @@ from registry_pkgs.models.enums import (
     SkillSyncJobType,
     SkillSyncTriggerType,
 )
+from registry_pkgs.models.skill_scan_job import SkillScanJob
+from registry_pkgs.models.skill_scan_result import SkillScanResult
 from registry_pkgs.models.skill_sync_job import SkillSyncJob
 
 
 @pytest.mark.asyncio
 async def test_two_workers_claim_reclaim_and_exhaust_one_job(monkeypatch):
-    uri = os.environ.get("SKILL_SYNC_MONGO_INTEGRATION_URI")
+    uri = os.environ.get("MONGO_INTEGRATION_URI")
     if not uri:
-        pytest.skip("Set SKILL_SYNC_MONGO_INTEGRATION_URI to run real-Mongo lease tests")
+        pytest.skip("Set MONGO_INTEGRATION_URI to run real-Mongo lease tests")
 
     database_name = f"skill_sync_lease_test_{uuid4().hex}"
     client = AsyncMongoClient(uri, tz_aware=True, serverSelectionTimeoutMS=3000)
@@ -106,9 +108,9 @@ async def test_two_workers_claim_reclaim_and_exhaust_one_job(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_apply_delete_rolls_back_skill_and_files_when_acl_delete_fails(monkeypatch):
-    uri = os.environ.get("SKILL_SYNC_MONGO_INTEGRATION_URI")
+    uri = os.environ.get("MONGO_INTEGRATION_URI")
     if not uri:
-        pytest.skip("Set SKILL_SYNC_MONGO_INTEGRATION_URI to run real-Mongo transaction tests")
+        pytest.skip("Set MONGO_INTEGRATION_URI to run real-Mongo transaction tests")
 
     database_name = f"skill_sync_apply_test_{uuid4().hex}"
     client = AsyncMongoClient(uri, tz_aware=True, serverSelectionTimeoutMS=3000)
@@ -143,6 +145,11 @@ async def test_apply_delete_rolls_back_skill_and_files_when_acl_delete_fails(mon
     skill = type("StoredSkill", (), {"id": skill_id, "delete": _delete_skill_doc})()
     monkeypatch.setattr(MongoDB, "get_client", lambda: client)
     monkeypatch.setattr("registry.services.skill_sync_apply_service.SkillFile", _SkillFileAdapter)
+    # The delete also removes the skill's scan state; point those models at this test database.
+    await database.skill_scan_jobs.insert_one({"skillId": skill_id, "status": "pending"})
+    await database.skill_scan_results.insert_one({"skillId": skill_id})
+    monkeypatch.setattr(SkillScanJob, "get_pymongo_collection", lambda *_args: database.skill_scan_jobs)
+    monkeypatch.setattr(SkillScanResult, "get_pymongo_collection", lambda *_args: database.skill_scan_results)
 
     try:
         with pytest.raises(RuntimeError, match="ACL delete failed"):
@@ -150,6 +157,8 @@ async def test_apply_delete_rolls_back_skill_and_files_when_acl_delete_fails(mon
 
         assert await database.skills.find_one({"_id": skill_id}) is not None
         assert await database.skillfiles.count_documents({"skillId": skill_id}) == 2
+        assert await database.skill_scan_jobs.count_documents({"skillId": skill_id}) == 1
+        assert await database.skill_scan_results.count_documents({"skillId": skill_id}) == 1
     finally:
         await client.drop_database(database_name)
         await client.close()
