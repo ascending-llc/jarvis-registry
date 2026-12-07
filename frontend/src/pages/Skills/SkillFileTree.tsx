@@ -10,6 +10,7 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import SERVICES from '@/services';
+import { isSkillPdf } from '@/services/skill/pdf';
 import type { SkillScanResponse } from '@/services/skill/scanTypes';
 import type { SkillFileMetadata } from '@/services/skill/type';
 
@@ -243,6 +244,7 @@ const SkillFileTree: React.FC<SkillFileTreeProps> = ({
         for (const finding of withLines) markUnplaced(finding, lineCount, normalized);
         continue;
       }
+      if (isSkillPdf(path, fileMetadataByPath.get(path)?.mimeType)) continue;
       const cacheKey = `${skillId}:${skillVersion}:${path}`;
       const cached = contentCacheRef.current.get(cacheKey);
       if (cached !== undefined) {
@@ -267,7 +269,7 @@ const SkillFileTree: React.FC<SkillFileTreeProps> = ({
     return () => {
       disposed = true;
     };
-  }, [canVerifyPlacement, findingsByPath, skillId, skillVersion, skillMarkdown]);
+  }, [canVerifyPlacement, fileMetadataByPath, findingsByPath, skillId, skillVersion, skillMarkdown]);
 
   const wholeSkillDisplay = useMemo(
     () => [
@@ -277,9 +279,7 @@ const SkillFileTree: React.FC<SkillFileTreeProps> = ({
     [wholeSkillFindings, findingsByPath, unplacedKeys],
   );
 
-  // A file cannot be previewed when any of these holds: content unavailable, binary content,
-  // or a format the preview pane does not support. Metadata decides the last two up front;
-  // availability and content-level binary flags need the file response.
+  // Check text preview availability here. PDF content is requested when the file is opened.
   useEffect(() => {
     if (!skillId) {
       setUnpreviewablePaths(current => (current.size === 0 ? current : new Set()));
@@ -288,7 +288,12 @@ const SkillFileTree: React.FC<SkillFileTreeProps> = ({
     let disposed = false;
     const next = new Set<string>();
     const tasks = files
-      .filter(file => file.isBinary !== true && isPreviewableFormat(file.relativePath, file.mimeType))
+      .filter(
+        file =>
+          file.isBinary !== true &&
+          !isSkillPdf(file.relativePath, file.mimeType) &&
+          isPreviewableFormat(file.relativePath, file.mimeType),
+      )
       .map(file => {
         const cacheKey = `${skillId}:${skillVersion}:${file.relativePath}`;
         const cached = availabilityCacheRef.current.get(cacheKey);
@@ -341,9 +346,10 @@ const SkillFileTree: React.FC<SkillFileTreeProps> = ({
       const findings = (findingsByPath.get(node.path) ?? []).filter(finding => !unplacedKeys.has(finding.key));
       const fileMetadata = fileMetadataByPath.get(node.path);
       const cannotPreview =
-        fileMetadata?.isBinary === true ||
-        !isPreviewableFormat(node.path, fileMetadata?.mimeType) ||
-        unpreviewablePaths.has(node.path);
+        !isSkillPdf(node.path, fileMetadata?.mimeType) &&
+        (fileMetadata?.isBinary === true ||
+          !isPreviewableFormat(node.path, fileMetadata?.mimeType) ||
+          unpreviewablePaths.has(node.path));
       return (
         <button
           type='button'
