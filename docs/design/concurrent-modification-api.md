@@ -46,7 +46,7 @@ Once AS-2062 to AS-2066 land:
 | Resource | Endpoints |
 |---|---|
 | MCP servers | `PATCH /servers/{server_id}`, `DELETE /servers/{server_id}`, `POST /servers/{server_id}/toggle`, `PATCH /servers/{server_id}/tools`, `POST /servers/{server_id}/refresh` |
-| A2A agents | `PATCH /agents/{agent_id}`, `POST /agents/{agent_id}/toggle`, `POST /agents/{agent_id}/refresh`, `POST /agents/{agent_id}/wellknown` |
+| A2A agents | `PATCH /agents/{agent_id}`, `DELETE /agents/{agent_id}`, `POST /agents/{agent_id}/toggle`, `POST /agents/{agent_id}/refresh`, `POST /agents/{agent_id}/wellknown` |
 | Skill sync sources | `PUT /skill-sync-sources/{source_id}`, `POST /skill-sync-sources/{source_id}/sync`, `DELETE /skill-sync-sources/{source_id}` |
 | Skills | `PATCH /skills/{skill_id}`, `DELETE /skills/{skill_id}`, `POST /skills/{skill_id}/toggle`, `PUT /skills/{skill_id}/files/{file_path}`, `DELETE /skills/{skill_id}/files/{file_path}` |
 | Workflows | `POST /workflows/{workflow_id}/toggle` |
@@ -55,7 +55,8 @@ Once AS-2062 to AS-2066 land:
 ## 5. Refresh endpoints
 
 When the upstream fetch succeeds but the resource changes before the result can be stored,
-`POST /servers/{server_id}/refresh` and `POST /agents/{agent_id}/refresh` return `409 concurrent_modification`.
+`POST /servers/{server_id}/refresh`, `POST /agents/{agent_id}/refresh` and `POST /agents/{agent_id}/wellknown`
+return `409 concurrent_modification`.
 The service discards the fetched result and leaves the resource's error status untouched. Reload and refresh again.
 
 When the upstream MCP fetch itself fails, the server refresh route returns `400 capabilities_refresh_failed`.

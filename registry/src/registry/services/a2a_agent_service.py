@@ -22,8 +22,10 @@ from registry_pkgs.core.exceptions import (
     A2AAgentCardParseException,
     A2AAgentCardTransportException,
     A2AAgentCardUpstreamException,
+    ConcurrentModificationException,
     FederatedResourceReadOnlyException,
 )
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models.a2a_agent import (
     A2AAgent,
     AgentConfig,
@@ -33,7 +35,7 @@ from registry_pkgs.models.a2a_agent import (
 from registry_pkgs.models.federation_metadata import is_federated_resource
 from registry_pkgs.vector.repositories.a2a_agent_repository import A2AAgentRepository
 
-from ..constants import VECTOR_DELETE_SKIPPED_FALLBACK, VECTOR_SYNC_SKIPPED_FALLBACK
+from ..constants import SYNC_MARKER_FIELDS, VECTOR_DELETE_SKIPPED_FALLBACK, VECTOR_SYNC_SKIPPED_FALLBACK
 from ..core.config import settings
 from ..schemas.a2a_agent_api_schemas import AgentCreateRequest, AgentUpdateRequest
 from .background_task_tracker import BackgroundTaskTracker, TrackerShutdownError
@@ -101,7 +103,7 @@ class A2AAgentService:
         """Stamp the pending marker so it commits atomically with the change, and reset the backoff.
 
         Returns the marker value to carry in the :class:`VectorSyncPlan` for compare-and-clear. Callers
-        must set this *before* the ``save()``/``insert()`` that persists the change.
+        must set this before the database write that persists the change.
         """
         marker = datetime.now(UTC)
         agent.vectorSyncPendingAt = marker
@@ -591,6 +593,7 @@ class A2AAgentService:
             agent = await A2AAgent.get(PydanticObjectId(agent_id), session=session)
             if not agent:
                 raise ValueError(f"Agent not found: {agent_id}")
+            snapshot = agent.updatedAt
             if is_federated_resource(agent):
                 raise FederatedResourceReadOnlyException(
                     "This agent is managed by its federation and cannot be updated"
@@ -700,17 +703,18 @@ class A2AAgentService:
             if "enabled" in update_data:
                 self._ensure_agent_config(agent).enabled = update_data["enabled"]
 
-            # Update timestamp
-            agent.updatedAt = datetime.now(UTC)
-
-            # Save changes
             old_hash = agent.vectorContentHash
             had_pending_sync = agent.vectorSyncPendingAt is not None
             marker = self._mark_vector_sync_pending(agent)
-            await agent.save(session=session)
+            if not await guarded_set(
+                agent, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS, session=session
+            ):
+                raise ConcurrentModificationException(
+                    "This agent was modified or deleted during update; reload and retry"
+                )
             logger.info(f"Updated agent: {agent.config.title} (ID: {agent_id})")
 
-            # Hash is recomputed by the save hook, so compare post-save to pick the full-resync branch.
+            # The update hook recomputes the hash before the write.
             # Scheduled by the route after the transaction commits, so the immediate task never lands
             # before the marker it must clear and a rolled-back update leaves no stale vectors.
             plan = VectorSyncPlan(
@@ -787,13 +791,16 @@ class A2AAgentService:
         if not agent:
             raise ValueError(f"Agent not found: {agent_id}")
 
+        snapshot = agent.updatedAt
         self._ensure_agent_config(agent).enabled = enabled
-        agent.updatedAt = datetime.now(UTC)
 
         old_hash = agent.vectorContentHash
         had_pending_sync = agent.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(agent)
-        await agent.save(session=session)
+        if not await guarded_set(
+            agent, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS, session=session
+        ):
+            raise ConcurrentModificationException("This agent was modified or deleted during toggle; reload and retry")
 
         logger.info(f"Toggled agent {agent.card.name} to {'enabled' if enabled else 'disabled'}")
 
@@ -861,11 +868,13 @@ class A2AAgentService:
         # Guard before refetch/save: a well-known sync rewrites the agent + its vectors. This is the
         # shared chokepoint for both refresh_agent_capabilities and the direct /wellknown route.
         raise_if_reindex_active(self._embedding_maintenance_watcher)
-        agent: A2AAgent | None = None
+        agent = await A2AAgent.get(PydanticObjectId(agent_id), session=session)
+        if not agent:
+            raise ValueError(f"Agent not found: {agent_id}")
+
+        snapshot = agent.updatedAt
+        original_card = agent.card
         try:
-            agent = await A2AAgent.get(PydanticObjectId(agent_id), session=session)
-            if not agent:
-                raise ValueError(f"Agent not found: {agent_id}")
             if is_federated_resource(agent):
                 raise FederatedResourceReadOnlyException(
                     "This agent is managed by its federation and cannot be refreshed; run a federation sync instead"
@@ -892,24 +901,22 @@ class A2AAgentService:
             logger.info(f"Fetching agent card from {agent_url} using SDK")
             updated_card = await self._resolve_agent_card_with_fallback(base_url=agent_url, timeout_seconds=10.0)
 
-            # Track changes
             changes = []
-            old_card = agent.card
 
             # Compare versions
-            if old_card.version != updated_card.version:
-                changes.append(f"Version: {old_card.version} → {updated_card.version}")
+            if original_card.version != updated_card.version:
+                changes.append(f"Version: {original_card.version} → {updated_card.version}")
 
             # Compare descriptions
-            if old_card.description != updated_card.description:
+            if original_card.description != updated_card.description:
                 changes.append("Updated description")
 
             # Compare skills count
-            if len(old_card.skills or []) != len(updated_card.skills or []):
-                changes.append(f"Skills count: {len(old_card.skills or [])} → {len(updated_card.skills or [])}")
+            if len(original_card.skills or []) != len(updated_card.skills or []):
+                changes.append(f"Skills count: {len(original_card.skills or [])} → {len(updated_card.skills or [])}")
 
             # Compare capabilities
-            if old_card.capabilities != updated_card.capabilities:
+            if original_card.capabilities != updated_card.capabilities:
                 changes.append("Updated capabilities")
 
             # Update agent card with SDK-validated card (DO NOT modify - keep original)
@@ -921,54 +928,53 @@ class A2AAgentService:
             agent.wellKnown.lastSyncVersion = updated_card.version
             agent.wellKnown.syncError = None
 
-            # Update timestamp
-            agent.updatedAt = datetime.now(UTC)
-
-            # Save changes
             marker = self._mark_vector_sync_pending(agent)
-            await agent.save(session=session)
-
-            logger.info(f"Successfully synced agent {agent.card.name} from well-known: {len(changes)} changes")
-
-            # Well-known re-sync is not in a route transaction, so schedule from here.
-            self.schedule_vector_sync(VectorSyncPlan(doc=agent, marker=marker, full_resync=True))
-
-            return {
-                "message": "Well-known configuration synced successfully",
-                "sync_status": "success",
-                "synced_at": agent.wellKnown.lastSyncAt,
-                "version": updated_card.version,
-                "changes": changes if changes else ["No changes detected"],
-                "agent": agent,  # Include updated agent to avoid redundant DB query
-            }
-
-        except A2AAgentCardTransportException as e:
-            # Update sync error status
-            if agent and agent.wellKnown:
-                agent.wellKnown.lastSyncStatus = "failed"
-                agent.wellKnown.syncError = f"HTTP error: {str(e)}"
-                await agent.save(session=session)
-
-            logger.error(f"HTTP error syncing agent {agent_id}: {e}", exc_info=True)
-            raise
-
-        except (A2AAgentCardNotFoundException, A2AAgentCardUpstreamException, A2AAgentCardParseException) as e:
-            if agent and agent.wellKnown:
-                agent.wellKnown.lastSyncStatus = "failed"
-                agent.wellKnown.syncError = str(e)
-                await agent.save(session=session)
-
-            logger.error(f"Error syncing agent {agent_id}: {e}", exc_info=True)
-            raise
-
-        except (ValueError, FederatedResourceReadOnlyException):
+            if not await guarded_set(
+                agent, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS, session=session
+            ):
+                raise ConcurrentModificationException(
+                    "This agent was modified or deleted while its card was being refreshed; reload and retry"
+                )
+        except (ValueError, FederatedResourceReadOnlyException, ConcurrentModificationException):
             raise
         except Exception as e:
-            # Update sync error status
-            if agent and agent.wellKnown:
-                agent.wellKnown.lastSyncStatus = "failed"
-                agent.wellKnown.syncError = str(e)
-                await agent.save(session=session)
-
-            logger.error(f"Error syncing agent {agent_id}: {e}", exc_info=True)
+            message = f"HTTP error: {e}" if isinstance(e, A2AAgentCardTransportException) else str(e)
+            await self._record_wellknown_failure(agent, original_card, snapshot, message, session)
+            logger.exception("Error syncing agent %s from well-known", agent_id)
             raise
+
+        logger.info("Successfully synced agent %s from well-known: %d changes", agent.card.name, len(changes))
+        self.schedule_vector_sync(VectorSyncPlan(doc=agent, marker=marker, full_resync=True))
+        return {
+            "message": "Well-known configuration synced successfully",
+            "sync_status": "success",
+            "synced_at": agent.wellKnown.lastSyncAt,
+            "version": updated_card.version,
+            "changes": changes if changes else ["No changes detected"],
+            "agent": agent,
+        }
+
+    @staticmethod
+    async def _record_wellknown_failure(
+        agent: A2AAgent, original_card: AgentCard, snapshot: datetime, message: str, session: AsyncClientSession | None
+    ) -> None:
+        if agent.wellKnown is None:
+            return
+        try:
+            # Explicit writes include fields changed by update hooks. Prime the hash from the stored card
+            # so recording an error never writes a replacement card's hash or repairs a legacy hash.
+            agent.card = original_card
+            agent.refresh_content_hash()
+            agent.wellKnown.lastSyncStatus = "failed"
+            agent.wellKnown.syncError = message
+            if not await guarded_set(
+                agent,
+                expected={"updatedAt": snapshot},
+                fields={"wellKnown.lastSyncStatus", "wellKnown.syncError", "updatedAt"},
+                session=session,
+            ):
+                logger.info(
+                    "Agent %s changed or was deleted during well-known sync; not recording the sync error", agent.id
+                )
+        except Exception:
+            logger.exception("Could not record the well-known sync error for agent %s", agent.id)

@@ -36,6 +36,7 @@ from registry_pkgs.core.exceptions import (
     A2AAgentCardParseException,
     A2AAgentCardTransportException,
     A2AAgentCardUpstreamException,
+    ConcurrentModificationException,
     EmbeddingReindexInProgressException,
     FederatedResourceReadOnlyException,
 )
@@ -46,8 +47,10 @@ from registry_pkgs.models.enums import RoleBits
 from ....schemas.acl_schema import ResourcePermissions
 from ....schemas.errors import (
     ErrorCode,
+    concurrent_modification_error,
     create_error_detail,
     federated_resource_read_only_error,
+    is_transient_transaction_error,
     reindex_in_progress_error,
 )
 from ....services.a2a_agent_service import A2AAgentService
@@ -56,6 +59,8 @@ from ....services.access_control_service import ACLService
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_TRANSACTION_CONFLICT_MESSAGE = "The agent was modified concurrently; reload and retry"
 
 
 def check_admin_permission(user_context: dict) -> bool:
@@ -418,6 +423,8 @@ async def update_agent(
         raise agent_card_http_error(e) from e
     except FederatedResourceReadOnlyException as exc:
         raise federated_resource_read_only_error(exc) from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -444,11 +451,13 @@ async def update_agent(
         logger.exception("HTTPException in update_agent")
         raise
     except Exception as e:
+        if is_transient_transaction_error(e):
+            raise concurrent_modification_error(ConcurrentModificationException(_TRANSACTION_CONFLICT_MESSAGE)) from e
         logger.error(f"Error updating agent {agent_id}: {e}", exc_info=True)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while updating agent"),
-        )
+        ) from e
 
 
 @router.delete(
@@ -518,11 +527,13 @@ async def delete_agent(
         logger.exception("HTTPException in delete_agent")
         raise
     except Exception as e:
+        if is_transient_transaction_error(e):
+            raise concurrent_modification_error(ConcurrentModificationException(_TRANSACTION_CONFLICT_MESSAGE)) from e
         logger.error(f"Error deleting agent {agent_id}: {e}", exc_info=True)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while deleting agent"),
-        )
+        ) from e
 
 
 @router.post(
@@ -559,6 +570,8 @@ async def toggle_agent(
 
     except EmbeddingReindexInProgressException as exc:
         raise reindex_in_progress_error() from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -681,6 +694,8 @@ async def refresh_agent_capabilities(
         raise agent_card_http_error(e) from e
     except FederatedResourceReadOnlyException as exc:
         raise federated_resource_read_only_error(exc) from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -757,6 +772,8 @@ async def sync_wellknown(
         raise agent_card_http_error(e) from e
     except FederatedResourceReadOnlyException as exc:
         raise federated_resource_read_only_error(exc) from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except ValueError as e:
         error_msg = str(e)
 
@@ -778,6 +795,8 @@ async def sync_wellknown(
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail=create_error_detail(ErrorCode.EXTERNAL_SERVICE_ERROR, error_msg),
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error syncing well-known for agent {agent_id}: {e}", exc_info=True)
         raise HTTPException(

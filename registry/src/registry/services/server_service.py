@@ -49,6 +49,7 @@ from registry_pkgs.vector.repositories.mcp_server_repository import MCPServerRep
 
 from ..constants import (
     REGISTRATION_CAPABILITIES_SKIPPED_FALLBACK,
+    SYNC_MARKER_FIELDS,
     VECTOR_DELETE_SKIPPED_FALLBACK,
     VECTOR_SYNC_SKIPPED_FALLBACK,
 )
@@ -69,10 +70,6 @@ from .embedding_maintenance_watcher import EmbeddingMaintenanceWatcher, raise_if
 from .vector_sync_helpers import VectorSyncBusyError, VectorSyncPlan, sync_pending_vectors
 
 logger = logging.getLogger(__name__)
-
-# Written whole with every fresh marker: the vector-sync reconciler increments vectorSyncAttempts without
-# advancing updatedAt, so a diff against the loaded state could leave the old backoff on the new marker.
-_SYNC_MARKER_FIELDS = ("vectorSyncPendingAt", "vectorSyncAttempts")
 
 
 def _extract_config_field(server: ExtendedMCPServer, field: str, default: Any = None) -> Any:
@@ -695,7 +692,7 @@ class ServerServiceV1:
             old_hash = server.vectorContentHash
             had_pending_sync = server.vectorSyncPendingAt is not None
             marker = self._mark_vector_sync_pending(server) if listings else None
-            force_fields = _SYNC_MARKER_FIELDS if marker is not None else ()
+            force_fields = SYNC_MARKER_FIELDS if marker is not None else ()
             if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=force_fields):
                 logger.info("Server %s changed or was deleted during registration capability discovery", server_id)
                 return
@@ -863,7 +860,7 @@ class ServerServiceV1:
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
         if not await guarded_set(
-            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS, session=session
+            server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS, session=session
         ):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted during update; reload and retry"
@@ -967,7 +964,7 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted during toggle; reload and retry"
             )
@@ -1042,7 +1039,7 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         server.registryDisabledTools = sorted(new_disabled)
         marker = self._mark_vector_sync_pending(server)
-        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted while updating its disabled tools; reload and retry"
             )
@@ -1322,7 +1319,7 @@ class ServerServiceV1:
         old_hash = server.vectorContentHash
         had_pending_sync = server.vectorSyncPendingAt is not None
         marker = self._mark_vector_sync_pending(server)
-        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS):
+        if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS):
             raise ConcurrentModificationException(
                 "This MCP server was modified or deleted during refresh; reload and retry"
             )

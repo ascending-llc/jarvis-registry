@@ -13,11 +13,12 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 import pytest
 from beanie import PydanticObjectId
 
+from registry.constants import SYNC_MARKER_FIELDS
 from registry.core.mcp_client import MCPServerData
 from registry.schemas.server_api_schemas import ServerCreateRequest, ServerUpdateRequest
 from registry.services.background_task_tracker import BackgroundTaskTracker
 from registry.services.background_task_tracker import TrackerShutdownError as _TrackerShutdownError
-from registry.services.server_service import _SYNC_MARKER_FIELDS, ServerServiceV1
+from registry.services.server_service import ServerServiceV1
 from registry.utils.crypto_utils import encrypt_auth_fields
 from registry_pkgs.core.exceptions import ConcurrentModificationException, EmbeddingReindexInProgressException
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -142,7 +143,7 @@ class TestFetchRegistrationCapabilities:
             user_id="user-1",
         )
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS
         )
         expected_config = {
             **original_config,
@@ -219,7 +220,7 @@ class TestFetchRegistrationCapabilities:
             await service.fetch_registration_capabilities(server.id, "user-1")
 
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS
         )
         schedule.assert_not_called()
 
@@ -243,7 +244,7 @@ class TestFetchRegistrationCapabilities:
             await service.fetch_registration_capabilities(server.id, "user-1")
 
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
         assert "requiresInit" not in server.config
 
@@ -288,7 +289,7 @@ class TestFetchRegistrationCapabilities:
         assert all(isinstance(value, str) for value in headers.values())
         assert set(headers).isdisjoint({"tags", "type", "apiKey", "headers"})
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
         assert json.loads(server.config["capabilities"]) == result.capabilities
         assert server.config["resources"] == result.resources
@@ -515,7 +516,7 @@ class TestRefreshServerCapabilities:
                     guarded_write.assert_awaited_once_with(
                         mock_server,
                         expected={"updatedAt": mock_server.updatedAt},
-                        force_fields=_SYNC_MARKER_FIELDS,
+                        force_fields=SYNC_MARKER_FIELDS,
                     )
 
     @pytest.mark.parametrize("guard_hits", [True, False])
@@ -606,7 +607,7 @@ class TestRefreshServerCapabilities:
         assert result["status"] == "success"
         assert mock_server.config["requiresInit"] is requires_init
         guarded_write.assert_awaited_once_with(
-            mock_server, expected={"updatedAt": mock_server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            mock_server, expected={"updatedAt": mock_server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
 
     async def test_successful_capture_loses_guard_without_recording_error(
@@ -625,7 +626,7 @@ class TestRefreshServerCapabilities:
             await server_service.refresh_server_capabilities("srv-1", user_id="user-1")
 
         guarded_write.assert_awaited_once_with(
-            mock_server, expected={"updatedAt": snapshot}, force_fields=_SYNC_MARKER_FIELDS
+            mock_server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS
         )
         assert mock_server.lastError is None
         assert mock_server.errorMessage is None
@@ -1242,7 +1243,7 @@ class TestUpdateDisabledTools:
 
         assert result.registryDisabledTools == ["read_file"]  # ghost_tool dropped, sorted
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
         # Only the real newly-disabled tool is scheduled for the Weaviate push; the marker is set first.
         mock_schedule.assert_called_once_with(ANY, {"read_file"}, set())
@@ -1321,7 +1322,7 @@ class TestUpdateDisabledTools:
             await service.update_disabled_tools("srv-1", ["read_file"])
 
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
         schedule.assert_not_called()
 
@@ -1650,7 +1651,7 @@ async def test_toggle_enable_marks_pending_and_forces_full_resync(federation_id,
         await service.toggle_server_status(server_id="srv-1", enabled=True, user_id="u")
 
     guarded_write.assert_awaited_once_with(
-        server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
     )
     fetch.assert_awaited_once_with(
         server, include_capabilities=False, include_resources=True, include_prompts=True, user_id="u"
@@ -1680,7 +1681,7 @@ async def test_toggle_guard_miss_skips_vector_sync(enabled: bool, guarded_write:
         await service.toggle_server_status(str(server.id), enabled, "user-1")
 
     guarded_write.assert_awaited_once_with(
-        server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+        server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
     )
     assert fetch.await_count == int(enabled)
     schedule.assert_not_called()
@@ -1963,7 +1964,7 @@ class TestRetrieveFromServerCapture:
             await service.toggle_server_status(str(server.id), enabled=True, user_id="user-1")
 
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
 
         assert server.config["resources"] == [{"uri": "a://old"}]
@@ -1989,7 +1990,7 @@ class TestRetrieveFromServerCapture:
             await service.toggle_server_status(str(server.id), enabled=True, user_id="user-1")
 
         guarded_write.assert_awaited_once_with(
-            server, expected={"updatedAt": server.updatedAt}, force_fields=_SYNC_MARKER_FIELDS
+            server, expected={"updatedAt": server.updatedAt}, force_fields=SYNC_MARKER_FIELDS
         )
 
         assert server.config["toolFunctions"] == {}
