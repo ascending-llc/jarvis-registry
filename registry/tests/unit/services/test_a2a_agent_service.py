@@ -13,11 +13,25 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from registry.schemas.a2a_agent_api_schemas import AgentCreateRequest, AgentUpdateRequest
 from registry.services.a2a_agent_service import A2AAgentService, _normalize_config_url
 from registry.services.background_task_tracker import TrackerShutdownError
-from registry_pkgs.core.exceptions import A2AAgentCardNotFoundException, EmbeddingReindexInProgressException
-from registry_pkgs.models.a2a_agent import A2AAgent, AgentConfig, NoSupportedTransportError
+from registry_pkgs.core.exceptions import (
+    A2AAgentCardNotFoundException,
+    A2AAgentCardTransportException,
+    ConcurrentModificationException,
+    EmbeddingReindexInProgressException,
+)
+from registry_pkgs.models.a2a_agent import A2AAgent, AgentConfig, NoSupportedTransportError, WellKnownConfig
 from registry_pkgs.testing.federation_metadata import make_agentcore_a2a_metadata
 
 _SENTINEL_SESSION = object()
+_LOADED_AT = datetime(2025, 1, 1, tzinfo=UTC)
+_MARKER_FIELDS = {"vectorSyncPendingAt", "vectorSyncAttempts"}
+
+
+@pytest.fixture
+def guarded_write(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    write = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.a2a_agent_service.guarded_set", write)
+    return write
 
 
 class _AsyncCM:
@@ -245,10 +259,10 @@ async def test_create_agent_passes_session_to_insert():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_passes_session_to_save():
+async def test_update_agent_guards_loaded_timestamp_and_passes_session(guarded_write: AsyncMock):
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock()
+    fake_agent.updatedAt = _LOADED_AT
     fake_agent.config = SimpleNamespace(title="old", url="https://agent.example.com")
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorContentHash = "hash"
@@ -262,15 +276,17 @@ async def test_update_agent_passes_session_to_save():
 
         await service.update_agent(agent_id=str(PydanticObjectId()), data=data, session=_SENTINEL_SESSION)
 
-    fake_agent.save.assert_awaited_once()
-    assert fake_agent.save.await_args.kwargs["session"] is _SENTINEL_SESSION
+    guarded_write.assert_awaited_once()
+    assert guarded_write.await_args.args == (fake_agent,)
+    assert guarded_write.await_args.kwargs["expected"] == {"updatedAt": _LOADED_AT}
+    assert set(guarded_write.await_args.kwargs["force_fields"]) == _MARKER_FIELDS
+    assert guarded_write.await_args.kwargs["session"] is _SENTINEL_SESSION
 
 
 @pytest.mark.asyncio
-async def test_update_agent_uses_card_url_fallback_to_skip_unchanged_url_fetch():
+async def test_update_agent_uses_card_url_fallback_to_skip_unchanged_url_fetch(guarded_write: AsyncMock):
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="Old Title", description="desc", url=None, type="jsonrpc")
     fake_agent.card = SimpleNamespace(
         name="Test Agent",
@@ -292,7 +308,7 @@ async def test_update_agent_uses_card_url_fallback_to_skip_unchanged_url_fetch()
         await service.update_agent(agent_id=str(PydanticObjectId()), data=data)
 
     fetch.assert_not_awaited()
-    fake_agent.save.assert_awaited_once()
+    guarded_write.assert_awaited_once()
     assert fake_agent.config.title == "New Title"
     # config.url must stay None: it is intentionally unset for AgentCore-federated agents
     # (card.url is kept fresh by federation resync), so a no-op edit must not backfill it.
@@ -300,10 +316,9 @@ async def test_update_agent_uses_card_url_fallback_to_skip_unchanged_url_fetch()
 
 
 @pytest.mark.asyncio
-async def test_update_agent_normalizes_existing_config_url_when_unchanged():
+async def test_update_agent_normalizes_existing_config_url_when_unchanged(guarded_write: AsyncMock):
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(
         title="Old Title", description="desc", url="https://agent.example.com/", type="jsonrpc"
     )
@@ -332,7 +347,7 @@ async def test_update_agent_normalizes_existing_config_url_when_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_refetches_changed_card_url():
+async def test_update_agent_refetches_changed_card_url(guarded_write: AsyncMock):
     service = _service()
     old_card = SimpleNamespace(
         name="Test Agent",
@@ -346,7 +361,6 @@ async def test_update_agent_refetches_changed_card_url():
         version="2.0.0",
     )
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="Old Title", description="old desc", url=None, type="jsonrpc")
     fake_agent.card = old_card
     fake_agent.wellKnown = SimpleNamespace(
@@ -358,7 +372,14 @@ async def test_update_agent_refetches_changed_card_url():
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorContentHash = "hash"
 
-    fetch = AsyncMock(return_value=updated_card)
+    fake_agent.updatedAt = _LOADED_AT
+
+    async def fetch_card(url: str) -> SimpleNamespace:
+        # Distinguish the timestamp captured at load from one read after network work.
+        fake_agent.updatedAt = datetime.now(UTC)
+        return updated_card
+
+    fetch = AsyncMock(side_effect=fetch_card)
 
     with (
         patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
@@ -371,7 +392,8 @@ async def test_update_agent_refetches_changed_card_url():
     fetch.assert_awaited_once_with("https://new-agent.example.com")
     assert fake_agent.card is updated_card
     assert fake_agent.config.url == "https://new-agent.example.com"
-    fake_agent.save.assert_awaited_once()
+    guarded_write.assert_awaited_once()
+    assert guarded_write.await_args.kwargs["expected"] == {"updatedAt": _LOADED_AT}
 
 
 @pytest.mark.asyncio
@@ -474,10 +496,10 @@ async def test_schedule_vector_delete_returns_when_tracker_refuses(caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("federation_id", [None, PydanticObjectId()], ids=["native", "federated"])
-async def test_toggle_agent_status_passes_session_to_save(federation_id):
+async def test_toggle_agent_status_guards_loaded_timestamp_and_passes_session(federation_id, guarded_write: AsyncMock):
     service = _service()
     fake_agent = MagicMock(federationRefId=federation_id, federationMetadata=None)
-    fake_agent.save = AsyncMock()
+    fake_agent.updatedAt = _LOADED_AT
     fake_agent.card = SimpleNamespace(name="Test Agent")
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorContentHash = "hash"
@@ -489,9 +511,12 @@ async def test_toggle_agent_status_passes_session_to_save(federation_id):
 
         await service.toggle_agent_status(agent_id=str(PydanticObjectId()), enabled=True, session=_SENTINEL_SESSION)
 
-    fake_agent.save.assert_awaited_once()
-    assert fake_agent.save.await_args.kwargs["session"] is _SENTINEL_SESSION
-    assert fake_agent.vectorSyncPendingAt is not None  # toggle marks pending in the same save
+    guarded_write.assert_awaited_once()
+    assert guarded_write.await_args.args == (fake_agent,)
+    assert guarded_write.await_args.kwargs["expected"] == {"updatedAt": _LOADED_AT}
+    assert set(guarded_write.await_args.kwargs["force_fields"]) == _MARKER_FIELDS
+    assert guarded_write.await_args.kwargs["session"] is _SENTINEL_SESSION
+    assert fake_agent.vectorSyncPendingAt is not None  # toggle marks pending in the same write
 
 
 def _create_request() -> AgentCreateRequest:
@@ -555,10 +580,10 @@ async def test_create_agent_maps_duplicate_key_to_path_conflict():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_propagates_database_error():
+async def test_update_agent_propagates_database_error(guarded_write: AsyncMock):
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock(side_effect=PyMongoError("connection reset"))
+    guarded_write.side_effect = PyMongoError("connection reset")
     fake_agent.config = SimpleNamespace(title="old", url="https://agent.example.com")
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorContentHash = "hash"
@@ -585,10 +610,10 @@ async def test_delete_agent_propagates_database_error():
 
 
 @pytest.mark.asyncio
-async def test_toggle_agent_status_propagates_database_error():
+async def test_toggle_agent_status_propagates_database_error(guarded_write: AsyncMock):
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock(side_effect=PyMongoError("connection reset"))
+    guarded_write.side_effect = PyMongoError("connection reset")
     fake_agent.card = SimpleNamespace(name="Test Agent")
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorContentHash = "hash"
@@ -601,13 +626,13 @@ async def test_toggle_agent_status_propagates_database_error():
 
 
 @pytest.mark.asyncio
-async def test_sync_wellknown_passes_session_to_save():
+async def test_sync_wellknown_guards_loaded_timestamp_and_passes_session(guarded_write: AsyncMock):
     service = _service()
     old_card = SimpleNamespace(version="1.0.0", description="old", skills=[], capabilities={}, name="Test Agent")
     updated_card = SimpleNamespace(version="2.0.0", description="new", skills=[], capabilities={}, name="Test Agent")
 
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock()
+    fake_agent.updatedAt = _LOADED_AT
     fake_agent.card = old_card
     fake_agent.config = SimpleNamespace(url="https://agent.example.com")
     fake_agent.wellKnown = SimpleNamespace(
@@ -618,16 +643,92 @@ async def test_sync_wellknown_passes_session_to_save():
         syncError=None,
     )
 
+    async def resolve_card(**_: object) -> SimpleNamespace:
+        fake_agent.updatedAt = datetime.now(UTC)
+        return updated_card
+
     with (
         patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
-        patch.object(service, "_resolve_agent_card_with_fallback", AsyncMock(return_value=updated_card)),
+        patch.object(service, "_resolve_agent_card_with_fallback", side_effect=resolve_card),
     ):
         MockAgent.get = AsyncMock(return_value=fake_agent)
 
         await service.sync_wellknown(agent_id=str(PydanticObjectId()), session=_SENTINEL_SESSION)
 
-    fake_agent.save.assert_awaited_once()
-    assert fake_agent.save.await_args.kwargs["session"] is _SENTINEL_SESSION
+    guarded_write.assert_awaited_once()
+    assert guarded_write.await_args.args == (fake_agent,)
+    assert guarded_write.await_args.kwargs["expected"] == {"updatedAt": _LOADED_AT}
+    assert set(guarded_write.await_args.kwargs["force_fields"]) == _MARKER_FIELDS
+    assert guarded_write.await_args.kwargs["session"] is _SENTINEL_SESSION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["update", "toggle", "refresh"])
+async def test_agent_write_conflict_propagates_without_retry_or_vector_sync(
+    operation: str, guarded_write: AsyncMock
+) -> None:
+    service = _service()
+    agent = _managed_card_agent(config=AgentConfig(title="Weather", type="jsonrpc", url="https://agent.example.com"))
+    agent.wellKnown = WellKnownConfig(enabled=True)
+    snapshot = agent.updatedAt
+    guarded_write.return_value = False
+
+    with (
+        patch.object(A2AAgent, "get", AsyncMock(return_value=agent)),
+        patch.object(service, "_resolve_agent_card_with_fallback", AsyncMock(return_value=agent.card)),
+        patch.object(service, "schedule_vector_sync") as schedule,
+        pytest.raises(ConcurrentModificationException),
+    ):
+        if operation == "update":
+            await service.update_agent(str(agent.id), AgentUpdateRequest(title="Changed"))
+        elif operation == "toggle":
+            await service.toggle_agent_status(str(agent.id), enabled=False)
+        else:
+            await service.refresh_agent_capabilities(str(agent.id))
+
+    guarded_write.assert_awaited_once()
+    assert guarded_write.await_args.kwargs["expected"] == {"updatedAt": snapshot}
+    assert "fields" not in guarded_write.await_args.kwargs
+    schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("card_error", "status_write", "expected_message"),
+    [
+        (A2AAgentCardTransportException("timeout"), False, "HTTP error: timeout"),
+        (A2AAgentCardNotFoundException("missing"), PyMongoError("unavailable"), "missing"),
+        (RuntimeError("invalid response"), True, "invalid response"),
+    ],
+    ids=["guard-miss", "database-error", "status-written"],
+)
+async def test_sync_wellknown_records_only_failure_status_and_preserves_original_error(
+    card_error: Exception, status_write: bool | Exception, expected_message: str, guarded_write: AsyncMock
+) -> None:
+    service = _service()
+    agent = _managed_card_agent(config=AgentConfig(title="Weather", type="jsonrpc", url="https://agent.example.com"))
+    agent.wellKnown = WellKnownConfig(enabled=True, lastSyncStatus="success")
+    snapshot = agent.updatedAt
+    guarded_write.side_effect = [status_write]
+
+    with (
+        patch.object(A2AAgent, "get", AsyncMock(return_value=agent)),
+        patch.object(service, "_resolve_agent_card_with_fallback", side_effect=card_error),
+        patch.object(service, "schedule_vector_sync") as schedule,
+        pytest.raises(type(card_error)) as raised,
+    ):
+        await service.sync_wellknown(str(agent.id), session=_SENTINEL_SESSION)
+
+    assert raised.value is card_error
+    guarded_write.assert_awaited_once_with(
+        agent,
+        expected={"updatedAt": snapshot},
+        fields={"wellKnown.lastSyncStatus", "wellKnown.syncError", "updatedAt"},
+        session=_SENTINEL_SESSION,
+    )
+    assert agent.wellKnown.lastSyncStatus == "failed"
+    assert agent.wellKnown.syncError == expected_message
+    schedule.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -799,14 +900,13 @@ async def test_create_agent_marks_pending_and_returns_full_resync_plan():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_marks_pending_and_returns_plan():
+async def test_update_agent_marks_pending_and_returns_plan(guarded_write: AsyncMock):
     """update stamps the marker; unchanged content -> metadata-only (full_resync False)."""
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
-    fake_agent.save = AsyncMock()
     fake_agent.config = SimpleNamespace(title="old", url="https://agent.example.com")
     fake_agent.vectorSyncPendingAt = None
-    fake_agent.vectorContentHash = "hash"  # save is mocked, so the hash hook never changes it
+    fake_agent.vectorContentHash = "hash"  # the mocked write leaves the hash unchanged
 
     with patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent:
         MockAgent.get = AsyncMock(return_value=fake_agent)
@@ -820,26 +920,26 @@ async def test_update_agent_marks_pending_and_returns_plan():
     assert plan.marker == fake_agent.vectorSyncPendingAt
 
 
-def _record_marker_at_save(doc) -> list[tuple]:
-    """Make ``doc.save`` record the marker fields as they are at save time (i.e. what commits)."""
-    saved: list[tuple] = []
+@pytest.fixture
+def marker_writes(guarded_write: AsyncMock) -> list[tuple[datetime, int]]:
+    writes = []
 
-    async def save(*args, **kwargs):
-        saved.append((doc.vectorSyncPendingAt, doc.vectorSyncAttempts))
+    async def record(doc: A2AAgent, **_: object) -> bool:
+        writes.append((doc.vectorSyncPendingAt, doc.vectorSyncAttempts))
+        return True
 
-    doc.save = AsyncMock(side_effect=save)
-    return saved
+    guarded_write.side_effect = record
+    return writes
 
 
 @pytest.mark.asyncio
-async def test_toggle_agent_persists_marker_in_same_save_and_resets_attempts():
+async def test_toggle_agent_persists_marker_in_same_write_and_resets_attempts(marker_writes):
     service = _service()
     fake_agent = MagicMock(federationRefId=None, federationMetadata=None)
     fake_agent.card = SimpleNamespace(name="Test Agent")
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorSyncAttempts = 5
     fake_agent.vectorContentHash = "hash"
-    saved = _record_marker_at_save(fake_agent)
 
     with (
         patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
@@ -849,12 +949,12 @@ async def test_toggle_agent_persists_marker_in_same_save_and_resets_attempts():
         await service.toggle_agent_status(agent_id=str(PydanticObjectId()), enabled=False)
 
     plan = schedule.call_args.args[0]
-    assert saved == [(plan.marker, 0)]
+    assert marker_writes == [(plan.marker, 0)]
     assert plan.full_resync is False  # disabling with unchanged content patches metadata only
 
 
 @pytest.mark.asyncio
-async def test_sync_wellknown_persists_marker_in_same_save_and_schedules_full_resync():
+async def test_sync_wellknown_persists_marker_in_same_write_and_schedules_full_resync(marker_writes):
     service = _service()
     old_card = SimpleNamespace(version="1.0.0", description="old", skills=[], capabilities={}, name="Test Agent")
     updated_card = SimpleNamespace(version="2.0.0", description="new", skills=[], capabilities={}, name="Test Agent")
@@ -866,7 +966,6 @@ async def test_sync_wellknown_persists_marker_in_same_save_and_schedules_full_re
     )
     fake_agent.vectorSyncPendingAt = None
     fake_agent.vectorSyncAttempts = 5
-    saved = _record_marker_at_save(fake_agent)
 
     with (
         patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
@@ -877,5 +976,5 @@ async def test_sync_wellknown_persists_marker_in_same_save_and_schedules_full_re
         await service.sync_wellknown(agent_id=str(PydanticObjectId()))
 
     plan = schedule.call_args.args[0]
-    assert saved == [(plan.marker, 0)]
+    assert marker_writes == [(plan.marker, 0)]
     assert plan.full_resync is True

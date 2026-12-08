@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5,7 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from beanie import PydanticObjectId
 from fastapi import HTTPException
-from pymongo.errors import PyMongoError
+from fastapi.testclient import TestClient
+from pymongo.errors import OperationFailure, PyMongoError
 
 from registry.api.v1.a2a.agent_routes import (
     create_agent,
@@ -29,6 +31,7 @@ from registry_pkgs.core.exceptions import (
     A2AAgentCardParseException,
     A2AAgentCardTransportException,
     A2AAgentCardUpstreamException,
+    ConcurrentModificationException,
     EmbeddingReindexInProgressException,
 )
 from registry_pkgs.models import PrincipalType, ResourceType
@@ -553,39 +556,25 @@ async def test_refresh_agent_capabilities_invalid_request():
 
 
 @pytest.mark.asyncio
-async def test_refresh_agent_capabilities_permission_denied():
-    """Test that the refresh endpoint requires EDIT permission."""
-    from fastapi import HTTPException
-
-    from registry.api.v1.a2a.agent_routes import refresh_agent_capabilities
-    from registry.schemas.errors import ErrorCode, create_error_detail
-
-    agent_id = str(PydanticObjectId())
-    user_context = {"user_id": str(PydanticObjectId())}
-
-    mock_acl_service = MagicMock()
-    # Simulate permission denied using standard error format
-    mock_acl_service.check_user_permission = AsyncMock(
-        side_effect=HTTPException(
-            status_code=403, detail=create_error_detail(ErrorCode.INSUFFICIENT_PERMISSIONS, "Forbidden")
-        )
-    )
-
-    mock_a2a_agent_service = MagicMock()
+@pytest.mark.parametrize("route", [refresh_agent_capabilities, sync_wellknown])
+async def test_agent_card_refresh_preserves_permission_denied(
+    route: Callable[..., Awaitable[object]], sample_user_context: dict
+) -> None:
+    denied = HTTPException(status_code=403, detail="Forbidden")
+    acl = AsyncMock()
+    acl.check_user_permission.side_effect = denied
+    service = MagicMock(spec=A2AAgentService)
 
     with pytest.raises(HTTPException) as exc_info:
-        await refresh_agent_capabilities(
-            agent_id=agent_id,
-            user_context=user_context,
-            acl_service=mock_acl_service,
-            a2a_agent_service=mock_a2a_agent_service,
+        await route(
+            agent_id=str(PydanticObjectId()),
+            user_context=sample_user_context,
+            acl_service=acl,
+            a2a_agent_service=service,
         )
 
-    # Verify 403 is propagated (HTTPException is re-raised as-is by the route handler)
-    assert exc_info.value.status_code == 403
-
-    # Verify service was never called (permission check failed first)
-    mock_a2a_agent_service.refresh_agent_capabilities.assert_not_called()
+    assert exc_info.value is denied
+    assert not service.mock_calls
 
 
 @pytest.mark.asyncio
@@ -779,33 +768,6 @@ async def test_delete_agent_route_schedules_vector_delete_after_commit(sample_us
     a2a_agent_service.schedule_vector_delete.assert_called_once_with(agent_id, "Agent X")
 
 
-@pytest.mark.asyncio
-async def test_delete_agent_route_does_not_schedule_when_commit_fails(sample_user_context):
-    """The block succeeds but the commit raises: the delete rolled back, so vectors stay in place."""
-    a2a_agent_service = MagicMock()
-    a2a_agent_service.delete_agent = AsyncMock(return_value="Agent X")
-    acl_service = MagicMock()
-    acl_service.check_user_permission = AsyncMock(return_value=MagicMock())
-    acl_service.delete_acl_entries_for_resource = AsyncMock(return_value=1)
-
-    ctx = _RecordingTxnCtx(commit_error=RuntimeError("commit failed"))
-    fake_client = _FakeTxnClient(_FakeTxnSession(ctx))
-
-    with patch("registry.api.v1.a2a.agent_routes.MongoDB.get_client", return_value=fake_client):
-        with pytest.raises(HTTPException) as exc_info:
-            await delete_agent(
-                agent_id=str(PydanticObjectId()),
-                user_context=sample_user_context,
-                acl_service=acl_service,
-                a2a_agent_service=a2a_agent_service,
-            )
-
-    assert exc_info.value.status_code == 500
-    # The commit was attempted (the block exited cleanly) and failed.
-    assert ctx.exit_exc_type is None
-    a2a_agent_service.schedule_vector_delete.assert_not_called()
-
-
 def test_convert_to_list_item_uses_config_enabled_without_status():
     agent = _build_agent()
     agent.config.enabled = False
@@ -907,14 +869,6 @@ async def test_update_agent_returns_503_during_reindex(sample_user_context):
     assert exc.detail["error"] == "reindex_in_progress"
 
 
-class _FailingCommitTxnCtx(_RecordingTxnCtx):
-    """A transaction whose commit fails after the body completed (e.g. a write conflict)."""
-
-    async def __aexit__(self, exc_type, exc, tb):
-        await super().__aexit__(exc_type, exc, tb)
-        raise PyMongoError("commit failed")
-
-
 @pytest.mark.asyncio
 async def test_update_agent_route_schedules_vector_sync_after_commit(sample_user_context):
     """The route schedules the returned plan's vector sync only once the transaction block has exited."""
@@ -947,29 +901,62 @@ async def test_update_agent_route_schedules_vector_sync_after_commit(sample_user
     a2a_agent_service.schedule_vector_sync.assert_called_once_with(plan)
 
 
-@pytest.mark.asyncio
-async def test_update_agent_route_does_not_schedule_when_commit_fails(sample_user_context):
-    """A failed commit rolls the update back, so its vector sync must never be scheduled."""
-    acl_service = MagicMock()
-    acl_service.check_user_permission = AsyncMock(return_value=15)
-    a2a_agent_service = MagicMock()
-    a2a_agent_service.update_agent = AsyncMock(return_value=(_build_agent(), MagicMock()))
+@pytest.fixture
+def agent_write_client(test_client: TestClient, sample_user_context: dict) -> TestClient:
+    test_client.app.dependency_overrides[get_current_user] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.acl_service.check_user_permission = AsyncMock(return_value=15)
+    container.a2a_agent_service = MagicMock(spec=A2AAgentService)
+    return test_client
 
-    ctx = _FailingCommitTxnCtx()
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "body", "operation"),
+    [
+        ("PATCH", "", {"title": "New title"}, "update_agent"),
+        ("POST", "/toggle", {"enabled": True}, "toggle_agent_status"),
+        ("POST", "/refresh", None, "refresh_agent_capabilities"),
+        ("POST", "/wellknown", None, "sync_wellknown"),
+    ],
+)
+def test_agent_write_routes_return_concurrent_modification(
+    agent_write_client: TestClient, method: str, suffix: str, body: dict | None, operation: str
+) -> None:
+    service = agent_write_client.app.state.container.a2a_agent_service
+    conflict = ConcurrentModificationException("The agent changed during this operation")
+    getattr(service, operation).side_effect = conflict
+    client = _FakeTxnClient(_FakeTxnSession(_RecordingTxnCtx()))
+    with patch("registry.api.v1.a2a.agent_routes.MongoDB.get_client", return_value=client):
+        response = agent_write_client.request(method, f"/api/v1/agents/{PydanticObjectId()}{suffix}", json=body)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"error": "concurrent_modification", "message": str(conflict)}
+    service.schedule_vector_sync.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+@pytest.mark.parametrize("transient", [True, False], ids=["labelled", "unlabelled"])
+def test_agent_routes_map_commit_errors(agent_write_client: TestClient, method: str, transient: bool) -> None:
+    container = agent_write_client.app.state.container
+    service = container.a2a_agent_service
+    service.update_agent.return_value = _build_agent(), MagicMock()
+    service.delete_agent.return_value = "Agent X"
+    container.acl_service.delete_acl_entries_for_resource = AsyncMock(return_value=1)
+    error = OperationFailure(
+        "commit failed", code=112, details={"errorLabels": ["TransientTransactionError"] if transient else []}
+    )
+    ctx = _RecordingTxnCtx(commit_error=error)
     with patch(
         "registry.api.v1.a2a.agent_routes.MongoDB.get_client", return_value=_FakeTxnClient(_FakeTxnSession(ctx))
     ):
-        with pytest.raises(HTTPException):
-            await update_agent(
-                agent_id=str(PydanticObjectId()),
-                data=AgentUpdateRequest(),
-                user_context=sample_user_context,
-                acl_service=acl_service,
-                a2a_agent_service=a2a_agent_service,
-            )
+        body = {"title": "New title"} if method == "PATCH" else None
+        response = agent_write_client.request(method, f"/api/v1/agents/{PydanticObjectId()}", json=body)
 
-    a2a_agent_service.update_agent.assert_awaited_once()
-    a2a_agent_service.schedule_vector_sync.assert_not_called()
+    assert ctx.exit_exc_type is None
+    assert response.status_code == (409 if transient else 500)
+    assert response.json()["detail"]["error"] == ("concurrent_modification" if transient else "internal_error")
+    service.schedule_vector_sync.assert_not_called()
+    service.schedule_vector_delete.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -987,13 +974,13 @@ async def test_federation_managed_agent_actions_return_conflict(route, kwargs, h
     agent = _build_agent()
     agent.federationRefId = PydanticObjectId() if has_ref else None
     agent.federationMetadata = None if has_ref else make_azure_foundry_metadata()
-    agent.save = AsyncMock()
     agent.delete = AsyncMock()
     service = A2AAgentService()
     acl = AsyncMock()
     with (
         patch("registry.api.v1.a2a.agent_routes.MongoDB.get_client") as client,
         patch.object(A2AAgent, "get", AsyncMock(return_value=agent)),
+        patch("registry.services.a2a_agent_service.guarded_set") as write,
         patch.object(service, "_resolve_agent_card_with_fallback", AsyncMock()) as fetch,
     ):
         _agent_route_mongo(client)
@@ -1009,7 +996,7 @@ async def test_federation_managed_agent_actions_return_conflict(route, kwargs, h
     assert exc.value.status_code == 409
     assert exc.value.detail["error"] == "federated_resource_read_only"
     assert agent.wellKnown.lastSyncStatus is None
-    agent.save.assert_not_awaited()
+    write.assert_not_awaited()
     agent.delete.assert_not_awaited()
     fetch.assert_not_awaited()
     acl.delete_acl_entries_for_resource.assert_not_awaited()

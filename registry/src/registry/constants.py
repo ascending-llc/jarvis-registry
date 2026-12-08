@@ -101,6 +101,10 @@ GENERATED_TOKEN_NO_GRANTABLE_SCOPES_DETAIL = (
     "This token type only accepts: {allowed}."
 )
 
+# Written whole with every fresh marker: the vector-sync reconciler increments vectorSyncAttempts without
+# advancing updatedAt, so a diff against the loaded state could leave the old backoff on the new marker.
+SYNC_MARKER_FIELDS = ("vectorSyncPendingAt", "vectorSyncAttempts")
+
 # What repairs a post-commit task the background-task tracker refused at shutdown, logged so a skipped
 # write is traceable: the reconciler heals a sync's pending marker; the orphan sweep removes a skipped
 # delete's vectors; a refresh fetches a new server's skipped capabilities.

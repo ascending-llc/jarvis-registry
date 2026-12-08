@@ -11,7 +11,7 @@ from registry_pkgs.models.a2a_agent import A2AAgent
 
 @pytest.fixture
 def agent_document() -> SimpleNamespace:
-    agent = SimpleNamespace(
+    return SimpleNamespace(
         id=PydanticObjectId(),
         path="existing-agent",
         federationRefId=None,
@@ -24,8 +24,13 @@ def agent_document() -> SimpleNamespace:
         vectorSyncPendingAt=None,
         vectorSyncAttempts=0,
     )
-    agent.save = AsyncMock(return_value=None)
-    return agent
+
+
+@pytest.fixture
+def guarded_write(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    write = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.a2a_agent_service.guarded_set", write)
+    return write
 
 
 @pytest.mark.asyncio
@@ -119,7 +124,7 @@ async def test_create_agent_rejects_root_path_before_database_lookup(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_update_agent_normalizes_path_before_saving(monkeypatch, agent_document):
+async def test_update_agent_normalizes_path_before_saving(monkeypatch, agent_document, guarded_write):
     service = A2AAgentService()
     get_agent = AsyncMock(return_value=agent_document)
     find_one = AsyncMock(return_value=None)
@@ -135,11 +140,11 @@ async def test_update_agent_normalizes_path_before_saving(monkeypatch, agent_doc
         {"path": "team-a-crm-agent-v2", "_id": {"$ne": agent_document.id}},
         session=None,
     )
-    agent_document.save.assert_awaited_once()
+    guarded_write.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_update_agent_rejects_root_path_before_conflict_check(monkeypatch, agent_document):
+async def test_update_agent_rejects_root_path_before_conflict_check(monkeypatch, agent_document, guarded_write):
     service = A2AAgentService()
     get_agent = AsyncMock(return_value=agent_document)
     find_one = AsyncMock()
@@ -153,11 +158,11 @@ async def test_update_agent_rejects_root_path_before_conflict_check(monkeypatch,
         await service.update_agent(str(agent_document.id), request)
 
     find_one.assert_not_awaited()
-    agent_document.save.assert_not_awaited()
+    guarded_write.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_update_agent_duplicate_check_uses_normalized_path(monkeypatch, agent_document):
+async def test_update_agent_duplicate_check_uses_normalized_path(monkeypatch, agent_document, guarded_write):
     service = A2AAgentService()
     conflicting_agent = SimpleNamespace(id=PydanticObjectId())
 
@@ -169,4 +174,4 @@ async def test_update_agent_duplicate_check_uses_normalized_path(monkeypatch, ag
     with pytest.raises(ValueError, match="team-a-crm-agent-v2"):
         await service.update_agent(str(agent_document.id), request)
 
-    agent_document.save.assert_not_awaited()
+    guarded_write.assert_not_awaited()
