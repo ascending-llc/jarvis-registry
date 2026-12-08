@@ -55,7 +55,8 @@ Once AS-2062 to AS-2066 land:
 ## 5. Refresh endpoints
 
 When the upstream fetch succeeds but the resource changes before the result can be stored,
-`POST /servers/{server_id}/refresh` and `POST /agents/{agent_id}/refresh` return `409 concurrent_modification`.
+`POST /servers/{server_id}/refresh`, `POST /agents/{agent_id}/refresh` and `POST /agents/{agent_id}/wellknown`
+return `409 concurrent_modification`.
 The service discards the fetched result and leaves the resource's error status untouched. Reload and refresh again.
 
 When the upstream MCP fetch itself fails, the server refresh route returns `400 capabilities_refresh_failed`.
