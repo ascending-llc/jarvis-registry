@@ -6,6 +6,7 @@ format. These tests verify that both handlers reject non-ObjectId user_id values
 """
 
 import asyncio
+import gzip
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -2592,6 +2593,8 @@ async def test_mcp_post_proxy_forwards_only_allowlisted_headers(monkeypatch):
         (b"mcp-protocol-version", b"2025-06-18"),
         (b"mcp-session-id", b"sess-123"),
         (b"last-event-id", b"evt-42"),
+        # A2A-only: the MCP POST route parses the body before forwarding it.
+        (b"content-encoding", b"gzip"),
     ]
     headers, _ = await _run_proxy_and_capture(
         monkeypatch,
@@ -2608,6 +2611,7 @@ async def test_mcp_post_proxy_forwards_only_allowlisted_headers(monkeypatch):
     assert lowered["mcp-protocol-version"] == "2025-06-18"
     assert lowered["mcp-session-id"] == "sess-123"
     assert lowered["last-event-id"] == "evt-42"
+    assert "content-encoding" not in lowered
 
 
 async def test_mcp_get_proxy_forwards_only_allowlisted_headers(monkeypatch):
@@ -2761,6 +2765,7 @@ async def test_forward_a2a_plain_client_forwards_only_allowlisted_headers():
         "headers": [
             (b"accept", b"application/json"),
             (b"content-type", b"application/json"),
+            (b"content-encoding", b"gzip"),
             (b"a2a-version", b"1.0"),
             (b"a2a-extensions", b"ext-v1"),
             (b"x-a2a-extensions", b"ext-v03"),
@@ -2785,10 +2790,50 @@ async def test_forward_a2a_plain_client_forwards_only_allowlisted_headers():
 
     assert lowered["accept"] == "application/json"
     assert lowered["content-type"] == "application/json"
+    assert lowered["content-encoding"] == "gzip"
     assert lowered["a2a-version"] == "1.0"
     assert lowered["a2a-extensions"] == "ext-v1"
     assert lowered["x-a2a-extensions"] == "ext-v03"
     assert lowered["last-event-id"] == "evt-7"
+
+
+async def test_forward_a2a_relays_encoded_body_with_its_content_encoding():
+    payload = b'{"jsonrpc":"2.0","method":"message/send","id":1}'
+    encoded = gzip.compress(payload)
+    recorded: list[a2a_http.Request] = []
+
+    def handler(req: a2a_http.Request) -> a2a_http.Response:
+        recorded.append(req)
+        return a2a_http.Response(200, json={"ok": True})
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": encoded, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "path": "/proxy/a2a/test-agent",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-encoding", b"gzip"),
+        ],
+        "path_params": {"agent_path": "test-agent"},
+    }
+    async with a2a_http.AsyncClient(transport=a2a_http.MockTransport(handler)) as client:
+        resp = await proxy_routes._forward_a2a(
+            Request(scope, receive=receive),
+            "https://agent.example.com/a2a",
+            client,
+            "test-agent",
+        )
+
+    assert resp.status_code == 200
+    assert len(recorded) == 1
+    assert recorded[0].headers.get("content-encoding") == "gzip"
+    assert gzip.decompress(recorded[0].content) == payload
 
 
 async def test_forward_a2a_auth_client_sends_only_client_authorization():

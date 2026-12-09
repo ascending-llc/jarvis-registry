@@ -190,8 +190,19 @@ def _sanitize_hop_by_hop_headers(headers: httpx2.Headers | a2a_http.Headers) -> 
 _MCP_FORWARDED_REQUEST_HEADERS = frozenset(
     {"accept", "content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id"}
 )
+# `content-encoding` is A2A-only: `_forward_a2a` relays the request body byte-for-byte, so the
+# header describing those bytes must travel with them. The MCP POST route parses the body as
+# JSON before forwarding, so an encoded MCP body never reaches the downstream.
 _A2A_FORWARDED_REQUEST_HEADERS = frozenset(
-    {"accept", "content-type", "a2a-version", "a2a-extensions", "x-a2a-extensions", "last-event-id"}
+    {
+        "accept",
+        "content-type",
+        "content-encoding",
+        "a2a-version",
+        "a2a-extensions",
+        "x-a2a-extensions",
+        "last-event-id",
+    }
 )
 
 
