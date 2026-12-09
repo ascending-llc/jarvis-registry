@@ -187,6 +187,24 @@ def _sanitize_hop_by_hop_headers(headers: httpx2.Headers | a2a_http.Headers) -> 
     return {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
 
 
+_MCP_FORWARDED_REQUEST_HEADERS = frozenset(
+    {"accept", "content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id"}
+)
+_A2A_FORWARDED_REQUEST_HEADERS = frozenset(
+    {"accept", "content-type", "a2a-version", "a2a-extensions", "x-a2a-extensions", "last-event-id"}
+)
+
+
+def _forwardable_request_headers(request: Request, allowed: frozenset[str]) -> dict[str, str]:
+    """Return only allowlisted request headers, lower-cased and comma-joined on duplicates."""
+    forwarded: dict[str, str] = {}
+    for name in request.headers:
+        lower = name.lower()
+        if lower in allowed and lower not in forwarded:
+            forwarded[lower] = ", ".join(request.headers.getlist(lower))
+    return forwarded
+
+
 # Content-codings the MCP proxy client's automatic response decoding (`Response.aread`/`aiter_bytes`)
 # is actually able to reverse *in this process*. A2A responses are read by a different client
 # library (classic httpx via `registry_pkgs.core.a2a_http`) and are checked against that library's
@@ -405,7 +423,7 @@ async def _prepare_proxy_headers(
     Also replaces any client-supplied trace headers with our own freshly-injected trace context —
     on this external-facing path we never trust/parent on client-sent trace headers.
     """
-    headers = dict(request.headers)
+    headers = _forwardable_request_headers(request, _MCP_FORWARDED_REQUEST_HEADERS)
 
     # Add context headers for tracing/logging.
     context_headers: dict[str, str] = {
@@ -414,10 +432,6 @@ async def _prepare_proxy_headers(
         "X-Original-URL": str(request.url),
     }
     headers.update({k: v for k, v in context_headers.items() if v})
-
-    # Remove host header to avoid conflicts.
-    headers.pop("host", None)
-    headers.pop("authorization", None)
 
     try:
         headers = await build_authenticated_headers(
@@ -744,18 +758,15 @@ async def _forward_a2a(
     agent_path: str,
     is_jsonrpc: bool = False,
 ) -> Response:
-    """
-    For AgentCore Runtime agent with JWT inbound auth, AuthServerJwtAuth transparently swap our JWT into the Authorization header.
-    **For other agents, we simply pass the Authorization header through.** We might change this when the use case of A2A
-    is more clear in the future. As things stand now, non-AgentCore agents should be rare.
+    """Forward only protocol headers. The caller's credential is never forwarded:
+    federated AgentCore and Foundry clients attach their own, and plain agents receive none.
     """
 
     with _TRACER.start_as_current_span(
         "proxy.forward_a2a",
         attributes={"a2a.agent.path": agent_path, "http.request.method": request.method},
     ):
-        headers = dict(request.headers)
-        headers.pop("host", None)
+        headers = _forwardable_request_headers(request, _A2A_FORWARDED_REQUEST_HEADERS)
         # Replace any client-supplied trace headers with our own freshly-injected context
         # (external-facing A2A passthrough: never forward client-sent trace headers downstream).
         headers = inject_trace_context(headers)
@@ -1368,8 +1379,8 @@ async def dynamic_mcp_get_proxy(
         "proxy.dynamic_mcp_get_proxy",
         attributes={"mcp.server.id": str(server.id)},
     ):
-        # Build proxy headers - start with request headers
-        headers = dict(request.headers)
+        # Build proxy headers from the MCP protocol allowlist
+        headers = _forwardable_request_headers(request, _MCP_FORWARDED_REQUEST_HEADERS)
 
         # Add context headers for tracing/logging
         context_headers: dict[str, str] = {
@@ -1378,10 +1389,6 @@ async def dynamic_mcp_get_proxy(
             "X-Original-URL": str(request.url),
         }
         headers.update({k: v for k, v in context_headers.items() if v})
-
-        # Remove host header to avoid conflicts
-        headers.pop("host", None)
-        headers.pop("authorization", None)
 
         # Build complete authentication headers using shared utility
         try:
