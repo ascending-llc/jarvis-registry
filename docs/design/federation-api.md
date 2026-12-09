@@ -177,11 +177,13 @@ The `summary` object returned in `lastSync` and dry-run responses:
 | `deletedMcpServers` | Removed from MongoDB (no longer discovered) |
 | `unchangedMcpServers` | MongoDB skipped; version unchanged |
 | `skippedMcpServers` | MCP servers skipped due to `serverName` conflict with another federation |
+| `conflictSkippedMcpServers` | MCP server updates deferred to the next sync because the record changed or was deleted during this sync. Always zero in a dry run. |
 | `createdAgents` | Newly inserted into MongoDB |
 | `updatedAgents` | Updated in MongoDB due to version change |
 | `deletedAgents` | Removed from MongoDB (no longer discovered) |
 | `unchangedAgents` | MongoDB skipped; version unchanged |
 | `skippedAgents` | A2A agents skipped due to path conflict with another federation |
+| `conflictSkippedAgents` | A2A agent updates deferred to the next sync because the record changed or was deleted during this sync. Always zero in a dry run. |
 | `vectorSyncFailedMcpServers` | Changed MCP resources persisted to MongoDB but not fully imported because their vector rebuild failed. Returned by `lastSync`; not present in dry-run responses. |
 | `vectorSyncFailedAgents` | Changed A2A resources persisted to MongoDB but not fully imported because their vector rebuild failed. Returned by `lastSync`; not present in dry-run responses. |
 | `errors` | Count of recorded per-resource enrichment and vector-sync failures |
@@ -200,7 +202,7 @@ The `stats` object returned by create, list, update, and detail responses curren
 | `mcpServerCount` | MCP runtimes discovered during the latest completed sync |
 | `agentCount` | A2A runtimes discovered during the latest completed sync |
 | `toolCount` | Live total of tools on MCP servers currently persisted for the federation |
-| `importedTotal` | Resources from the latest sync that completed enrichment, Mongo apply, and any required changed-resource vector sync |
+| `importedTotal` | Resources that completed enrichment, Mongo apply, and any required vector rebuild, plus both `conflictSkipped*` counts. A resource deleted concurrently still counts for this run. |
 | `unimportedTotal` | Latest-sync residual: `(mcpServerCount + agentCount) - importedTotal` |
 
 The following invariant holds for every completed sync:
@@ -405,11 +407,13 @@ Status: `200 OK`
           "deletedMcpServers": 0,
           "unchangedMcpServers": 0,
           "skippedMcpServers": 0,
+          "conflictSkippedMcpServers": 0,
           "createdAgents": 1,
           "updatedAgents": 0,
           "deletedAgents": 0,
           "unchangedAgents": 0,
           "skippedAgents": 0,
+          "conflictSkippedAgents": 0,
           "vectorSyncFailedMcpServers": 0,
           "vectorSyncFailedAgents": 0,
           "errors": 0,
@@ -701,11 +705,13 @@ The federation detail will contain corresponding per-run stats and `lastSync` da
       "deletedMcpServers": 0,
       "unchangedMcpServers": 0,
       "skippedMcpServers": 0,
+      "conflictSkippedMcpServers": 0,
       "createdAgents": 2,
       "updatedAgents": 0,
       "deletedAgents": 0,
       "unchangedAgents": 0,
       "skippedAgents": 0,
+      "conflictSkippedAgents": 0,
       "vectorSyncFailedMcpServers": 0,
       "vectorSyncFailedAgents": 0,
       "errors": 1,
@@ -741,11 +747,13 @@ Status: `200 OK`
     "deletedMcpServers": 0,
     "unchangedMcpServers": 1,
     "skippedMcpServers": 0,
+    "conflictSkippedMcpServers": 0,
     "createdAgents": 0,
     "updatedAgents": 0,
     "deletedAgents": 0,
     "unchangedAgents": 1,
     "skippedAgents": 0,
+    "conflictSkippedAgents": 0,
     "errors": 0,
     "errorMessages": []
   },

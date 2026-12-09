@@ -63,6 +63,7 @@ from pydantic import Field
 from pymongo import IndexModel
 
 from ..core.config import ChunkingConfig
+from ..database.guarded_write import GuardedDocumentMixin
 from ..models.enums import McpAuthMode, MCPEntityType
 from ._generated import MCPServer
 from .federation_metadata import AgentCoreMcpFederationMetadata, extract_runtime_arn, extract_runtime_version
@@ -159,7 +160,7 @@ def normalize_server_name(server_name: str) -> str:
     return f"server_{abs(hash_value)}"
 
 
-class ExtendedMCPServer(MCPServer):
+class ExtendedMCPServer(GuardedDocumentMixin, MCPServer):
     """
     Extended MCP Server Document with Registry-Specific Fields
 
@@ -331,12 +332,7 @@ class ExtendedMCPServer(MCPServer):
     # be underscore-prefixed or it silently never runs.
     @before_event(Insert, Replace, Save, SaveChanges, Update)
     def update_timestamps(self):
-        """Stamp updatedAt on every write so the reindex catch-up watermark can be trusted.
-
-        Must not be underscore-prefixed (see the refresh_content_hash note above). Mirrors
-        A2AAgent.update_timestamps. Federation updates call save() without stamping updatedAt
-        themselves, so a watermark without this hook would miss the longest-running writer.
-        """
+        """Stamp updatedAt for guarded writes and the reindex catch-up watermark."""
         self.updatedAt = datetime.now(UTC)
         if not self.createdAt:
             self.createdAt = datetime.now(UTC)
@@ -345,7 +341,7 @@ class ExtendedMCPServer(MCPServer):
     def refresh_content_hash(self):
         """Recompute vectorContentHash before every write.
 
-        Service layer captures the hash before .save() and compares after to decide whether to
+        The service layer compares the hash before and after a write to decide whether to
         call sync_to_vector_db (full rebuild) or sync_entity_metadata (patch with a doc-count check).
         This contract holds as long as config.enabled is NOT included in page_content — if
         to_documents() ever embeds those fields, toggle paths will incorrectly trigger full syncs.

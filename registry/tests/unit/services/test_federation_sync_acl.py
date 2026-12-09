@@ -7,18 +7,21 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from beanie import PydanticObjectId
 
+from registry.constants import SYNC_MARKER_FIELDS
 from registry.services.federation_sync_service import (
     ACL_INHERITANCE_BATCH_SIZE,
     FederationSyncPlan,
     FederationSyncService,
 )
-from registry_pkgs.models import PrincipalType, ResourceType
+from registry_pkgs.models import A2AAgent, PrincipalType, ResourceType
+from registry_pkgs.models.a2a_agent import AgentConfig
 from registry_pkgs.models.enums import (
     FederationProviderType,
     RoleBits,
 )
 from registry_pkgs.models.extended_access_role import RegistryResourceType
 from registry_pkgs.models.extended_acl_entry import RegistryAclEntry
+from registry_pkgs.models.federation import AgentCoreRuntimeAccessConfig
 from registry_pkgs.models.federation_sync_job import FederationApplySummary
 from registry_pkgs.testing.federation_metadata import (
     make_agentcore_a2a_metadata,
@@ -226,23 +229,23 @@ async def test_apply_sync_plan_updates_a2a_runtime_access(
     monkeypatch,
 ):
     federation_id = PydanticObjectId()
-    existing_a2a = SimpleNamespace(
+    existing_a2a = A2AAgent.model_construct(
         id=PydanticObjectId(),
         path="/agentcore/a2a/auth-mode-a2a",
         card=SimpleNamespace(name="auth-mode-a2a"),
         tags=[],
         wellKnown=None,
-        config=SimpleNamespace(type="http_json", runtimeAccess=SimpleNamespace(mode="iam"), enabled=True),
+        config=AgentConfig(title="agent", type="http_json", runtimeAccess=AgentCoreRuntimeAccessConfig(), enabled=True),
         federationMetadata=make_agentcore_a2a_metadata(runtime_version="1"),
-        save=AsyncMock(),
+        updatedAt=datetime.now(UTC),
     )
-    updated_runtime_access = SimpleNamespace(mode="jwt")
+    updated_runtime_access = AgentCoreRuntimeAccessConfig(mode="jwt")
     update_a2a_item = SimpleNamespace(
         path="/agentcore/a2a/auth-mode-a2a",
         card=SimpleNamespace(name="auth-mode-a2a"),
         tags=[],
         wellKnown=None,
-        config=SimpleNamespace(type="jsonrpc", runtimeAccess=updated_runtime_access, enabled=True),
+        config=AgentConfig(title="agent", type="jsonrpc", runtimeAccess=updated_runtime_access, enabled=True),
         federationMetadata=make_agentcore_a2a_metadata(runtime_version="1"),
     )
     sync_plan = FederationSyncPlan(
@@ -257,12 +260,16 @@ async def test_apply_sync_plan_updates_a2a_runtime_access(
     federation_sync_service._get_federation_acl_entries = AsyncMock(return_value=([], True))
     federation_sync_service._batch_inherit_federation_acl = AsyncMock()
 
+    write = AsyncMock(return_value=True)
+    monkeypatch.setattr("registry.services.federation_sync_service.guarded_set", write)
     await federation_sync_service._apply_sync_plan(sync_plan)
 
     assert existing_a2a.config.runtimeAccess is updated_runtime_access
     assert existing_a2a.config.runtimeAccess.mode == "jwt"
     assert existing_a2a.config.type == update_a2a_item.config.type
-    existing_a2a.save.assert_awaited_once_with()
+    write.assert_awaited_once_with(
+        existing_a2a, expected={"updatedAt": existing_a2a.updatedAt}, force_fields=SYNC_MARKER_FIELDS
+    )
     federation_sync_service._batch_inherit_federation_acl.assert_not_awaited()
 
 
@@ -275,7 +282,7 @@ async def test_apply_sync_plan_inherits_acl_to_created_updated_and_unchanged_res
     Test that ACL inheritance applies to:
     - Pre-existing unchanged resources
     - Newly created resources (after insert)
-    - Updated resources (after save)
+    - Updated resources (after the guarded write)
     But NOT to deleted resources.
     """
     federation_id = PydanticObjectId()
@@ -295,17 +302,17 @@ async def test_apply_sync_plan_inherits_acl_to_created_updated_and_unchanged_res
         config={},
         numTools=1,
         federationMetadata=None,
-        save=AsyncMock(),
+        updatedAt=datetime.now(UTC),
     )
-    existing_a2a = SimpleNamespace(
+    existing_a2a = A2AAgent.model_construct(
         id=PydanticObjectId(),
         path="/path",
         card=SimpleNamespace(name="existing"),
         tags=[],
         wellKnown=None,
-        config=SimpleNamespace(type="jsonrpc", enabled=True),
+        config=AgentConfig(title="agent", type="jsonrpc", enabled=True),
         federationMetadata=None,
-        save=AsyncMock(),
+        updatedAt=datetime.now(UTC),
     )
 
     # Mock resources for deletes
@@ -317,7 +324,7 @@ async def test_apply_sync_plan_inherits_acl_to_created_updated_and_unchanged_res
         serverName="new-mcp",
         path="/new-path",
         tags=[],
-        config={},
+        config={"enabled": False},
         numTools=1,
         federationMetadata=None,
     )
@@ -326,7 +333,7 @@ async def test_apply_sync_plan_inherits_acl_to_created_updated_and_unchanged_res
         card=SimpleNamespace(name="new"),
         tags=[],
         wellKnown=None,
-        config=SimpleNamespace(type="jsonrpc", enabled=True),
+        config=AgentConfig(title="new", type="jsonrpc", enabled=True),
         federationMetadata=None,
     )
 
@@ -353,7 +360,7 @@ async def test_apply_sync_plan_inherits_acl_to_created_updated_and_unchanged_res
         card=SimpleNamespace(name="updated"),
         tags=[],
         wellKnown=None,
-        config=SimpleNamespace(type="jsonrpc", enabled=True),
+        config=AgentConfig(title="updated", type="jsonrpc", enabled=True),
         federationMetadata=None,
     )
 
@@ -389,8 +396,11 @@ async def test_apply_sync_plan_inherits_acl_to_created_updated_and_unchanged_res
     federation_sync_service._get_federation_acl_entries = AsyncMock(return_value=(federation_acl_entries, True))
     federation_sync_service._batch_inherit_federation_acl = AsyncMock()
 
+    monkeypatch.setattr("registry.services.federation_sync_service.guarded_set", AsyncMock(return_value=True))
     await federation_sync_service._apply_sync_plan(sync_plan)
 
+    assert new_mcp_item.config["enabled"] is False
+    assert new_a2a_item.config.enabled is True
     # Verify that _batch_inherit_federation_acl was called
     federation_sync_service._batch_inherit_federation_acl.assert_awaited_once()
 

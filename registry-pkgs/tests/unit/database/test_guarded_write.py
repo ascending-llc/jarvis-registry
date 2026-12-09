@@ -2,11 +2,12 @@ import importlib
 import inspect
 import pkgutil
 from datetime import UTC, datetime
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from beanie import Document, Insert, Replace, Save, Update, before_event
+from beanie import Document, Insert, PydanticObjectId, Replace, Save, Update, before_event
 from beanie.odm.actions import ActionDirections, ActionRegistry, EventTypes
+from beanie.odm.settings.document import DocumentSettings
 from beanie.odm.utils.dump import get_dict
 from beanie.odm.utils.parsing import merge_models, parse_obj
 from pydantic import BaseModel
@@ -19,6 +20,7 @@ from registry_pkgs.database.guarded_write import (
     _with_hook_fields,
     guarded_set,
 )
+from registry_pkgs.models import A2AAgent, ExtendedMCPServer
 
 # --------------------------------------------------------------------------------------
 # Pins on the Beanie internals guarded_set relies on. A Beanie upgrade that moves or
@@ -47,6 +49,41 @@ def test_pin_get_dict():
 def test_pin_document_state_methods():
     assert _params(Document.get_saved_state) == ["self"]
     assert _params(Document._save_state) == ["self"]
+
+
+class _Config(BaseModel):
+    title: str = "x"
+    enabled: bool = False
+
+
+class _StatefulModel(Document):
+    config: _Config = _Config()
+
+
+@pytest.mark.asyncio
+async def test_pin_saved_state_is_live_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """get_saved_state() returns the dict guarded_set diffs against, not a copy.
+
+    Federation sync (FederationSyncService._copy_a2a_update_fields) pops a defaulted key from it so the
+    diff writes the discovered value for a field absent from BSON. A copy would silently drop that write.
+    """
+    monkeypatch.setattr(
+        _StatefulModel, "_document_settings", DocumentSettings(use_state_management=True, keep_nulls=False)
+    )
+    collection = Mock()
+    collection.find_one_and_update = AsyncMock(return_value=None)
+    monkeypatch.setattr(_StatefulModel, "get_pymongo_collection", classmethod(lambda _cls: collection))
+    # As loaded from BSON without config.enabled: the baseline still holds the model default.
+    doc = _StatefulModel.model_construct(id=PydanticObjectId(), config=_Config.model_construct(title="x"))
+    doc._save_state()
+    assert doc.get_saved_state()["config"] == {"title": "x", "enabled": False}
+
+    assert await guarded_set(doc, expected={}) is True  # baseline equals current: nothing to write
+    collection.find_one_and_update.assert_not_awaited()
+
+    doc.get_saved_state()["config"].pop("enabled")
+    assert await guarded_set(doc, expected={}) is False
+    assert collection.find_one_and_update.await_args.args[1] == {"$set": {"config.enabled": False}}
 
 
 def test_pin_parse_obj_and_merge_models():
@@ -183,21 +220,19 @@ def test_with_hook_fields_replaces_nested_paths_under_a_hook_changed_key():
 # --------------------------------------------------------------------------------------
 
 
-class _GuardedModel(GuardedDocumentMixin, Document):
-    name: str = "x"
-
-
+@pytest.mark.parametrize("model", [ExtendedMCPServer, A2AAgent])
 @pytest.mark.parametrize("method", ["save", "save_changes", "replace", "set", "update"])
-def test_mixin_blocks_unguarded_instance_writes(method):
-    instance = _GuardedModel.model_construct(name="x")
-    with pytest.raises(TypeError, match="_GuardedModel writes must go through guarded_set"):
+def test_mixin_blocks_unguarded_instance_writes(model: type[Document], method: str) -> None:
+    instance = model.model_construct()
+    with pytest.raises(TypeError, match=f"{model.__name__} writes must go through guarded_set"):
         getattr(instance, method)()
 
 
-def test_mixin_leaves_insert_and_delete_to_beanie():
+@pytest.mark.parametrize("model", [ExtendedMCPServer, A2AAgent])
+def test_mixin_leaves_insert_and_delete_to_beanie(model: type[Document]) -> None:
     for method in ("insert", "delete"):
         assert method not in GuardedDocumentMixin.__dict__
-        assert getattr(_GuardedModel, method) is getattr(Document, method)
+        assert getattr(model, method) is getattr(Document, method)
 
 
 # --------------------------------------------------------------------------------------

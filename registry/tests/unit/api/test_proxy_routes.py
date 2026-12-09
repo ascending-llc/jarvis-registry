@@ -880,7 +880,7 @@ async def test_http_json_proxy_returns_400_for_base_url_with_query_string() -> N
     agent.card.url = "https://agent.example.com/a2a?x=1"
     a2a_agent_service = SimpleNamespace(get_agent_by_path=AsyncMock(return_value=agent))
     acl_service = SimpleNamespace(check_user_permission=AsyncMock(return_value=None))
-    registry = SimpleNamespace(get_client=AsyncMock(return_value=Mock()))
+    registry = SimpleNamespace(get_client=AsyncMock(side_effect=RuntimeError("client construction failed")))
 
     response = await http_json_proxy(
         request=_a2a_request(method="GET"),
@@ -894,6 +894,7 @@ async def test_http_json_proxy_returns_400_for_base_url_with_query_string() -> N
 
     assert response.status_code == 400
     assert json.loads(response.body) == {"error": "Invalid A2A path"}
+    registry.get_client.assert_not_awaited()
 
 
 def test_http_json_proxy_route_methods_exclude_put() -> None:

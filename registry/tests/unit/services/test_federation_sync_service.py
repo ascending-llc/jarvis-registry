@@ -18,6 +18,8 @@ from registry.services.federation_sync_service import (
     run_federation_sync_background,
 )
 from registry_pkgs.core.exceptions import EmbeddingReindexInProgressException
+from registry_pkgs.models import ExtendedMCPServer, ResourceType
+from registry_pkgs.models.a2a_agent import A2AAgent, AgentConfig
 from registry_pkgs.models.enums import (
     FederationJobPhase,
     FederationProviderType,
@@ -26,7 +28,11 @@ from registry_pkgs.models.enums import (
 )
 from registry_pkgs.models.federation import AzureAiFoundryProviderConfig
 from registry_pkgs.models.federation_sync_job import FederationApplySummary
-from registry_pkgs.testing.federation_metadata import make_azure_foundry_metadata
+from registry_pkgs.testing.federation_metadata import (
+    make_agentcore_a2a_metadata,
+    make_agentcore_mcp_metadata,
+    make_azure_foundry_metadata,
+)
 from tests.unit.services.federation_sync_test_helpers import (
     _DEFAULT_USER_OBJECT_ID,
     _TEST_LEASE,
@@ -851,6 +857,7 @@ async def test_run_sync_forwards_author_id_to_discover_entities(
 @pytest.mark.asyncio
 async def test_apply_sync_plan_finishes_deletes_before_starting_creates(
     federation_sync_service: FederationSyncService,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     events: list[str] = []
 
@@ -864,10 +871,12 @@ async def test_apply_sync_plan_finishes_deletes_before_starting_creates(
         created.id = PydanticObjectId()
         events.append("create-finished")
 
-    async def _save() -> None:
+    async def _write(*_args: object, **_kwargs: object) -> bool:
         assert events == ["delete-start", "delete-finished", "create-start", "create-finished"]
         events.append("update-start")
+        return True
 
+    monkeypatch.setattr("registry.services.federation_sync_service.guarded_set", _write)
     stale = SimpleNamespace(id=PydanticObjectId(), delete=AsyncMock(side_effect=_delete))
     created = SimpleNamespace(id=None, insert=AsyncMock(side_effect=_insert))
     existing = SimpleNamespace(
@@ -878,7 +887,7 @@ async def test_apply_sync_plan_finishes_deletes_before_starting_creates(
         config={},
         numTools=0,
         federationMetadata=None,
-        save=AsyncMock(side_effect=_save),
+        updatedAt=datetime.now(UTC),
     )
     discovered = SimpleNamespace(
         serverName="updated",
@@ -1010,6 +1019,7 @@ async def test_mixed_type_failure_isolation(
 @pytest.mark.asyncio
 async def test_update_failure_isolation(
     federation_sync_service: FederationSyncService,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     federation_id = PydanticObjectId()
 
@@ -1021,7 +1031,7 @@ async def test_update_failure_isolation(
         config={},
         numTools=1,
         federationMetadata=None,
-        save=AsyncMock(),
+        updatedAt=datetime.now(UTC),
     )
     update_ok = SimpleNamespace(
         serverName="ok-v2",
@@ -1039,7 +1049,7 @@ async def test_update_failure_isolation(
         config={},
         numTools=1,
         federationMetadata=None,
-        save=AsyncMock(side_effect=Exception("save failed")),
+        updatedAt=datetime.now(UTC),
     )
     update_bad = SimpleNamespace(
         serverName="bad-v2",
@@ -1063,13 +1073,124 @@ async def test_update_failure_isolation(
     )
     federation_sync_service._get_federation_acl_entries = AsyncMock(return_value=([], True))
 
+    def write(target: SimpleNamespace, **_kwargs: object) -> bool:
+        if target is existing_bad:
+            raise RuntimeError("write failed")
+        return True
+
+    guarded = AsyncMock(side_effect=write)
+    monkeypatch.setattr("registry.services.federation_sync_service.guarded_set", guarded)
     result = await federation_sync_service._apply_sync_plan(sync_plan)
 
-    existing_ok.save.assert_awaited_once()
-    existing_bad.save.assert_awaited_once()
+    assert guarded.await_count == 2
+    assert {call.args[0].id for call in guarded.await_args_list} == {existing_ok.id, existing_bad.id}
     assert result.summary.mongoApplyFailedMcpServers == 1
     assert "arn:ok" in result.changed_mcp_runtime_arns
     assert "arn:bad" not in result.changed_mcp_runtime_arns
+
+
+def _update_race_resource(kind: str) -> ExtendedMCPServer | A2AAgent:
+    if kind == "mcp":
+        return ExtendedMCPServer.model_construct(
+            id=PydanticObjectId(),
+            serverName="srv",
+            config={"enabled": True},
+            federationMetadata=make_agentcore_mcp_metadata(),
+            updatedAt=datetime.now(UTC),
+        )
+    return A2AAgent.model_construct(
+        id=PydanticObjectId(),
+        path="/agent",
+        config=AgentConfig(title="agent", type="jsonrpc", enabled=True),
+        federationMetadata=make_agentcore_a2a_metadata(),
+        updatedAt=datetime.now(UTC),
+    )
+
+
+def _update_race_discovered(kind: str) -> SimpleNamespace:
+    if kind == "mcp":
+        return SimpleNamespace(
+            serverName="srv",
+            path="/srv",
+            tags=[],
+            config={"enabled": True},
+            numTools=0,
+            federationMetadata=make_agentcore_mcp_metadata(runtime_version="2"),
+        )
+    return SimpleNamespace(
+        path="/agent",
+        card=None,
+        tags=[],
+        wellKnown=None,
+        config=AgentConfig(title="agent", type="jsonrpc", enabled=True),
+        federationMetadata=make_agentcore_a2a_metadata(runtime_version="2"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["mcp", "a2a"])
+@pytest.mark.parametrize(
+    ("writes", "refetched", "stored_after_retry", "expected"),
+    [
+        ((False, True), True, True, "updated"),
+        ((False, False), True, True, "conflict"),
+        ((False,), False, False, "deleted"),
+        ((False, False), True, False, "deleted"),
+    ],
+    ids=["retry-succeeds", "both-conflict", "deleted-before-retry", "deleted-after-retry"],
+)
+async def test_update_phase_records_guarded_write_outcome(
+    federation_sync_service: FederationSyncService,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    writes: tuple[bool, ...],
+    refetched: bool,
+    stored_after_retry: bool,
+    expected: str,
+) -> None:
+    is_mcp = kind == "mcp"
+    model = ExtendedMCPServer if is_mcp else A2AAgent
+    existing = _update_race_resource(kind)
+    fresh = _update_race_resource(kind)
+    fresh.id = existing.id
+    arn = "arn:race"
+    summary = FederationApplySummary(updatedMcpServers=int(is_mcp), updatedAgents=int(not is_mcp))
+    sync_plan = FederationSyncPlan(
+        summary=summary,
+        federation_id=PydanticObjectId(),
+        provider_type=FederationProviderType.AWS_AGENTCORE,
+        discovered_mcp_count=int(is_mcp),
+        discovered_a2a_count=int(not is_mcp),
+    )
+    (sync_plan.mcp_updates if is_mcp else sync_plan.a2a_updates).append((existing, _update_race_discovered(kind), arn))
+    mutation = FederationSyncMutationResult(summary=summary)
+    acl_targets: list = []
+
+    guarded = AsyncMock(side_effect=list(writes))
+    monkeypatch.setattr("registry.services.federation_sync_service.guarded_set", guarded)
+    get = AsyncMock(return_value=fresh if refetched else None)
+    monkeypatch.setattr(model, "get", get)
+    collection = MagicMock()
+    collection.find_one = AsyncMock(return_value={"_id": existing.id} if stored_after_retry else None)
+    monkeypatch.setattr(model, "get_pymongo_collection", classmethod(lambda _cls: collection))
+
+    await federation_sync_service._apply_update_phase(sync_plan, mutation, acl_targets)
+
+    assert [call.args[0] for call in guarded.await_args_list] == [existing, fresh][: len(writes)]
+    get.assert_awaited_once_with(existing.id)
+    assert collection.find_one.await_count == (1 if writes == (False, False) else 0)
+    counter = "McpServers" if is_mcp else "Agents"
+    stored_counter = "updated" if expected == "updated" else "conflictSkipped"
+    assert summary == FederationApplySummary(**{f"{stored_counter}{counter}": 1})
+    changed, other = (
+        (mutation.changed_mcp_runtime_arns, mutation.changed_a2a_runtime_arns)
+        if is_mcp
+        else (mutation.changed_a2a_runtime_arns, mutation.changed_mcp_runtime_arns)
+    )
+    assert changed == ({arn} if expected == "updated" else set())
+    assert other == set()
+    resource_type = ResourceType.MCPSERVER if is_mcp else ResourceType.REMOTE_AGENT
+    assert acl_targets == ([] if expected == "deleted" else [(resource_type, existing.id)])
 
 
 # ---------------------------------------------------------------------------
@@ -1248,6 +1369,69 @@ def test_copy_mcp_update_fields_with_no_previous_config() -> None:
     FederationSyncService._copy_mcp_update_fields(existing, discovered)
 
     assert existing.config == {"url": "u"}
+
+
+@pytest.mark.parametrize(
+    ("previous", "old_status", "new_status", "expected"),
+    [
+        (True, "READY", "READY", True),
+        (False, "READY", "READY", False),
+        (True, "READY", "FAILED", False),
+        (True, "FAILED", "FAILED", True),
+        (False, "FAILED", "READY", False),
+        (None, "FAILED", "READY", True),
+    ],
+)
+@pytest.mark.parametrize("kind", ["mcp", "a2a"])
+def test_update_resolves_enabled_from_user_setting_and_readiness(
+    kind: str, previous: bool | None, old_status: str, new_status: str, expected: bool
+) -> None:
+    stored = {} if previous is None else {"enabled": previous}
+    discovered_enabled = new_status == "READY"
+    if kind == "mcp":
+        existing = SimpleNamespace(
+            config=stored, federationMetadata=make_agentcore_mcp_metadata(runtime_status=old_status)
+        )
+        discovered = SimpleNamespace(
+            serverName="srv",
+            path="/srv",
+            tags=[],
+            numTools=0,
+            config={"enabled": discovered_enabled},
+            federationMetadata=make_agentcore_mcp_metadata(runtime_status=new_status),
+        )
+        FederationSyncService._copy_mcp_update_fields(existing, discovered)
+        assert existing.config["enabled"] is expected
+    else:
+        existing = A2AAgent.model_construct(
+            config=AgentConfig(title="agent", type="jsonrpc", **stored),
+            federationMetadata=make_agentcore_a2a_metadata(runtime_status=old_status),
+        )
+        discovered = SimpleNamespace(
+            path="/agent",
+            card=None,
+            tags=[],
+            wellKnown=None,
+            config=AgentConfig(title="agent", type="jsonrpc", enabled=discovered_enabled),
+            federationMetadata=make_agentcore_a2a_metadata(runtime_status=new_status),
+        )
+        FederationSyncService._copy_a2a_update_fields(existing, discovered)
+        assert existing.config.enabled is expected
+
+
+def test_update_disables_azure_agent_when_it_becomes_inactive() -> None:
+    config = AgentConfig(title="agent", type="jsonrpc", enabled=True)
+    existing = SimpleNamespace(config=config, federationMetadata=make_azure_foundry_metadata(status="Active"))
+    discovered = SimpleNamespace(
+        path="/agent",
+        card=None,
+        tags=[],
+        wellKnown=None,
+        config=config.model_copy(update={"enabled": False}),
+        federationMetadata=make_azure_foundry_metadata(status="inactive"),
+    )
+    FederationSyncService._copy_a2a_update_fields(existing, discovered)
+    assert existing.config.enabled is False
 
 
 @pytest.mark.parametrize("url", ["https://old.test/mcp", "https://new.test/mcp"])

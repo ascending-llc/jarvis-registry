@@ -61,12 +61,14 @@ class FederationLastSyncSummaryResponse(BaseModel):
     deletedMcpServers: int = 0
     unchangedMcpServers: int = 0
     skippedMcpServers: int = 0
+    conflictSkippedMcpServers: int = 0
 
     createdAgents: int = 0
     updatedAgents: int = 0
     deletedAgents: int = 0
     unchangedAgents: int = 0
     skippedAgents: int = 0
+    conflictSkippedAgents: int = 0
     vectorSyncFailedMcpServers: int = 0
     vectorSyncFailedAgents: int = 0
     mongoApplyFailedMcpServers: int = 0
@@ -132,12 +134,14 @@ class FederationSyncDryRunSummaryResponse(BaseModel):
     deletedMcpServers: int = 0
     unchangedMcpServers: int = 0
     skippedMcpServers: int = 0
+    conflictSkippedMcpServers: int = 0
 
     createdAgents: int = 0
     updatedAgents: int = 0
     deletedAgents: int = 0
     unchangedAgents: int = 0
     skippedAgents: int = 0
+    conflictSkippedAgents: int = 0
 
     errors: int = 0
     errorMessages: list[str] = Field(default_factory=list)
