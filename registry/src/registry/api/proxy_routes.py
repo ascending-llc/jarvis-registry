@@ -1022,12 +1022,12 @@ async def http_json_proxy(
                 content={"error": f"No invocation URL available for agent '{agent_path}'"},
             )
 
-        proxy_client = await a2a_client_registry.get_client(agent)
-
         try:
             target_url = build_http_json_target_url(base_url, http_json_path)
         except A2AProxyPathError:
             return _reject_invalid_a2a_path(user_id, request, agent_path, http_json_path)
+
+        proxy_client = await a2a_client_registry.get_client(agent)
 
         provider = getattr(agent.federationMetadata, "providerType", "plain")
         logger.info(f"A2A HTTP+JSON proxy: agent={agent_path} provider={provider} path=/{http_json_path} {target_url}")
