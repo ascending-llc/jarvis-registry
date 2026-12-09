@@ -28,6 +28,11 @@ from registry.constants import (
     ProxyOutcome,
     UrlElicitationInputKey,
 )
+from registry.core.a2a_proxy import (
+    A2AProxyPathError,
+    _validate_http_json_path,
+    build_http_json_target_url,
+)
 from registry.core.mcp_config import MCPClientConfig
 from registry.core.proxy_call import HANDSHAKE_METHODS, ProxyCall, ProxyProtocolEra
 from registry.core.proxy_responses import (
@@ -86,6 +91,7 @@ _TRACER = trace.get_tracer("registry.proxy")
 router = APIRouter(tags=["MCP Proxy"])
 
 _MANAGED_AGENT_CARD_NOT_FOUND_DETAIL = "A2A agent not found"
+_INVALID_A2A_PATH_ERROR = "Invalid A2A path"
 
 # A2A v0.3.x reserves -32001 through -32006 for its own error types (TaskNotFoundError,
 # TaskNotCancelableError, PushNotificationNotSupportedError, UnsupportedOperationError,
@@ -941,8 +947,24 @@ async def managed_agent_card_well_known_alias(
     return await _serve_managed_agent_card(agent_path, a2a_agent_service)
 
 
+def _reject_invalid_a2a_path(
+    user_id: str | None,
+    request: Request,
+    agent_path: str,
+    http_json_path: str,
+) -> JSONResponse:
+    logger.warning(
+        "Rejected A2A HTTP+JSON path: user=%s method=%s agent=%s path=%s",
+        user_id,
+        request.method,
+        repr(agent_path)[:200],
+        repr(http_json_path)[:200],
+    )
+    return JSONResponse(status_code=400, content={"error": _INVALID_A2A_PATH_ERROR})
+
+
 # Route 2: HTTP+JSON binding — all paths with at least one segment
-@router.api_route("/a2a/{agent_path}/{http_json_path:path}", methods=["GET", "POST", "DELETE", "PUT"])
+@router.api_route("/a2a/{agent_path}/{http_json_path:path}", methods=["GET", "POST", "DELETE"])
 async def http_json_proxy(
     request: Request,
     agent_path: str,
@@ -954,6 +976,11 @@ async def http_json_proxy(
 ):
     try:
         user_id = user_context.get("user_id")
+        try:
+            _validate_http_json_path(http_json_path)
+        except A2AProxyPathError:
+            return _reject_invalid_a2a_path(user_id, request, agent_path, http_json_path)
+
         agent = await a2a_agent_service.get_agent_by_path(agent_path)
         if agent is None:
             return JSONResponse(status_code=404, content={"error": f"A2A agent with path '{agent_path}' not found"})
@@ -995,9 +1022,12 @@ async def http_json_proxy(
                 content={"error": f"No invocation URL available for agent '{agent_path}'"},
             )
 
-        proxy_client = await a2a_client_registry.get_client(agent)
+        try:
+            target_url = build_http_json_target_url(base_url, http_json_path)
+        except A2AProxyPathError:
+            return _reject_invalid_a2a_path(user_id, request, agent_path, http_json_path)
 
-        target_url = base_url.rstrip("/") + "/" + http_json_path.lstrip("/")
+        proxy_client = await a2a_client_registry.get_client(agent)
 
         provider = getattr(agent.federationMetadata, "providerType", "plain")
         logger.info(f"A2A HTTP+JSON proxy: agent={agent_path} provider={provider} path=/{http_json_path} {target_url}")

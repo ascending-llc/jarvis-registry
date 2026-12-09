@@ -1,10 +1,12 @@
+import itertools
 from unittest.mock import MagicMock, patch
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from registry.core.a2a_proxy import A2AProxyClientRegistry
+from registry.core.a2a_proxy import A2AProxyClientRegistry, A2AProxyPathError, build_http_json_target_url
+from registry_pkgs.core import a2a_http
 from registry_pkgs.core.a2a_http import AsyncClient, MockTransport, Request, Response
 from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
@@ -157,3 +159,122 @@ async def test_get_for_non_agentcore_agent_has_no_auth_and_reuses_client():
         assert client.auth is None
     finally:
         await _close_registry(registry)
+
+
+_FOUNDRY_BASE_URL = "https://acct.services.ai.azure.com/api/projects/p1/agents/a1/endpoint/protocols/a2a"
+_AGENTCORE_BASE_URL = (
+    "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/"
+    "arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A123456789012%3Aruntime%2Fa/invocations"
+)
+_TEST_UUID = "550e8400-e29b-41d4-a716-446655440000"
+_ACCEPTED_HTTP_JSON_PATHS = [
+    "v1/message:send",
+    "v1/message:stream",
+    "v1/tasks",
+    f"v1/tasks/{_TEST_UUID}",
+    f"v1/tasks/{_TEST_UUID}:cancel",
+    f"v1/tasks/{_TEST_UUID}:subscribe",
+    f"v1/tasks/{_TEST_UUID}/pushNotificationConfigs/cfg-1",
+    "v1/card",
+    "message:send",
+    f"tasks/{_TEST_UUID}",
+    "tenant-a/message:send",
+]
+_REJECTED_HTTP_JSON_PATHS = [
+    "..",
+    ".",
+    "../../../../agents/other",
+    "v1/tasks/a/../../x",
+    "%2e%2e/x",
+    "%2E%2E/x",
+    ".%2e/x",
+    "..;/x",
+    "..\\x",
+    "a%2Fb",
+    "%252e",
+    "",
+    "/v1/card",
+    "v1//card",
+    "v1/ca\x00rd",
+    "v1/cärd",
+    "v1/ca rd",
+]
+_COMBINATORIAL_TOKENS = (
+    ".",
+    "..",
+    "%2e",
+    "%2E",
+    ".%2e",
+    ";",
+    "\\",
+    "%2F",
+    "%",
+    "a",
+    "v1",
+    "message:send",
+    "",
+    "\x00",
+)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        _FOUNDRY_BASE_URL,
+        f"{_FOUNDRY_BASE_URL}/",
+        _AGENTCORE_BASE_URL,
+        f"{_AGENTCORE_BASE_URL}/",
+    ],
+    ids=["foundry", "foundry-trailing-slash", "agentcore", "agentcore-trailing-slash"],
+)
+@pytest.mark.parametrize("subpath", _ACCEPTED_HTTP_JSON_PATHS)
+def test_build_http_json_target_url_accepts_valid_paths(base_url: str, subpath: str) -> None:
+    expected = base_url.rstrip("/") + "/" + subpath
+    result = build_http_json_target_url(base_url, subpath)
+    assert result == expected
+
+
+@pytest.mark.parametrize("base_url", [_FOUNDRY_BASE_URL, _AGENTCORE_BASE_URL], ids=["foundry", "agentcore"])
+@pytest.mark.parametrize("subpath", _REJECTED_HTTP_JSON_PATHS)
+def test_build_http_json_target_url_rejects_invalid_paths(base_url: str, subpath: str) -> None:
+    with pytest.raises(A2AProxyPathError):
+        build_http_json_target_url(base_url, subpath)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://agent.example.com/a2a?x=1",
+        "https://agent.example.com/a2a#frag",
+    ],
+    ids=["query-string", "fragment"],
+)
+def test_build_http_json_target_url_rejects_base_with_query_or_fragment(base_url: str) -> None:
+    with pytest.raises(A2AProxyPathError):
+        build_http_json_target_url(base_url, "v1/card")
+
+
+def test_build_http_json_target_url_combinatorial_invariant() -> None:
+    bases = [
+        (_FOUNDRY_BASE_URL, a2a_http.URL(_FOUNDRY_BASE_URL).raw_path.rstrip(b"/") + b"/"),
+        (_AGENTCORE_BASE_URL, a2a_http.URL(_AGENTCORE_BASE_URL).raw_path.rstrip(b"/") + b"/"),
+    ]
+
+    for length in range(1, 5):
+        for seq in itertools.product(_COMBINATORIAL_TOKENS, repeat=length):
+            subpath = "/".join(seq)
+            must_reject = any(
+                token in {".", ".."} or any(ch in token for ch in ("%", ";", "\\", "\x00")) for token in seq
+            )
+            for base_url, expected_prefix in bases:
+                if must_reject:
+                    with pytest.raises(A2AProxyPathError):
+                        build_http_json_target_url(base_url, subpath)
+                    continue
+
+                try:
+                    result = build_http_json_target_url(base_url, subpath)
+                except A2AProxyPathError:
+                    continue
+
+                assert a2a_http.URL(result).raw_path.startswith(expected_prefix)

@@ -17,6 +17,7 @@ MockTransport = httpx.MockTransport
 Request = httpx.Request
 Response = httpx.Response
 Timeout = httpx.Timeout
+URL = httpx.URL
 HTTPError = httpx.HTTPError
 HTTPStatusError = httpx.HTTPStatusError
 TimeoutException = httpx.TimeoutException
@@ -34,6 +35,7 @@ __all__ = [
     "Request",
     "Response",
     "Timeout",
+    "URL",
     "HTTPError",
     "HTTPStatusError",
     "TimeoutException",

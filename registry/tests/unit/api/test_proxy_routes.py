@@ -38,6 +38,7 @@ from registry.constants import ProxyOutcome, UrlElicitationInputKey
 from registry.core.config import settings
 from registry.core.proxy_call import ProxyCall
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
+from registry_pkgs.core import a2a_http
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.exceptions import (
     DownstreamAuthRejectedException,
@@ -139,7 +140,11 @@ def _a2a_request(method: str = "POST") -> Request:
         "headers": [(b"authorization", b"Bearer caller-token")],
         "path_params": {"agent_path": "test-agent"},
     }
-    return Request(scope)
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    return Request(scope, receive=receive)
 
 
 def _a2a_agent():
@@ -818,6 +823,138 @@ async def test_http_json_proxy_gets_client_from_a2a_client_registry(monkeypatch,
     assert response.status_code == 200
     registry.get_client.assert_awaited_once_with(agent)
     forward.assert_awaited_once_with(request, "https://agent.example.com/a2a/tasks/1", proxy_client, "test-agent")
+
+
+@pytest.mark.parametrize("bad_path", ["../../x", "%2e%2e/x", "..;/x"])
+async def test_http_json_proxy_rejects_invalid_path_before_lookup(bad_path: str) -> None:
+    a2a_agent_service = SimpleNamespace(get_agent_by_path=AsyncMock())
+    acl_service = SimpleNamespace(check_user_permission=AsyncMock())
+    registry = SimpleNamespace(get_client=AsyncMock())
+
+    response = await http_json_proxy(
+        request=_a2a_request(method="POST"),
+        agent_path="test-agent",
+        http_json_path=bad_path,
+        user_context=_AUTH_CONTEXT,
+        a2a_agent_service=a2a_agent_service,
+        acl_service=acl_service,
+        a2a_client_registry=registry,
+    )
+
+    assert response.status_code == 400
+    assert json.loads(response.body) == {"error": "Invalid A2A path"}
+    a2a_agent_service.get_agent_by_path.assert_not_awaited()
+    acl_service.check_user_permission.assert_not_awaited()
+    registry.get_client.assert_not_awaited()
+
+
+async def test_http_json_proxy_logs_rejected_path_with_repr_escaping(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    a2a_agent_service = SimpleNamespace(get_agent_by_path=AsyncMock())
+    acl_service = SimpleNamespace(check_user_permission=AsyncMock())
+    registry = SimpleNamespace(get_client=AsyncMock())
+
+    with caplog.at_level(logging.WARNING, logger="registry.api.proxy_routes"):
+        response = await http_json_proxy(
+            request=_a2a_request(method="POST"),
+            agent_path="test-agent",
+            http_json_path="v1/card\ninjected",
+            user_context=_AUTH_CONTEXT,
+            a2a_agent_service=a2a_agent_service,
+            acl_service=acl_service,
+            a2a_client_registry=registry,
+        )
+
+    assert response.status_code == 400
+    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warning_records) == 1
+    message = warning_records[0].getMessage()
+    assert VALID_OBJECT_ID in message
+    assert "\\n" in message
+    assert "\n" not in message
+
+
+async def test_http_json_proxy_returns_400_for_base_url_with_query_string() -> None:
+    agent = _a2a_agent()
+    agent.card.url = "https://agent.example.com/a2a?x=1"
+    a2a_agent_service = SimpleNamespace(get_agent_by_path=AsyncMock(return_value=agent))
+    acl_service = SimpleNamespace(check_user_permission=AsyncMock(return_value=None))
+    registry = SimpleNamespace(get_client=AsyncMock(side_effect=RuntimeError("client construction failed")))
+
+    response = await http_json_proxy(
+        request=_a2a_request(method="GET"),
+        agent_path="test-agent",
+        http_json_path="v1/card",
+        user_context=_AUTH_CONTEXT,
+        a2a_agent_service=a2a_agent_service,
+        acl_service=acl_service,
+        a2a_client_registry=registry,
+    )
+
+    assert response.status_code == 400
+    assert json.loads(response.body) == {"error": "Invalid A2A path"}
+    registry.get_client.assert_not_awaited()
+
+
+def test_http_json_proxy_route_methods_exclude_put() -> None:
+    route = next(r for r in router.routes if r.path == "/a2a/{agent_path}/{http_json_path:path}")
+    assert route.methods == {"GET", "POST", "DELETE"}
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://acct.services.ai.azure.com/api/projects/p1/agents/a1/endpoint/protocols/a2a",
+        (
+            "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/"
+            "arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A123456789012%3Aruntime%2Fa/invocations"
+        ),
+    ],
+    ids=["foundry", "agentcore"],
+)
+async def test_http_json_proxy_end_to_end_wire_check(base_url: str) -> None:
+    recorded: list[a2a_http.Request] = []
+
+    def handler(req: a2a_http.Request) -> a2a_http.Response:
+        recorded.append(req)
+        return a2a_http.Response(200, json={"ok": True})
+
+    agent = _a2a_agent()
+    agent.card.url = base_url
+    a2a_agent_service = SimpleNamespace(get_agent_by_path=AsyncMock(return_value=agent))
+    acl_service = SimpleNamespace(check_user_permission=AsyncMock(return_value=None))
+
+    async with a2a_http.AsyncClient(transport=a2a_http.MockTransport(handler)) as client:
+        registry = SimpleNamespace(get_client=AsyncMock(return_value=client))
+
+        for bad_path in ("../../../../agents/other", "%2e%2e/%2e%2e/x"):
+            bad_response = await http_json_proxy(
+                request=_a2a_request(method="POST"),
+                agent_path="test-agent",
+                http_json_path=bad_path,
+                user_context=_AUTH_CONTEXT,
+                a2a_agent_service=a2a_agent_service,
+                acl_service=acl_service,
+                a2a_client_registry=registry,
+            )
+            assert bad_response.status_code == 400
+            assert recorded == []
+
+        ok_response = await http_json_proxy(
+            request=_a2a_request(method="POST"),
+            agent_path="test-agent",
+            http_json_path="v1/message:send",
+            user_context=_AUTH_CONTEXT,
+            a2a_agent_service=a2a_agent_service,
+            acl_service=acl_service,
+            a2a_client_registry=registry,
+        )
+
+    assert ok_response.status_code == 200
+    assert len(recorded) == 1
+    expected_raw_path = a2a_http.URL(base_url).raw_path.rstrip(b"/") + b"/v1/message:send"
+    assert recorded[0].url.raw_path == expected_raw_path
 
 
 def test_httpx2_decoders_supported_decoders_is_accessible():

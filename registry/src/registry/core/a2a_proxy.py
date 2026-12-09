@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, timedelta
 
 from registry_pkgs.core import a2a_http
@@ -7,6 +8,42 @@ from registry_pkgs.federation.provider_endpoints import require_agentcore_runtim
 from registry_pkgs.models.federation import AgentCoreRuntimeJwtConfig
 
 _ClientCacheConfig = tuple[bool, AgentCoreRuntimeJwtConfig | None]
+_HTTP_JSON_SEGMENT = re.compile(r"[A-Za-z0-9_~:-][A-Za-z0-9._~:-]*", re.ASCII)
+
+
+class A2AProxyPathError(ValueError):
+    """The caller-supplied HTTP+JSON path is not allowed."""
+
+
+def _validate_http_json_path(subpath: str) -> None:
+    """Validate each slash-delimited segment of a caller-supplied HTTP+JSON subpath."""
+    for segment in subpath.split("/"):
+        if not _HTTP_JSON_SEGMENT.fullmatch(segment):
+            raise A2AProxyPathError("Invalid A2A HTTP+JSON path")
+
+
+def build_http_json_target_url(base_url: str, subpath: str) -> str:
+    """Join and confine an HTTP+JSON subpath under an agent's base URL.
+
+    Any route that appends caller-supplied input to an agent URL must use this function.
+    """
+    _validate_http_json_path(subpath)
+
+    base = a2a_http.URL(base_url)
+    if base.query or base.fragment or "?" in base_url or "#" in base_url:
+        raise A2AProxyPathError("Agent base URL must not contain a query string or fragment")
+
+    target = a2a_http.URL(base_url.rstrip("/") + "/" + subpath)
+    expected_prefix = base.raw_path.rstrip(b"/") + b"/"
+    if (
+        target.scheme != base.scheme
+        or target.host != base.host
+        or target.port != base.port
+        or not target.raw_path.startswith(expected_prefix)
+    ):
+        raise A2AProxyPathError("Target URL escapes the agent base URL")
+
+    return str(target)
 
 
 class AuthServerJwtAuth(a2a_http.Auth):
