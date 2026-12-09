@@ -1,10 +1,12 @@
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from beanie import PydanticObjectId
+from pymongo.errors import ServerSelectionTimeoutError
 
 from workflow_worker import executor, main
 
@@ -536,3 +538,148 @@ async def test_scheduler_loop_returns_within_shutdown_deadline(monkeypatch: pyte
         timeout=0.1 + 0.1 + 1,
     )
     assert asyncio.get_event_loop().time() - start < 0.1 + 0.1 + 1
+
+
+@pytest.mark.asyncio
+async def test_scheduler_loop_retries_after_claim_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stop_event = asyncio.Event()
+    claim = AsyncMock(side_effect=[ServerSelectionTimeoutError("boom"), None])
+    peek = AsyncMock(return_value=None)
+    repository = SimpleNamespace(claim_due=claim, peek_next_deadline=peek)
+    sleeps: list[float] = []
+
+    async def fake_sleep(ev: asyncio.Event, timeout: float) -> bool:
+        sleeps.append(timeout)
+        if len(sleeps) == 1:
+            return False
+        ev.set()
+        return True
+
+    monkeypatch.setattr(main, "settings", _loop_settings())
+    monkeypatch.setattr(main, "interruptible_sleep", fake_sleep)
+
+    with caplog.at_level(logging.ERROR, logger=main.logger.name):
+        await main._run_scheduler_loop(stop_event, SimpleNamespace(), repository, "owner-1")
+
+    assert claim.await_count == 2
+    assert sleeps[0] == main._POLL_ERROR_RETRY_SECONDS
+    peek.assert_awaited_once_with()
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_records) == 1
+    assert "Workflow schedule poll failed" in error_records[0].getMessage()
+    assert error_records[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_loop_retries_after_peek_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stop_event = asyncio.Event()
+    claim = AsyncMock(return_value=None)
+    peek = AsyncMock(side_effect=[ServerSelectionTimeoutError("boom"), None])
+    repository = SimpleNamespace(claim_due=claim, peek_next_deadline=peek)
+    sleeps: list[float] = []
+
+    async def fake_sleep(ev: asyncio.Event, timeout: float) -> bool:
+        sleeps.append(timeout)
+        if len(sleeps) == 1:
+            return False
+        ev.set()
+        return True
+
+    monkeypatch.setattr(main, "settings", _loop_settings())
+    monkeypatch.setattr(main, "interruptible_sleep", fake_sleep)
+
+    with caplog.at_level(logging.ERROR, logger=main.logger.name):
+        await main._run_scheduler_loop(stop_event, SimpleNamespace(), repository, "owner-1")
+
+    assert claim.await_count == 2
+    assert peek.await_count == 2
+    assert sleeps[0] == main._POLL_ERROR_RETRY_SECONDS
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_records) == 1
+    assert "Workflow schedule poll failed" in error_records[0].getMessage()
+    assert error_records[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_loop_error_retry_keeps_in_flight_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop_event = asyncio.Event()
+    mock_settings = _loop_settings(shutdown_drain_seconds=0.1, shutdown_finalize_seconds=0.1)
+    started = asyncio.Event()
+    never = asyncio.Event()
+    run_task: asyncio.Task[None] | None = None
+    alive_during_retry: bool | None = None
+    sleeps: list[float] = []
+
+    claim = AsyncMock(
+        side_effect=[
+            SimpleNamespace(id=1, lease_token="lease-1"),
+            ServerSelectionTimeoutError("boom"),
+        ]
+    )
+
+    async def run_forever(
+        _schedule: object,
+        _semaphore: object,
+        _runner: object,
+        _repository: object,
+        _lease_owner: str,
+        executing: set[asyncio.Task[None]],
+        lease_seconds: int = 300,
+    ) -> None:
+        nonlocal run_task
+        current = asyncio.current_task()
+        assert current is not None
+        run_task = current
+        executing.add(current)
+        started.set()
+        try:
+            await never.wait()
+        finally:
+            executing.discard(current)
+
+    async def fake_sleep(ev: asyncio.Event, timeout: float) -> bool:
+        nonlocal alive_during_retry
+        sleeps.append(timeout)
+        await started.wait()
+        assert run_task is not None
+        alive_during_retry = not run_task.done() and run_task.cancelling() == 0
+        ev.set()
+        return True
+
+    repository = SimpleNamespace(claim_due=claim, peek_next_deadline=AsyncMock(return_value=None))
+    monkeypatch.setattr(main, "settings", mock_settings)
+    monkeypatch.setattr(main, "run_bounded", run_forever)
+    monkeypatch.setattr(main, "interruptible_sleep", fake_sleep)
+
+    await asyncio.wait_for(
+        main._run_scheduler_loop(stop_event, SimpleNamespace(), repository, "owner-1"),
+        timeout=0.1 + 0.1 + 1,
+    )
+
+    assert sleeps == [main._POLL_ERROR_RETRY_SECONDS]
+    assert alive_during_retry is True
+    assert run_task is not None
+    assert run_task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_loop_propagates_cancellation_from_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop_event = asyncio.Event()
+    claim = AsyncMock(side_effect=asyncio.CancelledError())
+    peek = AsyncMock(return_value=None)
+    sleep = AsyncMock()
+    repository = SimpleNamespace(claim_due=claim, peek_next_deadline=peek)
+
+    monkeypatch.setattr(main, "settings", _loop_settings())
+    monkeypatch.setattr(main, "interruptible_sleep", sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await main._run_scheduler_loop(stop_event, SimpleNamespace(), repository, "owner-1")
+
+    sleep.assert_not_awaited()
