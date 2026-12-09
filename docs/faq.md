@@ -8,6 +8,8 @@ Jarvis Registry is an open-source, enterprise-grade **MCP (Model Context Protoco
 
 → Full overview: [What is Jarvis Registry?](index.md)
 
+[Request a Jarvis Registry demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffaq%2F){ .md-button .md-button--primary }
+
 ### How is Jarvis Registry different from other MCP frameworks?
 
 Most MCP frameworks focus on protocol implementation. Jarvis Registry adds the enterprise layer on top: identity governance, fine-grained ACL enforcement down to the tool level, A2A agent orchestration, and full observability — all through a single gateway.

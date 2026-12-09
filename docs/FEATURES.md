@@ -4,6 +4,8 @@ Jarvis Registry is the enterprise control plane for AI — connecting copilots, 
 
 Jarvis Registry supports private deployment. Its identity, RBAC, resource ACL, and observability features can support a customer's governance and compliance program when configured and operated as part of that customer's environment. Deployment does not by itself provide SOC 2 or another certification; certification depends on the organization, its controls, and an independent assessment.
 
+[Request a Jarvis Registry demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2FFEATURES%2F){ .md-button .md-button--primary }
+
 ---
 
 ## 1. Registry

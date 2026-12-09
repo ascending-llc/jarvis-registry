@@ -4,6 +4,8 @@
 >
 > **Azure (AKS):** Terraform modules cover AWS only; Azure installs configure the chart directly.
 
+[Request a Jarvis Registry demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Fdeployment-guide%2F){ .md-button .md-button--primary }
+
 ---
 
 ## Prerequisites

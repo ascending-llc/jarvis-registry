@@ -4,6 +4,8 @@
 
 **Jarvis Registry is a self-hostable enterprise AI gateway and registry for connecting AI clients to governed MCP servers(tools), agents, and private skills.** Deploy it in your environment and use its identity, access-control, and observability features to manage how clients reach registered resources.
 
+[Request a Jarvis Registry demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2F){ .md-button .md-button--primary }
+
 ---
 
 ## What is Jarvis Registry?

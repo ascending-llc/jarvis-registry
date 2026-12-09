@@ -2,6 +2,8 @@
 
 The A2A Agent Gateway & Registry is the central catalog for [autonomous agents](https://exploreagentic.ai/agentic-ai/) exposed through Jarvis Registry. It lets platform teams register agents, organize them by skills and capabilities, control who can access them, and expose them through the same secure gateway used for MCP servers.
 
+[Request an Agent Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fa2a-gateway-registry%2F){ .md-button .md-button--primary }
+
 ---
 
 ## What is an A2A Agent?
