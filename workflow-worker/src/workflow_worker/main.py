@@ -35,6 +35,9 @@ from workflow_worker.scheduler import calculate_sleep_seconds
 logger = logging.getLogger("workflow_worker.main")
 
 _SERVICE_NAME = "workflow-worker"
+# Each failed MongoDB poll has already waited out the 10s serverSelectionTimeoutMS, so a 5s retry
+# delay settles at roughly one attempt every 15s: quiet logs during outages, fast recovery after.
+_POLL_ERROR_RETRY_SECONDS = 5.0
 
 
 def _initialize_telemetry() -> None:
@@ -213,8 +216,11 @@ async def _run_scheduler_loop(
 
     On claim success, immediately loops back to try claiming another (greedy).
     On claim failure, uses adaptive sleep capped at max_sleep_seconds to avoid
-    busy-waiting. On SIGTERM/SIGINT the stop_event breaks the loop and the
-    finally block runs a bounded drain of in-flight tasks before returning.
+    busy-waiting. A failed MongoDB poll is logged and retried after
+    _POLL_ERROR_RETRY_SECONDS, rather than ending the loop, because ending it
+    would cancel every running workflow through the shutdown drain. On
+    SIGTERM/SIGINT the stop_event breaks the loop and the finally block runs a
+    bounded drain of in-flight tasks before returning.
     """
     in_flight: set[asyncio.Task[None]] = set()
     # Tasks that have entered the semaphore and are actually executing (vs. still queued). Shutdown
@@ -231,8 +237,16 @@ async def _run_scheduler_loop(
             if stop_event.is_set():
                 break
 
-            # Step 1: Try to atomically claim the most urgent due schedule
-            schedule = await schedule_repository.claim_due(settings.lease_duration_seconds)
+            # Step 1: Try to atomically claim the most urgent due schedule, or peek
+            # the nearest future deadline when nothing is due.
+            try:
+                schedule = await schedule_repository.claim_due(settings.lease_duration_seconds)
+                next_due = None if schedule is not None else await schedule_repository.peek_next_deadline()
+            except Exception:
+                logger.exception("Workflow schedule poll failed; retrying in %.1fs", _POLL_ERROR_RETRY_SECONDS)
+                await interruptible_sleep(stop_event, _POLL_ERROR_RETRY_SECONDS)
+                continue
+
             if schedule is not None:
                 # Claimed — fire off execution in background, then immediately
                 # loop back to claim the next one (greedy: drain all due work)
@@ -251,10 +265,9 @@ async def _run_scheduler_loop(
                 task.add_done_callback(lambda completed: _handle_task_done(completed, in_flight))
                 continue
 
-            # Step 2: Nothing due — find the nearest future deadline and sleep
-            # until then, capped at max_sleep_seconds so newly created/toggled
-            # schedules are discovered within a bounded window
-            next_due = await schedule_repository.peek_next_deadline()
+            # Step 2: Nothing due — sleep until the nearest future deadline, capped
+            # at max_sleep_seconds so newly created/toggled schedules are discovered
+            # within a bounded window
             sleep_seconds = calculate_sleep_seconds(
                 next_due=next_due,
                 now=datetime.now(UTC),
