@@ -1918,6 +1918,8 @@ class FederationSyncService:
             else:
                 # Beanie puts the model default False in the baseline even when BSON lacks the field.
                 # Restore its absence so the diff writes the discovered value, including False.
+                # This edits Beanie's live baseline, which guarded_set diffs against; pinned by
+                # test_pin_saved_state_is_live_baseline in registry-pkgs/tests/unit/database/test_guarded_write.py.
                 if (baseline := existing.get_saved_state()) is not None:
                     baseline["config"].pop("enabled", None)
                 config.enabled = discovered.config.enabled
