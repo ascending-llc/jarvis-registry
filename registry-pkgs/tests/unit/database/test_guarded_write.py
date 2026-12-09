@@ -19,6 +19,7 @@ from registry_pkgs.database.guarded_write import (
     _with_hook_fields,
     guarded_set,
 )
+from registry_pkgs.models import A2AAgent, ExtendedMCPServer
 
 # --------------------------------------------------------------------------------------
 # Pins on the Beanie internals guarded_set relies on. A Beanie upgrade that moves or
@@ -183,21 +184,19 @@ def test_with_hook_fields_replaces_nested_paths_under_a_hook_changed_key():
 # --------------------------------------------------------------------------------------
 
 
-class _GuardedModel(GuardedDocumentMixin, Document):
-    name: str = "x"
-
-
+@pytest.mark.parametrize("model", [ExtendedMCPServer, A2AAgent])
 @pytest.mark.parametrize("method", ["save", "save_changes", "replace", "set", "update"])
-def test_mixin_blocks_unguarded_instance_writes(method):
-    instance = _GuardedModel.model_construct(name="x")
-    with pytest.raises(TypeError, match="_GuardedModel writes must go through guarded_set"):
+def test_mixin_blocks_unguarded_instance_writes(model: type[Document], method: str) -> None:
+    instance = model.model_construct()
+    with pytest.raises(TypeError, match=f"{model.__name__} writes must go through guarded_set"):
         getattr(instance, method)()
 
 
-def test_mixin_leaves_insert_and_delete_to_beanie():
+@pytest.mark.parametrize("model", [ExtendedMCPServer, A2AAgent])
+def test_mixin_leaves_insert_and_delete_to_beanie(model: type[Document]) -> None:
     for method in ("insert", "delete"):
         assert method not in GuardedDocumentMixin.__dict__
-        assert getattr(_GuardedModel, method) is getattr(Document, method)
+        assert getattr(model, method) is getattr(Document, method)
 
 
 # --------------------------------------------------------------------------------------

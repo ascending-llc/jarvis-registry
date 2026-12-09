@@ -24,6 +24,7 @@ load_dotenv()
 # Import encryption utilities
 from registry.utils.crypto_utils import encrypt_value
 from registry_pkgs.core.config import MongoConfig
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import ExtendedMCPServer
 
@@ -88,9 +89,12 @@ async def encrypt_oauth_client_secrets():
 
         # Encrypt the client_secret
         try:
+            snapshot = server.updatedAt
             encrypted_secret = encrypt_value(str(client_secret))
             server.config["oauth"]["client_secret"] = encrypted_secret
-            await server.save()
+            if not await guarded_set(server, expected={"updatedAt": snapshot}):
+                print(f"  {server.serverName}: changed concurrently, re-run")
+                continue
             total_updated += 1
             print(f"  ✓ {server.serverName}: encrypted and saved")
         except Exception as e:

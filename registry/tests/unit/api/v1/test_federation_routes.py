@@ -597,6 +597,8 @@ async def test_sync_federation_dry_run_returns_preview_response(sample_user_cont
     assert result.dryRun is True
     assert result.summary.discoveredMcpServers == 2
     assert result.summary.createdAgents == 1
+    assert result.summary.conflictSkippedMcpServers == 0
+    assert result.summary.conflictSkippedAgents == 0
     assert response.status_code == http_status.HTTP_200_OK
     federation_sync_service.preview_manual_sync.assert_awaited_once_with(
         federation=sample_federation,
@@ -770,16 +772,18 @@ async def test_list_federations_includes_last_sync(sample_federation, sample_use
                 startedAt=now,
                 finishedAt=now,
                 summary=SimpleNamespace(
-                    discoveredMcpServers=2,
-                    discoveredAgents=1,
+                    discoveredMcpServers=3,
+                    discoveredAgents=3,
                     createdMcpServers=1,
                     updatedMcpServers=1,
                     deletedMcpServers=0,
                     unchangedMcpServers=0,
+                    conflictSkippedMcpServers=1,
                     createdAgents=1,
                     updatedAgents=0,
                     deletedAgents=0,
                     unchangedAgents=0,
+                    conflictSkippedAgents=2,
                     mongoApplyFailedMcpServers=1,
                     mongoApplyFailedAgents=0,
                     errors=0,
@@ -812,7 +816,9 @@ async def test_list_federations_includes_last_sync(sample_federation, sample_use
     assert result.federations[0].lastSync.jobType == FederationJobType.FULL_SYNC
     assert result.federations[0].lastSync.status == FederationSyncStatus.SUCCESS
     assert result.federations[0].lastSync.summary is not None
-    assert result.federations[0].lastSync.summary.discoveredMcpServers == 2
+    assert result.federations[0].lastSync.summary.discoveredMcpServers == 3
+    assert result.federations[0].lastSync.summary.conflictSkippedMcpServers == 1
+    assert result.federations[0].lastSync.summary.conflictSkippedAgents == 2
     assert result.federations[0].lastSync.summary.mongoApplyFailedMcpServers == 1
     assert result.federations[0].lastSync.summary.mongoApplyFailedAgents == 0
 

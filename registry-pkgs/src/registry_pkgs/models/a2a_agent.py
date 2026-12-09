@@ -67,6 +67,7 @@ from langchain_core.documents import Document as LangChainDocument
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_serializer, model_validator
 from pymongo import IndexModel
 
+from ..database.guarded_write import GuardedDocumentMixin
 from .enums import A2AEntityType
 from .federation import AgentCoreRuntimeAccessConfig
 from .federation_metadata import (
@@ -202,7 +203,7 @@ class WellKnownConfig(BaseModel):
 # ========== Main Document ==========
 
 
-class A2AAgent(Document):
+class A2AAgent(GuardedDocumentMixin, Document):
     """
     MongoDB Document for A2A Agents using official a2a-sdk.
 
@@ -325,7 +326,7 @@ class A2AAgent(Document):
     def refresh_content_hash(self):
         """Recompute vectorContentHash before every write.
 
-        Service layer captures the hash before .save() and compares after to decide whether to
+        The service layer compares the hash before and after a write to decide whether to
         call sync_to_vector_db (full rebuild) or sync_entity_metadata (patch with a doc-count check).
         This contract holds as long as config.enabled is NOT included in page_content — if
         to_documents() ever embeds those fields, toggle paths will incorrectly trigger full syncs.

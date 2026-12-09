@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from pymongo import ReturnDocument
 from pymongo.asynchronous.client_session import AsyncClientSession
 
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.database.leased_job import Lease, LeaseLostError, run_with_lease
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.federation.azure_foundry_client_cache import AzureFoundryClientCache
@@ -36,6 +37,8 @@ from registry_pkgs.models.federation import (
     FederationStats,
 )
 from registry_pkgs.models.federation_metadata import (
+    AgentCoreFederationMetadata,
+    AzureFoundryFederationMetadata,
     FederationMetadata,
     detect_runtime_version_change,
     extract_enrichment_error,
@@ -48,6 +51,7 @@ from registry_pkgs.models.federation_sync_job import (
 )
 from registry_pkgs.models.mcp_resource_capture import RESOURCE_CAPTURE_KEY, resource_capture_revision
 
+from ..constants import SYNC_MARKER_FIELDS
 from ..core.config import settings
 from ..utils.concurrency import run_bounded
 from .background_task_tracker import BackgroundTaskTracker, TrackerShutdownError
@@ -159,6 +163,12 @@ class _ConflictOutcome(Enum):
     SKIP_WITH_ERROR = auto()
 
 
+class _UpdateOutcome(Enum):
+    UPDATED = auto()
+    CONFLICT_SKIPPED = auto()
+    DELETED_SKIPPED = auto()
+
+
 @dataclass
 class VectorSyncOutcome:
     """Per-ARN vector sync results, split by whether the ARN was part of this sync's changes."""
@@ -219,8 +229,7 @@ class FederationSyncPlan:
     discovered_a2a_count: int
     # The six operational fields below (mcp, a2a) * (creates, updates, pre_existing_acl_targets)
     # are all collected into resources_for_acl_inheritance during _apply_sync_plan.
-    # Pre-existing resources have IDs available immediately; creates/updates get their IDs
-    # after DB insert/save, which is why they're tracked separately.
+    # Creates and updates are considered for ACL inheritance after their write outcome is known.
     mcp_creates: list[tuple[Any, str]] = field(default_factory=list)
     mcp_updates: list[tuple[Any, Any, str]] = field(default_factory=list)
     mcp_deletes: list[tuple[Any, str | None]] = field(default_factory=list)
@@ -422,8 +431,8 @@ class FederationSyncService:
         Each resource write is individually atomic (single-document).  Per-resource
         failures are captured in ``FederationApplySummary`` counters and the loop
         continues.  Vector sync (step 4) already isolates failures via
-        ``VectorSyncOutcome``.  The job is reported as successful as long as at
-        least one resource fully completes the pipeline (or nothing was discovered).
+        ``VectorSyncOutcome``.  Finalization counts updates skipped due to conflicts
+        toward ``importedTotal``, so a run can succeed even if every update was skipped.
         """
         # Guard before any Mongo/vector write: a federation sync mid-reindex would re-embed with the
         # old model / leave orphan vectors the sweep won't clean up. Direct callers (update/manual
@@ -1782,51 +1791,103 @@ class FederationSyncService:
             ),
         ]
 
-        async def _update_one(item: _UpdateItem) -> None:
-            if item.kind == "mcp":
-                self._copy_mcp_update_fields(item.existing, item.discovered)
-            else:
-                self._copy_a2a_update_fields(item.existing, item.discovered)
-            # Mark pending in the same save; the post-commit vector step clears it on success.
-            item.existing.vectorSyncPendingAt = datetime.now(UTC)
-            item.existing.vectorSyncAttempts = 0
-            await item.existing.save()
-
         outcomes = await run_bounded(
             items,
-            _update_one,
+            self._update_one,
             limit=settings.federation_mongo_apply_max_concurrency,
         )
+        summary = mutation_result.summary
         for outcome in outcomes:
             item = outcome.item
-            if outcome.ok:
+            if not outcome.ok:
+                self._record_write_failure(
+                    summary=summary,
+                    kind=item.kind,
+                    operation="update",
+                    remote_id=item.remote_id,
+                    federation_id=sync_plan.federation_id,
+                    error=outcome.error,
+                )
+                continue
+
+            if outcome.result is _UpdateOutcome.UPDATED:
                 changed = (
                     mutation_result.changed_mcp_runtime_arns
                     if item.kind == "mcp"
                     else mutation_result.changed_a2a_runtime_arns
                 )
-                resource_type = ResourceType.MCPSERVER if item.kind == "mcp" else ResourceType.REMOTE_AGENT
                 changed.add(item.remote_id)
+            else:
+                if item.kind == "mcp":
+                    summary.updatedMcpServers -= 1
+                    summary.conflictSkippedMcpServers += 1
+                else:
+                    summary.updatedAgents -= 1
+                    summary.conflictSkippedAgents += 1
+                logger.info(
+                    "Skipped concurrent federation update: federation_id=%s runtime_arn=%s outcome=%s",
+                    sync_plan.federation_id,
+                    item.remote_id,
+                    outcome.result.name,
+                )
+            if outcome.result is not _UpdateOutcome.DELETED_SKIPPED:
+                resource_type = ResourceType.MCPSERVER if item.kind == "mcp" else ResourceType.REMOTE_AGENT
                 resources_for_acl_inheritance.append((resource_type, item.existing.id))
-                continue
 
-            self._record_write_failure(
-                summary=mutation_result.summary,
-                kind=item.kind,
-                operation="update",
-                remote_id=item.remote_id,
-                federation_id=sync_plan.federation_id,
-                error=outcome.error,
-            )
+    async def _update_one(self, item: _UpdateItem) -> _UpdateOutcome:
+        async def try_update(target: ExtendedMCPServer | A2AAgent) -> bool:
+            snapshot = target.updatedAt
+            if isinstance(target, A2AAgent):
+                self._copy_a2a_update_fields(target, item.discovered)
+            else:
+                self._copy_mcp_update_fields(target, item.discovered)
+            target.vectorSyncPendingAt = datetime.now(UTC)
+            target.vectorSyncAttempts = 0
+            return await guarded_set(target, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS)
+
+        if await try_update(item.existing):
+            return _UpdateOutcome.UPDATED
+
+        model = type(item.existing)
+        resource_id = item.existing.id
+        fresh = await model.get(resource_id)
+        if fresh is None:
+            return _UpdateOutcome.DELETED_SKIPPED
+        if await try_update(fresh):
+            return _UpdateOutcome.UPDATED
+
+        # A deletion after the re-read also misses the guard. Only surviving resources inherit ACLs.
+        remaining = await model.get_pymongo_collection().find_one({"_id": resource_id}, {"_id": 1})
+        return _UpdateOutcome.DELETED_SKIPPED if remaining is None else _UpdateOutcome.CONFLICT_SKIPPED
 
     @staticmethod
-    def _copy_mcp_update_fields(existing: Any, discovered: Any) -> None:
+    def _runtime_ready(metadata: FederationMetadata | None) -> bool | None:
+        if isinstance(metadata, AgentCoreFederationMetadata):
+            return metadata.runtimeStatus == "READY"
+        if isinstance(metadata, AzureFoundryFederationMetadata):
+            return (metadata.status or "active").lower() == "active"
+        return None
+
+    @classmethod
+    def _resolved_enabled(
+        cls, previous: bool, old_metadata: FederationMetadata | None, new_metadata: FederationMetadata | None
+    ) -> bool:
+        if cls._runtime_ready(old_metadata) is True and cls._runtime_ready(new_metadata) is False:
+            return False
+        return previous
+
+    @classmethod
+    def _copy_mcp_update_fields(cls, existing: ExtendedMCPServer, discovered: ExtendedMCPServer) -> None:
         existing.serverName = discovered.serverName
         existing.normalizedServerName = normalize_server_name(discovered.serverName)
         existing.path = discovered.path
         existing.tags = list(discovered.tags or [])
         previous = existing.config or {}
         config = dict(discovered.config or {})
+        if (enabled := previous.get("enabled")) is not None:
+            config["enabled"] = cls._resolved_enabled(
+                enabled, existing.federationMetadata, discovered.federationMetadata
+            )
         # Enrichment leaves out a listing that failed this time; keep the stored one rather than wiping it.
         for key in _MCP_CAPTURED_LISTING_KEYS:
             if key not in config and key in previous:
@@ -1840,21 +1901,29 @@ class FederationSyncService:
         existing.numTools = discovered.numTools
         existing.federationMetadata = discovered.federationMetadata
 
-    @staticmethod
-    def _copy_a2a_update_fields(existing: Any, discovered: Any) -> None:
+    @classmethod
+    def _copy_a2a_update_fields(cls, existing: A2AAgent, discovered: A2AAgent) -> None:
         existing.path = discovered.path
         existing.card = discovered.card
         existing.tags = list(discovered.tags or [])
         existing.wellKnown = discovered.wellKnown
-        existing.federationMetadata = discovered.federationMetadata
-        if discovered.config and existing.config:
-            if hasattr(discovered.config, "type"):
-                existing.config.type = discovered.config.type
-            if hasattr(discovered.config, "runtimeAccess"):
-                existing.config.runtimeAccess = discovered.config.runtimeAccess
-            existing.config.enabled = discovered.config.enabled
+        config = existing.config
+        if discovered.config and config:
+            config.type = discovered.config.type
+            config.runtimeAccess = discovered.config.runtimeAccess
+            if "enabled" in config.model_fields_set:
+                config.enabled = cls._resolved_enabled(
+                    config.enabled, existing.federationMetadata, discovered.federationMetadata
+                )
+            else:
+                # Beanie puts the model default False in the baseline even when BSON lacks the field.
+                # Restore its absence so the diff writes the discovered value, including False.
+                if (baseline := existing.get_saved_state()) is not None:
+                    baseline["config"].pop("enabled", None)
+                config.enabled = discovered.config.enabled
         elif discovered.config:
             existing.config = discovered.config
+        existing.federationMetadata = discovered.federationMetadata
 
     def _record_write_failure(
         self,
@@ -2298,11 +2367,13 @@ class FederationSyncService:
             apply_summary.createdMcpServers
             + apply_summary.updatedMcpServers
             + apply_summary.unchangedMcpServers
+            + apply_summary.conflictSkippedMcpServers
             - apply_summary.vectorSyncFailedMcpServers
             - apply_summary.mongoApplyFailedMcpServers
             + apply_summary.createdAgents
             + apply_summary.updatedAgents
             + apply_summary.unchangedAgents
+            + apply_summary.conflictSkippedAgents
             - apply_summary.vectorSyncFailedAgents
             - apply_summary.mongoApplyFailedAgents
         )
@@ -2454,11 +2525,13 @@ class FederationSyncService:
                 deletedMcpServers=apply_summary.deletedMcpServers,
                 unchangedMcpServers=apply_summary.unchangedMcpServers,
                 skippedMcpServers=apply_summary.skippedMcpServers,
+                conflictSkippedMcpServers=apply_summary.conflictSkippedMcpServers,
                 createdAgents=apply_summary.createdAgents,
                 updatedAgents=apply_summary.updatedAgents,
                 deletedAgents=apply_summary.deletedAgents,
                 unchangedAgents=apply_summary.unchangedAgents,
                 skippedAgents=apply_summary.skippedAgents,
+                conflictSkippedAgents=apply_summary.conflictSkippedAgents,
                 vectorSyncFailedMcpServers=apply_summary.vectorSyncFailedMcpServers,
                 vectorSyncFailedAgents=apply_summary.vectorSyncFailedAgents,
                 mongoApplyFailedMcpServers=apply_summary.mongoApplyFailedMcpServers,
