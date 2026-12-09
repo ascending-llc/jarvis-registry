@@ -24,16 +24,19 @@ LangChain VectorStore (Weaviate)                                  ← Native DB 
 
 ### Hash-gated sync (service layer)
 
-`vectorContentHash` (SHA-256 of all `page_content` sorted and joined) is recomputed on every
-MongoDB save via a `@before_event` hook on both `ExtendedMCPServer` and `A2AAgent`.
-
-The service layer captures the hash before `.save()` and compares after to decide what to do:
+A Beanie hook recomputes `vectorContentHash` (SHA-256 of all `page_content` sorted and joined)
+when `guarded_set` updates an `ExtendedMCPServer` or `A2AAgent`. The service compares the stored
+hash with the new hash after a successful write.
 
 ```python
+snapshot = server.updatedAt
 old_hash = server.vectorContentHash
+had_pending_sync = server.vectorSyncPendingAt is not None
 marker = _mark_vector_sync_pending(server)   # pending marker commits with the change
-await server.save()                          # @before_event recomputes hash
-schedule_vector_sync(VectorSyncPlan(doc=server, marker=marker, full_resync=server.vectorContentHash != old_hash))
+if not await guarded_set(server, expected={"updatedAt": snapshot}, force_fields=SYNC_MARKER_FIELDS):
+    raise ConcurrentModificationException("The server changed or was deleted during update")
+plan = VectorSyncPlan(doc=server, marker=marker, full_resync=had_pending_sync or server.vectorContentHash != old_hash)
+schedule_vector_sync(plan)
 ```
 
 `schedule_vector_sync` runs `sync_pending_vectors` (`registry/services/vector_sync_helpers.py`)

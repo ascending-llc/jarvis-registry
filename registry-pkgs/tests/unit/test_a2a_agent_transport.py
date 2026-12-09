@@ -6,7 +6,9 @@ import pytest
 from a2a.types import AgentCard, AgentInterface, TransportProtocol
 from beanie import Insert, PydanticObjectId, Replace, Save, SaveChanges, Update
 from beanie.odm.actions import ActionDirections, ActionRegistry, EventTypes
+from beanie.odm.settings.document import DocumentSettings
 
+from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models.a2a_agent import (
     A2AAgent,
     NoSupportedTransportError,
@@ -174,15 +176,19 @@ async def test_insert_rejects_grpc_only_card_before_persistence(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_save_rejects_card_mutated_to_grpc_only_before_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_guarded_set_rejects_card_mutated_to_grpc_only_before_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     get_collection = Mock()
-    monkeypatch.setattr(A2AAgent, "validate_self", _skip_document_validation)
+    monkeypatch.setattr(A2AAgent, "_document_settings", DocumentSettings(use_state_management=True, keep_nulls=False))
     monkeypatch.setattr(A2AAgent, "get_pymongo_collection", classmethod(lambda _cls: get_collection()))
     monkeypatch.setattr(ActionRegistry, "run_actions", classmethod(_run_transport_validation_before_write))
     agent = _agent(_card(TransportProtocol.jsonrpc))
+    agent._save_state()
+    snapshot = agent.updatedAt
     agent.card = _card(TransportProtocol.grpc, [_interface(TransportProtocol.grpc, "grpc")])
 
     with pytest.raises(NoSupportedTransportError):
-        await agent.save()
+        await guarded_set(agent, expected={"updatedAt": snapshot})
 
     get_collection.assert_not_called()

@@ -85,6 +85,37 @@ async def test_finalize_marks_success_with_error_message_when_some_resources_imp
 
 
 @pytest.mark.asyncio
+async def test_finalize_all_conflict_skipped_as_success(
+    federation_sync_service: FederationSyncService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    federation = _make_federation(FederationProviderType.AWS_AGENTCORE, {"region": "us-east-1"})
+    job = SimpleNamespace(
+        id=PydanticObjectId(),
+        jobType="full_sync",
+        startedAt=datetime.now(UTC),
+        discoverySummary=SimpleNamespace(discoveredMcpServers=1, discoveredAgents=2),
+    )
+    summary = FederationApplySummary(conflictSkippedMcpServers=1, conflictSkippedAgents=2)
+    monkeypatch.setattr(
+        "registry.services.federation_sync_service.ExtendedMCPServer.find", lambda *a, **kw: _FakeQuery([])
+    )
+    federation_sync_service.federation_crud_service.mark_sync_success = AsyncMock()
+    federation_sync_service.federation_job_service.mark_success = AsyncMock()
+
+    await federation_sync_service._finalize_sync_status(
+        federation, job, FederationSyncMutationResult(summary=summary), VectorSyncOutcome(), lease=_TEST_LEASE
+    )
+
+    federation_sync_service.federation_job_service.mark_success.assert_awaited_once_with(job, _TEST_LEASE, message=None)
+    _, last_sync, stats = federation_sync_service.federation_crud_service.mark_sync_success.await_args.args
+    assert last_sync.status == FederationSyncStatus.SUCCESS
+    assert last_sync.summary.conflictSkippedMcpServers == 1
+    assert last_sync.summary.conflictSkippedAgents == 2
+    assert stats.importedTotal == 3
+    assert stats.unimportedTotal == 0
+
+
+@pytest.mark.asyncio
 async def test_finalize_combines_apply_and_vector_errors_into_summary(
     federation_sync_service: FederationSyncService,
     monkeypatch,
