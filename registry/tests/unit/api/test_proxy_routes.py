@@ -6,6 +6,7 @@ format. These tests verify that both handlers reject non-ObjectId user_id values
 """
 
 import asyncio
+import gzip
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
@@ -1138,17 +1139,15 @@ _ATTACKER_TRACE_HEADERS = [
 ]
 
 
-async def test_get_proxy_strips_client_trace_headers_and_creates_span(monkeypatch):
-    import httpx2
-
-    from registry.api import proxy_routes
-
-    exporter = _tracer_with_exporter(monkeypatch)
+async def _run_get_proxy_and_capture(
+    monkeypatch, request_headers: list[tuple[bytes, bytes]]
+) -> tuple[Response, dict[str, str]]:
+    """Drive dynamic_mcp_get_proxy against a recording SSE stream; return (response, downstream headers)."""
     monkeypatch.setattr(
         proxy_routes, "build_authenticated_headers", AsyncMock(side_effect=lambda **kw: dict(kw["additional_headers"]))
     )
 
-    captured: dict = {}
+    captured: dict[str, Any] = {}
 
     class _Ctx:
         async def __aenter__(self):
@@ -1158,7 +1157,7 @@ async def test_get_proxy_strips_client_trace_headers_and_creates_span(monkeypatc
                 aiter_bytes=lambda: iter(()),
             )
 
-        async def __aexit__(self, *a):
+        async def __aexit__(self, *args):
             return False
 
     def fake_stream(method, url, headers=None, content=None, timeout=None):
@@ -1175,13 +1174,11 @@ async def test_get_proxy_strips_client_trace_headers_and_creates_span(monkeypatc
         "server": ("testserver", 80),
         "path": f"/proxy/server/{VALID_OBJECT_ID}/github",
         "query_string": b"",
-        "headers": [(b"accept", b"text/event-stream"), *_ATTACKER_TRACE_HEADERS],
+        "headers": request_headers,
         "path_params": {"user_id": VALID_OBJECT_ID, "server_path": "github"},
     }
-    request = Request(scope, receive=_proxy_receive())
-
     resp = await dynamic_mcp_get_proxy(
-        request=request,
+        request=Request(scope, receive=_proxy_receive()),
         user_id=VALID_OBJECT_ID,
         server_path="github",
         auth_context=_AUTH_CONTEXT,
@@ -1190,23 +1187,12 @@ async def test_get_proxy_strips_client_trace_headers_and_creates_span(monkeypatc
         proxy_client=proxy_client,
         acl_service=_acl_service(),
     )
-
-    assert resp.status_code == 200
-    headers = captured["headers"]
-    assert "traceparent" in headers
-    assert headers.get("traceparent") != "00-11111111111111111111111111111111-2222222222222222-01"
-    assert "attacker" not in headers.get("baggage", "")
-    assert "tracestate" not in headers
-    assert any(s.name == "proxy.dynamic_mcp_get_proxy" for s in exporter.get_finished_spans())
+    return resp, captured["headers"]
 
 
-async def test_forward_a2a_strips_client_trace_headers_and_creates_span(monkeypatch):
-    from registry.api import proxy_routes
-    from registry_pkgs.core import a2a_http
-
-    exporter = _tracer_with_exporter(monkeypatch)
-
-    captured: dict = {}
+async def _run_a2a_and_capture(request_headers: list[tuple[bytes, bytes]]) -> tuple[Response, dict[str, str]]:
+    """Drive _forward_a2a against a recording JSON response; return (response, downstream headers)."""
+    captured: dict[str, Any] = {}
 
     class _Ctx:
         async def __aenter__(self):
@@ -1216,7 +1202,7 @@ async def test_forward_a2a_strips_client_trace_headers_and_creates_span(monkeypa
                 aread=AsyncMock(return_value=b"{}"),
             )
 
-        async def __aexit__(self, *a):
+        async def __aexit__(self, *args):
             return False
 
     def fake_stream(method, url, headers=None, content=None, params=None, timeout=None):
@@ -1231,17 +1217,41 @@ async def test_forward_a2a_strips_client_trace_headers_and_creates_span(monkeypa
         "method": "POST",
         "scheme": "http",
         "server": ("testserver", 80),
-        "path": "/gateway/proxy/a2a/test-agent",
+        "path": "/proxy/a2a/test-agent",
         "query_string": b"",
-        "headers": [(b"authorization", b"Bearer caller-token"), *_ATTACKER_TRACE_HEADERS],
+        "headers": request_headers,
         "path_params": {"agent_path": "test-agent"},
     }
-    request = Request(scope, receive=_proxy_receive())
+    resp = await proxy_routes._forward_a2a(
+        Request(scope, receive=_proxy_receive()),
+        "https://agent.example.com/a2a",
+        proxy_client,
+        "test-agent",
+    )
+    return resp, captured["headers"]
 
-    resp = await proxy_routes._forward_a2a(request, "https://agent.example.com/a2a", proxy_client, "test-agent")
+
+async def test_get_proxy_strips_client_trace_headers_and_creates_span(monkeypatch):
+    exporter = _tracer_with_exporter(monkeypatch)
+
+    resp, headers = await _run_get_proxy_and_capture(
+        monkeypatch, [(b"accept", b"text/event-stream"), *_ATTACKER_TRACE_HEADERS]
+    )
 
     assert resp.status_code == 200
-    headers = captured["headers"]
+    assert "traceparent" in headers
+    assert headers.get("traceparent") != "00-11111111111111111111111111111111-2222222222222222-01"
+    assert "attacker" not in headers.get("baggage", "")
+    assert "tracestate" not in headers
+    assert any(s.name == "proxy.dynamic_mcp_get_proxy" for s in exporter.get_finished_spans())
+
+
+async def test_forward_a2a_strips_client_trace_headers_and_creates_span(monkeypatch):
+    exporter = _tracer_with_exporter(monkeypatch)
+
+    resp, headers = await _run_a2a_and_capture([(b"authorization", b"Bearer caller-token"), *_ATTACKER_TRACE_HEADERS])
+
+    assert resp.status_code == 200
     assert "traceparent" in headers
     assert headers.get("traceparent") != "00-11111111111111111111111111111111-2222222222222222-01"
     assert "attacker" not in headers.get("baggage", "")
@@ -1254,7 +1264,6 @@ async def test_forward_a2a_strips_client_trace_headers_and_creates_span(monkeypa
 _DOWNSTREAM_CHALLENGE = (
     'Bearer resource_metadata="https://mcp.atlassian.com/.well-known/oauth-protected-resource/v2/mcp"'
 )
-
 
 _SSE_EVENT = b'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
 
@@ -2575,3 +2584,242 @@ class TestGetProxyMetrics:
 
         recorded.request.assert_called_once()
         recorded.server_request.assert_not_called()
+
+
+_DISALLOWED_CALLER_HEADERS = [
+    (b"cookie", b"session=secret"),
+    (b"x-api-key", b"caller-api-key"),
+    (b"metadata-flavor", b"Google"),
+    (b"x-aws-ec2-metadata-token", b"imds-token"),
+    (b"x-forwarded-for", b"10.0.0.1"),
+    (b"authorization", b"Bearer caller-token"),
+]
+
+
+async def test_mcp_post_proxy_forwards_only_allowlisted_headers(monkeypatch):
+    allowed = [
+        (b"content-type", b"application/json"),
+        (b"mcp-protocol-version", b"2025-06-18"),
+        (b"mcp-session-id", b"sess-123"),
+        (b"last-event-id", b"evt-42"),
+        # A2A-only: the MCP POST route parses the body before forwarding it.
+        (b"content-encoding", b"gzip"),
+    ]
+    headers, _ = await _run_proxy_and_capture(
+        monkeypatch,
+        {"jsonrpc": "2.0", "method": "tools/list", "id": 1},
+        extra_headers=[*_DISALLOWED_CALLER_HEADERS, *allowed],
+    )
+
+    lowered = {k.lower(): v for k, v in headers.items()}
+    for name, _ in _DISALLOWED_CALLER_HEADERS:
+        assert name.decode() not in lowered
+
+    assert lowered["accept"] == "text/event-stream"
+    assert lowered["content-type"] == "application/json"
+    assert lowered["mcp-protocol-version"] == "2025-06-18"
+    assert lowered["mcp-session-id"] == "sess-123"
+    assert lowered["last-event-id"] == "evt-42"
+    assert "content-encoding" not in lowered
+
+
+async def test_mcp_get_proxy_forwards_only_allowlisted_headers(monkeypatch):
+    resp, headers = await _run_get_proxy_and_capture(
+        monkeypatch,
+        [
+            (b"accept", b"text/event-stream"),
+            (b"content-type", b"application/json"),
+            (b"mcp-protocol-version", b"2025-06-18"),
+            (b"mcp-session-id", b"sess-get-1"),
+            (b"last-event-id", b"evt-99"),
+            *_DISALLOWED_CALLER_HEADERS,
+        ],
+    )
+
+    assert resp.status_code == 200
+    lowered = {k.lower(): v for k, v in headers.items()}
+    for name, _ in _DISALLOWED_CALLER_HEADERS:
+        assert name.decode() not in lowered
+
+    assert lowered["accept"] == "text/event-stream"
+    assert lowered["content-type"] == "application/json"
+    assert lowered["mcp-protocol-version"] == "2025-06-18"
+    assert lowered["mcp-session-id"] == "sess-get-1"
+    assert lowered["last-event-id"] == "evt-99"
+
+
+async def test_mcp_post_proxy_ignores_caller_identity_headers(monkeypatch):
+    monkeypatch.setattr(
+        "registry.api.proxy_routes._parse_json_rpc_body",
+        AsyncMock(return_value={"jsonrpc": "2.0", "method": "tools/list", "id": 1}),
+    )
+    monkeypatch.setattr(
+        "registry_pkgs.oauth.headers.build_complete_headers_for_server",
+        AsyncMock(return_value={}),
+    )
+
+    captured: dict[str, Any] = {}
+
+    class _Ctx:
+        async def __aenter__(self):
+            return SimpleNamespace(
+                headers=httpx2.Headers({"content-type": "application/json"}),
+                status_code=200,
+                aread=AsyncMock(return_value=b'{"jsonrpc":"2.0","id":1,"result":{}}'),
+            )
+
+        async def __aexit__(self, *args):
+            return False
+
+    def fake_stream(method, url, headers=None, content=None):
+        captured["headers"] = headers
+        return _Ctx()
+
+    proxy_client = Mock()
+    proxy_client.stream = fake_stream
+
+    auth_context = {**_AUTH_CONTEXT, "scopes": ["mcp-read"]}
+    spoofed = [
+        (b"x-user-id", b"other"),
+        (b"x-username", b"other"),
+        (b"x-scopes", b"admin"),
+    ]
+    resp = await dynamic_mcp_post_proxy(
+        request=_proxy_post_request(spoofed),
+        user_id=VALID_OBJECT_ID,
+        server_path="github",
+        auth_context=auth_context,
+        server_service=_server_service(_make_server(enabled=True)),
+        oauth_service=Mock(),
+        proxy_client=proxy_client,
+        acl_service=_acl_service(),
+        consent_store=_consent_store(has_server_consent=True),
+    )
+
+    assert resp.status_code == 200
+    lowered = {k.lower(): v for k, v in captured["headers"].items()}
+    assert lowered["x-user-id"] == VALID_OBJECT_ID
+    assert lowered["x-username"] == "test"
+    assert lowered["x-scopes"] == "mcp-read"
+
+
+async def test_forward_a2a_plain_client_forwards_only_allowlisted_headers():
+    resp, headers = await _run_a2a_and_capture(
+        [
+            (b"accept", b"application/json"),
+            (b"content-type", b"application/json"),
+            (b"content-encoding", b"gzip"),
+            (b"a2a-version", b"1.0"),
+            (b"a2a-extensions", b"ext-v1"),
+            (b"x-a2a-extensions", b"ext-v03"),
+            (b"last-event-id", b"evt-7"),
+            *_DISALLOWED_CALLER_HEADERS,
+        ]
+    )
+
+    assert resp.status_code == 200
+    lowered = {k.lower(): v for k, v in headers.items()}
+    for name, _ in _DISALLOWED_CALLER_HEADERS:
+        assert name.decode() not in lowered
+
+    assert lowered["accept"] == "application/json"
+    assert lowered["content-type"] == "application/json"
+    assert lowered["content-encoding"] == "gzip"
+    assert lowered["a2a-version"] == "1.0"
+    assert lowered["a2a-extensions"] == "ext-v1"
+    assert lowered["x-a2a-extensions"] == "ext-v03"
+    assert lowered["last-event-id"] == "evt-7"
+
+
+async def test_forward_a2a_relays_encoded_body_with_its_content_encoding():
+    payload = b'{"jsonrpc":"2.0","method":"message/send","id":1}'
+    encoded = gzip.compress(payload)
+    recorded: list[a2a_http.Request] = []
+
+    def handler(req: a2a_http.Request) -> a2a_http.Response:
+        recorded.append(req)
+        return a2a_http.Response(200, json={"ok": True})
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": encoded, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "path": "/proxy/a2a/test-agent",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-encoding", b"gzip"),
+        ],
+        "path_params": {"agent_path": "test-agent"},
+    }
+    async with a2a_http.AsyncClient(transport=a2a_http.MockTransport(handler)) as client:
+        resp = await proxy_routes._forward_a2a(
+            Request(scope, receive=receive),
+            "https://agent.example.com/a2a",
+            client,
+            "test-agent",
+        )
+
+    assert resp.status_code == 200
+    assert len(recorded) == 1
+    assert recorded[0].headers.get("content-encoding") == "gzip"
+    assert gzip.decompress(recorded[0].content) == payload
+
+
+async def test_forward_a2a_auth_client_sends_only_client_authorization():
+    recorded: list[a2a_http.Request] = []
+
+    class _StubJwtAuth(a2a_http.Auth):
+        def auth_flow(self, request: a2a_http.Request):
+            request.headers["Authorization"] = "Bearer runtime-jwt"
+            yield request
+
+    def handler(req: a2a_http.Request) -> a2a_http.Response:
+        recorded.append(req)
+        return a2a_http.Response(200, json={"ok": True})
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "path": "/proxy/a2a/test-agent",
+        "query_string": b"",
+        "headers": [
+            (b"accept", b"application/json"),
+            (b"authorization", b"Bearer caller-token"),
+            (b"cookie", b"session=secret"),
+        ],
+        "path_params": {"agent_path": "test-agent"},
+    }
+    async with a2a_http.AsyncClient(transport=a2a_http.MockTransport(handler), auth=_StubJwtAuth()) as client:
+        resp = await proxy_routes._forward_a2a(
+            Request(scope, receive=_proxy_receive()),
+            "https://agent.example.com/a2a",
+            client,
+            "test-agent",
+        )
+
+    assert resp.status_code == 200
+    assert len(recorded) == 1
+    assert recorded[0].headers.get("authorization") == "Bearer runtime-jwt"
+    assert "cookie" not in recorded[0].headers
+
+
+async def test_forward_a2a_joins_duplicate_allowlisted_headers():
+    resp, headers = await _run_a2a_and_capture(
+        [
+            (b"accept", b"application/json"),
+            (b"accept", b"text/event-stream"),
+            (b"a2a-extensions", b"ext-a"),
+            (b"a2a-extensions", b"ext-b"),
+        ]
+    )
+
+    assert resp.status_code == 200
+    assert headers["accept"] == "application/json, text/event-stream"
+    assert headers["a2a-extensions"] == "ext-a, ext-b"
