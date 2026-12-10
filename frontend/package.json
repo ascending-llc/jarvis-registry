@@ -5,6 +5,8 @@
   "dependencies": {
     "@ascending-inc/jarvis-embed": "0.1.6",
     "@dagrejs/dagre": "^3.0.0",
+    "@embedpdf/engine": "^3.6.0",
+    "@embedpdf/react": "^3.6.0",
     "@headlessui/react": "^1.7.17",
     "@heroicons/react": "^2.0.18",
     "@tailwindcss/forms": "^0.5.7",

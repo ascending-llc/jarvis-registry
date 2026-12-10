@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import SERVICES from '@/services';
 import { getErrorMessage } from '@/utils/getErrorMessage';
+
+// EmbedPDF is only loaded when a PDF is actually opened.
+const SkillPdfViewer = lazy(() => import('./SkillPdfViewer'));
 
 type SkillPdfPreviewProps = {
   skillId: string;
@@ -9,7 +12,7 @@ type SkillPdfPreviewProps = {
 
 type PdfPreviewState =
   | { status: 'loading' }
-  | { status: 'ready'; url: string }
+  | { status: 'ready'; url: string; bytes: Uint8Array }
   | { status: 'unavailable' | 'error'; message: string };
 
 const SkillPdfPreview = ({ skillId, path }: SkillPdfPreviewProps) => {
@@ -23,14 +26,16 @@ const SkillPdfPreview = ({ skillId, path }: SkillPdfPreviewProps) => {
     setState({ status: 'loading' });
 
     SERVICES.SKILL.getSkillPdf(skillId, path, controller.signal)
-      .then(result => {
+      .then(async result => {
         if (controller.signal.aborted) return;
         if ('unavailableReason' in result) {
           setState({ status: 'unavailable', message: result.unavailableReason });
           return;
         }
+        const bytes = new Uint8Array(await result.pdf.arrayBuffer());
+        if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(result.pdf);
-        setState({ status: 'ready', url: objectUrl });
+        setState({ status: 'ready', url: objectUrl, bytes });
       })
       .catch(error => {
         if (controller.signal.aborted) return;
@@ -70,21 +75,16 @@ const SkillPdfPreview = ({ skillId, path }: SkillPdfPreviewProps) => {
     );
   }
 
-  const canEmbedPdf = navigator.pdfViewerEnabled !== false;
   return (
-    <div>
-      <div className='flex flex-wrap items-center justify-end gap-3 px-4 py-2'>
-        {!canEmbedPdf && (
-          <p role='status' className='mr-auto text-sm text-[var(--jarvis-muted)]'>
-            Inline PDF viewing is unavailable in this browser.
-          </p>
-        )}
-        <a href={state.url} download={filename} className='btn-secondary text-xs'>
-          Download PDF
-        </a>
-      </div>
-      {canEmbedPdf && <iframe src={state.url} title={filename} className='block h-[clamp(24rem,70vh,58rem)] w-full' />}
-    </div>
+    <Suspense
+      fallback={
+        <div role='status' className='text-sm text-[var(--jarvis-muted)]'>
+          Loading PDF viewer...
+        </div>
+      }
+    >
+      <SkillPdfViewer bytes={state.bytes} url={state.url} filename={filename} />
+    </Suspense>
   );
 };
 
