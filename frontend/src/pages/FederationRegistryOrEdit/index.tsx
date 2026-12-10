@@ -25,7 +25,9 @@ import { getSkillSyncSourceCallbackUrl } from '@/services/externalProvider/sync'
 import type { Federation } from '@/services/federation/type';
 import type { SkillSyncSourceDetail } from '@/services/skillSyncSource/type';
 import UTILS from '@/utils';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
+import { getHttpStatus } from '@/utils/getHttpStatus';
 
 import {
   buildGithubCreatePayload,
@@ -80,10 +82,15 @@ const getGithubFormData = (data: SkillSyncSourceDetail): FederationFormConfig =>
 });
 
 const FederationRegistryOrEdit: React.FC = () => {
-  const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const id = searchParams.get('id');
   const isGithubSource = searchParams.get('provider') === 'github';
+  return <ProviderForm key={`${isGithubSource}:${id}`} id={id} isGithubSource={isGithubSource} />;
+};
+
+function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSource: boolean }) {
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
   const canWriteFederations = user?.scopes?.includes('federations-write') === true;
   const canShareFederations = user?.scopes?.includes('federations-share') === true;
@@ -93,15 +100,14 @@ const FederationRegistryOrEdit: React.FC = () => {
   const { refreshFederationData, handleFederationUpdate } = useServer();
 
   const [loading, setLoading] = useState(false);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(!!id);
   const [federation, setFederation] = useState<Federation | null>(null);
   const [skillSyncSource, setSkillSyncSource] = useState<SkillSyncSourceDetail | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [isGithubAuthorizationOpen, setIsGithubAuthorizationOpen] = useState(false);
-  const currentProviderIdRef = useRef(id);
+  const mountedRef = useRef(false);
   const detailRequestGenerationRef = useRef(0);
   const oauthCallbackHandledRef = useRef(false);
-  currentProviderIdRef.current = id;
 
   const [formData, setFormData] = useState<FederationFormConfig>(initialForm);
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
@@ -127,6 +133,7 @@ const FederationRegistryOrEdit: React.FC = () => {
     isGithubSource && skillSyncSource !== null && hasGithubFormChanges(skillSyncSource, formData);
 
   const goBack = () => {
+    if (!mountedRef.current) return;
     if (isGithubSource) {
       // History may hold GitHub's authorize page (OAuth round trip); going back replays a used state.
       navigate(EXTERNAL_PROVIDERS_LIST_PATH, { replace: true });
@@ -135,65 +142,75 @@ const FederationRegistryOrEdit: React.FC = () => {
     navigate(-1);
   };
 
-  const getDetail = useCallback(async () => {
-    const providerId = id;
-    if (!providerId) return;
+  const getDetail = useCallback(
+    async (reason?: 'conflict') => {
+      const providerId = id;
+      if (!providerId || !mountedRef.current) return;
 
-    const detailRequestGeneration = ++detailRequestGenerationRef.current;
-    setLoadingDetail(true);
-    try {
-      if (isGithubSource) {
-        const data = await SERVICES.SKILL_SYNC_SOURCE.getSkillSyncSource(providerId);
-        if (
-          detailRequestGeneration !== detailRequestGenerationRef.current ||
-          currentProviderIdRef.current !== providerId
-        ) {
+      const detailRequestGeneration = ++detailRequestGenerationRef.current;
+      const isCurrentRequest = () => detailRequestGeneration === detailRequestGenerationRef.current;
+      setLoadingDetail(true);
+      if (reason === 'conflict') {
+        setSkillSyncSource(null);
+        setTestConnectionResult(null);
+      }
+      try {
+        if (isGithubSource) {
+          const data = await SERVICES.SKILL_SYNC_SOURCE.getSkillSyncSource(providerId);
+          if (!isCurrentRequest()) return;
+          setFederation(null);
+          setSkillSyncSource(data);
+          setFormData(getGithubFormData(data));
           return;
         }
-        setFederation(null);
-        setSkillSyncSource(data);
-        setFormData(getGithubFormData(data));
-        return;
-      }
 
-      const data = await SERVICES.FEDERATION.getFederation(providerId);
-      if (
-        detailRequestGeneration !== detailRequestGenerationRef.current ||
-        currentProviderIdRef.current !== providerId
-      ) {
-        return;
-      }
-      setSkillSyncSource(null);
-      setFederation(data);
-      setFormData({
-        ...INIT_DATA,
-        providerType: data.providerType,
-        displayName: data.displayName,
-        description: data.description || '',
-        region: data.providerConfig?.region || '',
-        assumeRoleArn: data.providerConfig?.assumeRoleArn || '',
-        resourceTagsFilter: data.providerConfig?.resourceTagsFilter
-          ? Object.entries(data.providerConfig.resourceTagsFilter)
-              .map(([key, value]) => `${key}:${value}`)
-              .join(', ')
-          : '',
-        projectEndpoint: data.providerConfig?.projectEndpoint || '',
-        tenantId: data.providerConfig?.tenantId || '',
-        clientId: data.providerConfig?.clientId || '',
-        clientSecret: '',
-      });
-    } catch (error: unknown) {
-      if (detailRequestGeneration === detailRequestGenerationRef.current) {
+        const data = await SERVICES.FEDERATION.getFederation(providerId);
+        if (!isCurrentRequest()) return;
+        setSkillSyncSource(null);
+        setFederation(data);
+        setFormData({
+          ...INIT_DATA,
+          providerType: data.providerType,
+          displayName: data.displayName,
+          description: data.description || '',
+          region: data.providerConfig?.region || '',
+          assumeRoleArn: data.providerConfig?.assumeRoleArn || '',
+          resourceTagsFilter: data.providerConfig?.resourceTagsFilter
+            ? Object.entries(data.providerConfig.resourceTagsFilter)
+                .map(([key, value]) => `${key}:${value}`)
+                .join(', ')
+            : '',
+          projectEndpoint: data.providerConfig?.projectEndpoint || '',
+          tenantId: data.providerConfig?.tenantId || '',
+          clientId: data.providerConfig?.clientId || '',
+          clientSecret: '',
+        });
+      } catch (error: unknown) {
+        if (!isCurrentRequest()) return;
+        if (reason === 'conflict' && getHttpStatus(error) === 404) {
+          void refreshFederationData(true);
+          navigate(EXTERNAL_PROVIDERS_LIST_PATH, { replace: true });
+          return;
+        }
         showToast(getErrorMessage(error, 'Failed to fetch external provider details'), 'error');
+      } finally {
+        if (isCurrentRequest()) setLoadingDetail(false);
       }
-    } finally {
-      if (detailRequestGeneration === detailRequestGenerationRef.current) setLoadingDetail(false);
-    }
-  }, [id, isGithubSource, showToast]);
+    },
+    [id, isGithubSource, navigate, refreshFederationData, showToast],
+  );
 
-  const refreshDetail = useCallback(() => {
-    void getDetail();
-  }, [getDetail]);
+  const handleSkillSourceConflict = useCallback(
+    (error: unknown): boolean => {
+      if (!isGithubSource || !id || !isConcurrentModificationError(error)) return false;
+      if (mountedRef.current) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        void getDetail('conflict');
+      }
+      return true;
+    },
+    [getDetail, id, isGithubSource, showToast],
+  );
 
   const openGithubAuthorization = useCallback(() => {
     setIsGithubAuthorizationOpen(true);
@@ -215,34 +232,29 @@ const FederationRegistryOrEdit: React.FC = () => {
     : federation?.lastSync?.jobId;
   const lastFinishedGithubJob = skillSyncSource ? getLatestFinishedSyncJob(skillSyncSource.recentJobs) : null;
 
-  const { syncView, startSync, runSyncAction, stopPolling } = useExternalProviderSync({
+  const { syncView, startSync, runSyncAction } = useExternalProviderSync({
     providerId: id,
     isGithub: isGithubSource,
     canEdit: canEditProvider,
     serverStatus: activeProvider?.syncStatus,
     syncMessage: activeProvider?.syncMessage,
     serverJobId: activeJobId,
-    onSettled: refreshDetail,
+    onSettled: getDetail,
     onGithubAuthorizationRequired: openGithubAuthorization,
   });
 
   useEffect(() => {
-    stopPolling();
-    detailRequestGenerationRef.current += 1;
-    setFederation(null);
-    setSkillSyncSource(null);
-    setErrors({});
-    setTestConnectionResult(null);
-    setIsGithubAuthorizationOpen(false);
-    oauthCallbackHandledRef.current = false;
-
+    mountedRef.current = true;
     if (id) {
       void getDetail();
-      return;
+    } else {
+      setFormData(initialForm);
     }
-    setFormData(initialForm);
-    setLoadingDetail(false);
-  }, [getDetail, id, initialForm, stopPolling]);
+    return () => {
+      mountedRef.current = false;
+      detailRequestGenerationRef.current += 1;
+    };
+  }, [getDetail, id, initialForm]);
 
   const validate = (data: FederationFormConfig): boolean => {
     if (data.providerType === 'github') {
@@ -309,8 +321,9 @@ const FederationRegistryOrEdit: React.FC = () => {
         showToast('External Provider deleted successfully', 'success');
       }
       await refreshFederationData(true);
-      navigate(EXTERNAL_PROVIDERS_LIST_PATH, { replace: true });
+      if (mountedRef.current) navigate(EXTERNAL_PROVIDERS_LIST_PATH, { replace: true });
     } catch (error: unknown) {
+      if (handleSkillSourceConflict(error)) return;
       showToast(getErrorMessage(error, 'Failed to delete external provider'), 'error');
     } finally {
       setLoading(false);
@@ -346,6 +359,7 @@ const FederationRegistryOrEdit: React.FC = () => {
       setTestConnectionResult(null);
       try {
         const result = await SERVICES.SKILL_SYNC_SOURCE.syncSkillSyncSource(id, { dryRun: true });
+        if (!mountedRef.current) return false;
         if (result.needsAuthorization) {
           const redirected = allowAuthorizationRedirect && confirmGithubAuthorizationRedirect(id, redirectIntent);
           if (!redirected) {
@@ -366,16 +380,17 @@ const FederationRegistryOrEdit: React.FC = () => {
         });
         return success;
       } catch (error: unknown) {
+        if (!mountedRef.current || handleSkillSourceConflict(error)) return false;
         setTestConnectionResult({
           success: false,
           message: getErrorMessage(error, 'Connection failed — check your settings and try again'),
         });
         return false;
       } finally {
-        setTestConnectionLoading(false);
+        if (mountedRef.current) setTestConnectionLoading(false);
       }
     },
-    [id],
+    [handleSkillSourceConflict, id],
   );
 
   const handleTestConnection = async () => {
@@ -449,10 +464,11 @@ const FederationRegistryOrEdit: React.FC = () => {
     const intent = consumeGithubOauthIntent(id);
     showToast('GitHub connected. Validating the connection now.', 'info');
     void (async () => {
+      const detailGeneration = detailRequestGenerationRef.current;
       const connected = await runGithubConnectionTest({ allowAuthorizationRedirect: false });
       if (intent === 'sync' && connected) await startSync({ allowAuthorizationRedirect: false });
-      // Pick up the new per-user authorization state (and any job the sync just queued).
-      await getDetail();
+      // A conflict already reloaded the provider, and navigation invalidates this callback.
+      if (detailGeneration === detailRequestGenerationRef.current) await getDetail();
     })();
   }, [getDetail, id, isGithubSource, runGithubConnectionTest, searchParams, setSearchParams, showToast, startSync]);
 
@@ -528,6 +544,7 @@ const FederationRegistryOrEdit: React.FC = () => {
       }
       goBack();
     } catch (error: unknown) {
+      if (handleSkillSourceConflict(error)) return;
       showToast(getErrorMessage(error, 'Failed to save external provider'), 'error');
     } finally {
       setLoading(false);
@@ -573,6 +590,13 @@ const FederationRegistryOrEdit: React.FC = () => {
             {loadingDetail ? (
               <div className='flex min-h-[200px] flex-1 items-center justify-center'>
                 <div className='h-8 w-8 animate-spin rounded-full border-b-2 border-[var(--jarvis-primary)]' />
+              </div>
+            ) : isGithubSource && id && !skillSyncSource ? (
+              <div role='alert'>
+                <p>Could not load the latest provider details.</p>
+                <button type='button' onClick={() => void getDetail('conflict')} className='btn-primary mt-4'>
+                  Reload details
+                </button>
               </div>
             ) : (
               <>
@@ -680,7 +704,7 @@ const FederationRegistryOrEdit: React.FC = () => {
                   type='button'
                   aria-label='Delete external provider'
                   onClick={() => void handleDelete()}
-                  disabled={loading}
+                  disabled={loading || loadingDetail}
                   className='inline-flex items-center rounded-md border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] px-4 py-2 text-sm font-medium text-[var(--jarvis-danger-text)] shadow-sm hover:bg-[var(--jarvis-danger-soft)] disabled:cursor-not-allowed disabled:opacity-50'
                 >
                   <TrashIcon className='h-4 w-4' />
@@ -738,7 +762,7 @@ const FederationRegistryOrEdit: React.FC = () => {
                 <button
                   type='button'
                   onClick={() => void handleSave()}
-                  disabled={loading}
+                  disabled={loading || loadingDetail}
                   className='inline-flex min-w-[80px] items-center justify-center gap-2 rounded-md border border-transparent bg-[var(--jarvis-primary-hover)] px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-[var(--jarvis-primary-hover)] disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-[120px] md:min-w-[160px]'
                 >
                   {loading && <div className='h-4 w-4 animate-spin rounded-full border-b-2 border-white' />}
@@ -756,6 +780,6 @@ const FederationRegistryOrEdit: React.FC = () => {
       />
     </>
   );
-};
+}
 
 export default FederationRegistryOrEdit;

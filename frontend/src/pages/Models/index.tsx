@@ -15,7 +15,9 @@ import type {
   ModelSourcePagination,
 } from '@/services/model/type';
 import type { ModelProviderFilter } from '@/types/layout';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
+import { getHttpStatus } from '@/utils/getHttpStatus';
 
 import { SKILL_SCAN_FALLBACK_NOTE, SKILL_SCAN_PROVIDER_TYPES } from './constants';
 import DeleteModelDialog from './DeleteModelDialog';
@@ -26,12 +28,6 @@ import { createEmptyModelForm, modelDetailToForm, toCreateModelRequest, toUpdate
 import type { ModelDetailError, ModelFormState } from './types';
 
 const PAGE_SIZE = 20;
-
-const getHttpStatus = (error: unknown): number | undefined => {
-  if (!error || typeof error !== 'object' || !('httpStatus' in error)) return undefined;
-  const { httpStatus } = error as { httpStatus?: unknown };
-  return typeof httpStatus === 'number' ? httpStatus : undefined;
-};
 
 const getDetailError = (error: unknown): ModelDetailError => {
   const status = getHttpStatus(error);
@@ -68,7 +64,7 @@ const ModelsPage: React.FC = () => {
   const [providerFilter, setProviderFilter] = useState<ModelProviderFilter>('all');
   const [page, setPage] = useState(1);
 
-  const [selectedModel, setSelectedModel] = useState<ModelSourceDetail | null>(null);
+  const [loadedDetail, setLoadedDetail] = useState<{ model: ModelSourceDetail; requestId: number } | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<ModelDetailError | null>(null);
   const [reindexJob, setReindexJob] = useState<EmbeddingReindexJob | null>(null);
@@ -126,10 +122,10 @@ const ModelsPage: React.FC = () => {
     try {
       const result = await SERVICES.MODEL.getModelSourceDetail(id);
       if (detailRequestRef.current !== requestId) return;
-      setSelectedModel(result);
+      setLoadedDetail({ model: result, requestId });
     } catch (error) {
       if (detailRequestRef.current !== requestId) return;
-      setSelectedModel(null);
+      setLoadedDetail(null);
       setDetailError(getDetailError(error));
     } finally {
       if (detailRequestRef.current === requestId) setDetailLoading(false);
@@ -155,7 +151,7 @@ const ModelsPage: React.FC = () => {
   useEffect(() => {
     detailRequestRef.current += 1;
     setDeleteDialogOpen(false);
-    setSelectedModel(null);
+    setLoadedDetail(null);
     setDetailError(null);
     if (!modelId) {
       setDetailLoading(false);
@@ -248,8 +244,19 @@ const ModelsPage: React.FC = () => {
     }
   };
 
+  const reloadAfterConflict = async (id: string, requestId: number) => {
+    showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+    const listReload = refreshModelData(true);
+    if (requestId === detailRequestRef.current) {
+      setDeleteDialogOpen(false);
+      await loadModelDetail(id);
+    }
+    await listReload;
+  };
+
   const handleSave = async (form: ModelFormState) => {
     if (!canWrite || saving) return;
+    const requestId = detailRequestRef.current;
     setSaving(true);
     try {
       if (isEdit && modelId) {
@@ -275,6 +282,10 @@ const ModelsPage: React.FC = () => {
       showToast('Model created successfully.', 'success');
       navigateToDetail(created.id);
     } catch (error) {
+      if (modelId && isConcurrentModificationError(error)) {
+        await reloadAfterConflict(modelId, requestId);
+        return;
+      }
       showToast(getErrorMessage(error, isEdit ? 'Failed to update model.' : 'Failed to create model.'), 'error');
     } finally {
       setSaving(false);
@@ -283,6 +294,7 @@ const ModelsPage: React.FC = () => {
 
   const handleDelete = async () => {
     if (!modelId || !canWrite || deleting) return;
+    const requestId = detailRequestRef.current;
     setDeleting(true);
     try {
       await SERVICES.MODEL.deleteModelSource(modelId);
@@ -292,6 +304,10 @@ const ModelsPage: React.FC = () => {
       showToast('Model deleted successfully.', 'success');
       await refreshModelData(true);
     } catch (error) {
+      if (isConcurrentModificationError(error)) {
+        await reloadAfterConflict(modelId, requestId);
+        return;
+      }
       if (getHttpStatus(error) === 404) {
         setModels(current => current.filter(model => model.id !== modelId));
         navigateToList();
@@ -326,7 +342,7 @@ const ModelsPage: React.FC = () => {
     showProviderFilters: isList,
   };
 
-  const activeModel = selectedModel?.id === modelId ? selectedModel : null;
+  const activeModel = loadedDetail?.model.id === modelId ? loadedDetail.model : null;
   const formState = activeModel ? modelDetailToForm(activeModel) : createEmptyModelForm();
   const detailIsLoading = Boolean(modelId) && !detailError && !activeModel;
 
@@ -334,7 +350,7 @@ const ModelsPage: React.FC = () => {
     <Layout searchConfig={searchConfig} modelsNavigation={modelsNavigation}>
       <DeleteModelDialog
         isOpen={deleteDialogOpen}
-        modelName={selectedModel?.displayName ?? 'this model'}
+        modelName={activeModel?.displayName ?? 'this model'}
         deleting={deleting}
         onCancel={() => setDeleteDialogOpen(false)}
         onConfirm={() => void handleDelete()}
@@ -386,7 +402,7 @@ const ModelsPage: React.FC = () => {
         />
       ) : (
         <ModelFormView
-          key={activeModel ? `edit-loaded-${activeModel.id}` : `edit-loading-${modelId ?? 'unknown'}`}
+          key={loadedDetail?.requestId ?? 'loading'}
           initialForm={formState}
           editing
           loading={detailIsLoading || detailLoading}

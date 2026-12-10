@@ -3,15 +3,29 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Link, MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { Server } from '@/services/server/type';
+import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
 import ServerRegistryOrEdit from './index';
 
-const api = vi.hoisted(() => ({ getServerDetail: vi.fn() }));
-vi.mock('@/services', () => ({ default: { SERVER: api } }));
-vi.mock('@/contexts/ServerContext', () => ({ useServer: () => ({}) }));
-vi.mock('@/contexts/GlobalContext', () => ({ useGlobal: () => ({ showToast: vi.fn() }) }));
+const api = vi.hoisted(() => ({
+  getServerDetail: vi.fn(),
+  updateServer: vi.fn(),
+  deleteServer: vi.fn(),
+  testServerUrl: vi.fn(),
+}));
+const { refreshServerData, handleServerUpdate } = vi.hoisted(() => ({
+  refreshServerData: vi.fn(),
+  handleServerUpdate: vi.fn(),
+}));
+const { getDiscover } = vi.hoisted(() => ({ getDiscover: vi.fn() }));
+vi.mock('@/services', () => ({ default: { SERVER: api, MCP: { getDiscover } } }));
+vi.mock('@/contexts/ServerContext', () => ({ useServer: () => ({ refreshServerData, handleServerUpdate }) }));
+const { showToast } = vi.hoisted(() => ({ showToast: vi.fn() }));
+vi.mock('@/contexts/GlobalContext', () => ({ useGlobal: () => ({ showToast }) }));
 vi.mock('./McpPlaygroundModal', () => ({
   default: ({ serverName }: { serverName: string }) => <div>Playing {serverName}</div>,
 }));
+
+const concurrentError = { httpStatus: 409, detail: { error: CONCURRENT_MODIFICATION_ERROR } };
 
 const native = {
   id: 'native',
@@ -138,4 +152,103 @@ test('registration starts with an editable form', () => {
   expect(screen.getByRole('button', { name: 'Create' })).toBeTruthy();
   expect(screen.getByRole('textbox', { name: /Title/ }).hasAttribute('disabled')).toBe(false);
   expect(api.getServerDetail).not.toHaveBeenCalled();
+});
+
+test('an update conflict resets edited credentials and fields to their stored values', async () => {
+  const apiKey = { source: 'admin', authorizationType: 'bearer', key: '****1234' };
+  api.getServerDetail.mockResolvedValueOnce({ ...native, apiKey }).mockResolvedValueOnce({
+    ...native,
+    title: 'Updated elsewhere',
+    apiKey: { ...apiKey, key: '****5678' },
+  });
+  api.updateServer.mockRejectedValueOnce(concurrentError);
+  renderPage('?id=native');
+  fireEvent.change(await screen.findByPlaceholderText('****1234'), { target: { value: 'draft-key' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  await screen.findByDisplayValue('Updated elsewhere');
+  expect((screen.getByPlaceholderText('****5678') as HTMLInputElement).value).toBe('');
+  expect(handleServerUpdate).not.toHaveBeenCalled();
+  expect(api.updateServer).toHaveBeenCalledOnce();
+  expect(showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
+});
+
+test('a delete conflict refreshes the list and removes the edit form if the server was deleted', async () => {
+  api.getServerDetail
+    .mockResolvedValueOnce(native)
+    .mockRejectedValueOnce({ httpStatus: 404, detail: 'Server not found' });
+  api.deleteServer.mockRejectedValueOnce(concurrentError);
+  renderPage('?id=native');
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete MCP server' }));
+
+  expect((await screen.findByRole('alert')).textContent).toContain('Server not found');
+  expect(screen.queryByRole('button', { name: /Update|Delete MCP server/ })).toBeNull();
+  expect(refreshServerData).toHaveBeenCalledWith(true);
+  expect(api.deleteServer).toHaveBeenCalledOnce();
+  expect(showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
+});
+
+test('a late OAuth discovery cannot restore credentials from the discarded draft', async () => {
+  let finishDiscovery!: (result: { metadata: { authorizationEndpoint: string } }) => void;
+  getDiscover.mockReturnValueOnce(
+    new Promise(resolve => {
+      finishDiscovery = resolve;
+    }),
+  );
+  api.getServerDetail.mockResolvedValueOnce(native).mockResolvedValueOnce({ ...native, title: 'Updated elsewhere' });
+  api.deleteServer.mockRejectedValueOnce(concurrentError);
+  renderPage('?id=native');
+
+  fireEvent.click(await screen.findByRole('button', { name: 'OAuth' }));
+  expect(getDiscover).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Delete MCP server' }));
+  await screen.findByDisplayValue('Updated elsewhere');
+  await act(async () => finishDiscovery({ metadata: { authorizationEndpoint: 'https://draft.example.com/auth' } }));
+
+  expect(screen.getByText('Choose this if your MCP server has no auth requirements.')).toBeTruthy();
+  expect(screen.queryByDisplayValue('https://draft.example.com/auth')).toBeNull();
+});
+
+test('a late server detail response cannot reopen a deleted server', async () => {
+  let resolveOldDetail!: (data: typeof native) => void;
+  api.getServerDetail
+    .mockResolvedValueOnce(native)
+    .mockReturnValueOnce(
+      new Promise(resolve => {
+        resolveOldDetail = resolve;
+      }),
+    )
+    .mockRejectedValueOnce({ httpStatus: 404, detail: 'Server not found' });
+  api.deleteServer.mockRejectedValueOnce(concurrentError);
+  api.updateServer.mockRejectedValueOnce(concurrentError);
+  renderPage('?id=native');
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete MCP server' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  expect(api.updateServer).toHaveBeenCalledOnce();
+  await screen.findByRole('alert');
+  await act(async () => resolveOldDetail(native));
+  expect(screen.getByRole('alert').textContent).toContain('Server not found');
+  expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
+});
+
+test('a URL test from a discarded draft cannot replace the conflict notification', async () => {
+  let resolveTest!: (result: { success: boolean; message: string }) => void;
+  api.testServerUrl.mockReturnValueOnce(
+    new Promise(resolve => {
+      resolveTest = resolve;
+    }),
+  );
+  api.getServerDetail
+    .mockResolvedValueOnce(native)
+    .mockResolvedValueOnce({ ...native, url: 'https://new.example.org/mcp' });
+  api.updateServer.mockRejectedValueOnce(concurrentError);
+  renderPage('?id=native');
+  const url = await screen.findByDisplayValue(native.url);
+  fireEvent.change(url, { target: { value: 'https://old-draft.example.org/mcp' } });
+  fireEvent.click(screen.getByTitle('Test URL'));
+  expect(api.testServerUrl).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  await screen.findByDisplayValue('https://new.example.org/mcp');
+  await act(async () => resolveTest({ success: true, message: 'Old URL healthy' }));
+  expect(showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
 });

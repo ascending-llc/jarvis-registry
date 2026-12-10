@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from 'react';
 import FormFields from '@/components/FormFields';
 import { getBasePath } from '@/config';
 import SERVICES from '@/services';
-import Request from '@/services/request';
 import type { ApiKeyHeaderFormat, AuthenticationConfig as AuthConfigType } from './types';
 
 interface AuthenticationConfigProps {
@@ -17,8 +16,6 @@ interface AuthenticationConfigProps {
   isReadOnly?: boolean;
   hasOauth?: boolean;
 }
-
-const DISCOVER_CANCEL_KEY = 'discoverOAuthEndpoints';
 
 const API_KEY_HINTS: Record<ApiKeyHeaderFormat, string> = {
   bearer: 'Sent as "Authorization: Bearer <key>".',
@@ -44,6 +41,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
   const [isAuthUrlAutoFilled, setIsAuthUrlAutoFilled] = useState(false);
   const [isTokenUrlAutoFilled, setIsTokenUrlAutoFilled] = useState(false);
 
+  const discovery = useRef<AbortController | null>(null);
   const configRef = useRef(config);
   configRef.current = config;
 
@@ -52,33 +50,27 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
   };
 
   useEffect(() => {
+    setIsDiscoverLoading(false);
     if (config.type === 'oauth' && mcpUrl && isEditMode) {
       handleGetDiscover();
     }
-    return () => {
-      const cancel = Request.cancels[DISCOVER_CANCEL_KEY];
-      if (cancel) {
-        cancel();
-        delete Request.cancels[DISCOVER_CANCEL_KEY];
-      }
-    };
+    return () => discovery.current?.abort();
   }, [mcpUrl, isEditMode]);
 
   const handleGetDiscover = async (baseConfig?: AuthConfigType) => {
     if (!mcpUrl) return;
-    const existingCancel = Request.cancels[DISCOVER_CANCEL_KEY];
-    if (existingCancel) {
-      existingCancel();
-      delete Request.cancels[DISCOVER_CANCEL_KEY];
-    }
+    discovery.current?.abort();
+    const controller = new AbortController();
+    discovery.current = controller;
+    const { signal } = controller;
     setIsDiscoverLoading(true);
     setRegistrationEndpoint(null);
     setIsAuthUrlAutoFilled(false);
     setIsTokenUrlAutoFilled(false);
     onChange({ ...(baseConfig || configRef.current), useDynamicRegistration: false });
     try {
-      const res = await SERVICES.MCP.getDiscover(mcpUrl, { cancelTokenKey: DISCOVER_CANCEL_KEY });
-      if (res?.Code === -200) return;
+      const res = await SERVICES.MCP.getDiscover(mcpUrl, { signal });
+      if (signal.aborted) return;
       if (res?.metadata) {
         const { authorizationEndpoint, tokenEndpoint, registrationEndpoint } = res.metadata;
         const currentConfig = baseConfig || configRef.current;
@@ -96,9 +88,9 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
         });
       }
     } catch (error) {
-      console.error('Failed to discover OAuth endpoints:', error);
+      if (!signal.aborted) console.error('Failed to discover OAuth endpoints:', error);
     } finally {
-      setIsDiscoverLoading(false);
+      if (!signal.aborted) setIsDiscoverLoading(false);
     }
   };
 

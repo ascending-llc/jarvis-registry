@@ -33,10 +33,12 @@ const Dashboard: React.FC = () => {
 
     servers,
     serverLoading,
+    serverError,
     refreshServerData,
 
     agents,
     agentLoading,
+    agentError,
     refreshAgentData,
 
     externalProviders,
@@ -46,6 +48,7 @@ const Dashboard: React.FC = () => {
 
     workflows,
     workflowLoading,
+    workflowError,
     refreshWorkflowData,
 
     searchTerm,
@@ -55,6 +58,12 @@ const Dashboard: React.FC = () => {
   } = useServer();
 
   const [refreshing, setRefreshing] = useState(false);
+  const collectionError = {
+    servers: serverError,
+    agents: agentError,
+    workflow: workflowError,
+    external: federationsError,
+  }[viewMode];
 
   // Sync viewMode with URL tab parameter
   const urlTab = searchParams.get('tab');
@@ -226,6 +235,15 @@ const Dashboard: React.FC = () => {
 
   const renderDashboardCollections = () => (
     <>
+      {collectionError && (
+        <div
+          role='alert'
+          className='mb-4 rounded-lg border border-[color:var(--jarvis-warning-text)]/30 bg-[var(--jarvis-warning-soft)] px-4 py-3 text-sm text-[var(--jarvis-warning-text)]'
+        >
+          {viewMode === 'external' ? 'Some external providers could not be loaded.' : 'Could not load the latest list.'}{' '}
+          {collectionError}
+        </div>
+      )}
       {/* MCP Servers Section */}
       {viewMode === 'servers' && (
         <div className='mb-8'>
@@ -352,11 +370,6 @@ const Dashboard: React.FC = () => {
       {/* External Providers Section */}
       {viewMode === 'external' && (
         <div className='mb-8'>
-          {federationsError && (
-            <div className='mb-4 rounded-lg border border-[color:var(--jarvis-warning-text)]/30 bg-[var(--jarvis-warning-soft)] px-4 py-3 text-sm text-[var(--jarvis-warning-text)]'>
-              Some external providers could not be loaded. {federationsError}
-            </div>
-          )}
           <div className='relative'>
             {federationsLoading && (
               <div className='absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-[var(--jarvis-overlay)] backdrop-blur-sm'>

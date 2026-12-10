@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useGlobal } from '@/contexts/GlobalContext';
 import SERVICES from '@/services';
 import type { GetServerToolsResponse, Tool } from '@/services/server/type';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 
 export interface ServerToolsModalProps {
@@ -139,11 +140,28 @@ export const useServerToolsModal = ({
       // Show what the server stored (it drops names that are not current tools), not what was sent.
       if (requestId === requestIdRef.current) applyServerState(result);
     } catch (error) {
+      if (isConcurrentModificationError(error)) {
+        if (requestId !== requestIdRef.current) return;
+        showToast?.(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await fetchData();
+        return;
+      }
       showToast?.(getErrorMessage(error, 'Failed to update tool settings'), 'error');
     } finally {
       setSaving(false);
     }
-  }, [applyServerState, canManageTools, disabledTools, hasChanges, loaded, loading, saving, serverId, showToast]);
+  }, [
+    applyServerState,
+    canManageTools,
+    disabledTools,
+    fetchData,
+    hasChanges,
+    loaded,
+    loading,
+    saving,
+    serverId,
+    showToast,
+  ]);
 
   return { tools, disabledTools, loading, loaded, saving, hasChanges, toggleTool, handleSave, requestClose };
 };

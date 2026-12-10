@@ -1,14 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { HiBolt, HiCheckCircle } from 'react-icons/hi2';
 
 import FormFields from '@/components/FormFields';
 import { useGlobal } from '@/contexts/GlobalContext';
 import SERVICES from '@/services';
 import type { Agent, GetWellKnownAgentCardsResponse } from '@/services/agent/type';
-import Request from '@/services/request';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import type { AgentConfig } from './types';
-
-const TEST_URL_CANCEL_KEY = 'testAgentUrl';
 
 function agentDetailToCardShape(detail: Agent): GetWellKnownAgentCardsResponse {
   return {
@@ -30,16 +28,25 @@ function agentDetailToCardShape(detail: Agent): GetWellKnownAgentCardsResponse {
 interface MainConfigFormProps {
   formData: AgentConfig;
   agentDetail: Agent | null;
+  onReload: () => Promise<void>;
   updateField: (field: keyof AgentConfig, value: any) => void;
   errors?: Record<string, string | undefined>;
   isReadOnly?: boolean;
 }
 
-const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, updateField, errors, isReadOnly }) => {
+const MainConfigForm: React.FC<MainConfigFormProps> = ({
+  formData,
+  agentDetail,
+  onReload,
+  updateField,
+  errors,
+  isReadOnly,
+}) => {
   const { showToast } = useGlobal();
   const [discoverStatus, setDiscoverStatus] = useState<'idle' | 'manual' | 'silent'>('idle');
   const [discoveredData, setDiscoveredData] = useState<any>(null);
 
+  const urlProbe = useRef<AbortController | null>(null);
   const isManualLoading = discoverStatus === 'manual';
   const isSilentLoading = discoverStatus === 'silent';
   const isSameUrl = !!agentDetail?.url && agentDetail.url === formData.url;
@@ -47,27 +54,23 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
     discoveredData ?? (isSameUrl && agentDetail ? agentDetailToCardShape(agentDetail) : null);
 
   const handleTestUrl = async (silent = false) => {
+    urlProbe.current?.abort();
     if (!silent && isManualLoading) {
-      const cancel = Request.cancels[TEST_URL_CANCEL_KEY];
-      if (cancel) {
-        cancel();
-        delete Request.cancels[TEST_URL_CANCEL_KEY];
-      }
       setDiscoverStatus('idle');
       return;
     }
 
+    const controller = new AbortController();
+    urlProbe.current = controller;
+    const { signal } = controller;
     setDiscoverStatus(silent ? 'silent' : 'manual');
     if (!silent) {
       setDiscoveredData(null);
     }
 
     try {
-      const result = await SERVICES.AGENT.getWellKnownAgentCards(formData.url, {
-        cancelTokenKey: TEST_URL_CANCEL_KEY,
-      } as any);
-
-      if ((result as any)?.Code === -200) return;
+      const result = await SERVICES.AGENT.getWellKnownAgentCards(formData.url, { signal });
+      if (signal.aborted) return;
 
       if (result) {
         setDiscoveredData(result);
@@ -88,7 +91,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
         if (!silent) showToast('Failed to discover agent card', 'error');
       }
     } catch (error: any) {
-      if (!silent) {
+      if (!signal.aborted && !silent) {
         const errorMessage =
           typeof error?.detail === 'string'
             ? error.detail
@@ -98,11 +101,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
         showToast(errorMessage, 'error');
       }
     } finally {
-      setDiscoverStatus(prev => {
-        if (silent && prev === 'silent') return 'idle';
-        if (!silent && prev === 'manual') return 'idle';
-        return prev;
-      });
+      if (!signal.aborted) setDiscoverStatus('idle');
     }
   };
 
@@ -116,6 +115,11 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
         showToast('Agent card refreshed successfully', 'success');
       }
     } catch (error: any) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await onReload();
+        return;
+      }
       const errorMessage =
         typeof error?.detail === 'string'
           ? error.detail
@@ -129,9 +133,12 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({ formData, agentDetail, 
   };
 
   useEffect(() => {
+    setDiscoverStatus('idle');
+    setDiscoveredData(null);
     if (agentDetail && !agentDetail.federation && !isSameUrl && formData.url) {
       handleTestUrl(true);
     }
+    return () => urlProbe.current?.abort();
   }, [agentDetail, isSameUrl, formData.url]);
 
   const getLineCount = (jsonStr: string) => {

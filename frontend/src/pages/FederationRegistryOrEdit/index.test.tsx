@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import FederationCard from '@/components/FederationCard';
+import { saveGithubOauthIntent } from '@/services/externalProvider/oauthIntent';
 import type { Federation } from '@/services/federation/type';
 import type { SkillSyncSourceDetail } from '@/services/skillSyncSource/type';
+import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
 
 import FederationRegistryOrEdit from './index';
 
 const EXTERNAL_PROVIDERS_LIST_PATH = '/?tab=external';
+const conflict = { httpStatus: 409, detail: { error: CONCURRENT_MODIFICATION_ERROR } };
 
 const mocks = vi.hoisted(() => ({
   scopes: ['skills-write'],
@@ -20,9 +23,9 @@ const mocks = vi.hoisted(() => ({
   getSkillSyncSource: vi.fn(),
   createSkillSyncSource: vi.fn(),
   updateSkillSyncSource: vi.fn(),
+  deleteSkillSyncSource: vi.fn(),
   syncSkillSyncSource: vi.fn(),
   getFederation: vi.fn(),
-  // Stable across renders, like the real hook's callbacks: the page's reset effect depends on stopPolling.
   syncHook: {
     syncView: {
       kind: 'idle',
@@ -49,6 +52,7 @@ vi.mock('@/services', () => ({
     SKILL_SYNC_SOURCE: {
       getSkillSyncSource: mocks.getSkillSyncSource,
       updateSkillSyncSource: mocks.updateSkillSyncSource,
+      deleteSkillSyncSource: mocks.deleteSkillSyncSource,
       createSkillSyncSource: mocks.createSkillSyncSource,
       syncSkillSyncSource: mocks.syncSkillSyncSource,
     },
@@ -137,6 +141,7 @@ const expectExitToProvidersList = async () => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   mocks.scopes = ['skills-write'];
   sessionStorage.clear();
 });
@@ -170,6 +175,169 @@ describe('FederationRegistryOrEdit exit navigation', () => {
       await expectExitToProvidersList();
       expect(mocks.showToast).toHaveBeenCalledWith('No changes to save', 'info');
       expect(mocks.updateSkillSyncSource).not.toHaveBeenCalled();
+    });
+
+    test('a conflicting update replaces the draft with the latest provider settings', async () => {
+      mocks.getSkillSyncSource.mockResolvedValueOnce(githubSource).mockResolvedValueOnce({
+        ...githubSource,
+        description: 'Updated elsewhere',
+      });
+      mocks.updateSkillSyncSource.mockRejectedValueOnce(conflict);
+      renderAt(githubEditUrl);
+
+      fireEvent.change(await descriptionInput(), { target: { value: 'My draft' } });
+      clickButton('Update');
+
+      expect(await screen.findByDisplayValue('Updated elsewhere')).toBeTruthy();
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(2);
+      expect(mocks.updateSkillSyncSource).toHaveBeenCalledOnce();
+      expect(mocks.showToast).toHaveBeenCalledExactlyOnceWith(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+      expect(mocks.navigate).not.toHaveBeenCalled();
+    });
+
+    test('returns to the provider list when a delete conflict reload confirms removal', async () => {
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      mocks.getSkillSyncSource.mockResolvedValueOnce(githubSource).mockRejectedValueOnce({ httpStatus: 404 });
+      mocks.deleteSkillSyncSource.mockRejectedValueOnce(conflict);
+      renderAt(githubEditUrl);
+
+      await descriptionInput();
+      clickButton('Delete external provider');
+
+      await expectExitToProvidersList();
+      expect(mocks.deleteSkillSyncSource).toHaveBeenCalledExactlyOnceWith('src-1');
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(2);
+      expect(mocks.refreshFederationData).toHaveBeenCalledExactlyOnceWith(true);
+      expect(mocks.showToast).toHaveBeenCalledExactlyOnceWith(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+    });
+
+    test('a failed reload after a conflict reports the read failure and keeps the provider open', async () => {
+      mocks.getSkillSyncSource
+        .mockResolvedValueOnce(githubSource)
+        .mockRejectedValueOnce({ httpStatus: 503, detail: 'Registry unavailable' });
+      mocks.syncSkillSyncSource.mockRejectedValueOnce(conflict);
+      renderAt(githubEditUrl);
+
+      await descriptionInput();
+      clickButton('Test Connection');
+
+      await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('Registry unavailable', 'error'));
+      expect(mocks.showToast).toHaveBeenCalledWith(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(2);
+      expect(mocks.navigate).not.toHaveBeenCalled();
+    });
+
+    test('a failed conflict reload prevents stale writes until a successful manual reload', async () => {
+      mocks.getSkillSyncSource
+        .mockResolvedValueOnce(githubSource)
+        .mockRejectedValueOnce({ httpStatus: 503, detail: 'Registry unavailable' })
+        .mockResolvedValueOnce({ ...githubSource, description: 'Stored description' });
+      mocks.updateSkillSyncSource.mockRejectedValueOnce(conflict);
+      renderAt(githubEditUrl);
+
+      fireEvent.change(await descriptionInput(), { target: { value: 'Stale draft' } });
+      clickButton('Update');
+      expect(await screen.findByRole('alert')).toBeTruthy();
+      expect(screen.queryByLabelText('Description')).toBeNull();
+      for (const name of ['Update', 'Delete external provider', 'Share external provider', 'Test Connection']) {
+        expect(screen.queryByRole('button', { name })).toBeNull();
+      }
+
+      clickButton('Reload details');
+      expect(await screen.findByDisplayValue('Stored description')).toBeTruthy();
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Update' }).disabled).toBe(false);
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(3);
+      expect(mocks.updateSkillSyncSource).toHaveBeenCalledOnce();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+    });
+
+    test('a dry-run conflict on OAuth return reloads once and stops the pending sync intent', async () => {
+      mocks.getSkillSyncSource.mockResolvedValueOnce(githubSource).mockResolvedValueOnce({
+        ...githubSource,
+        description: 'Changed during authorization',
+      });
+      mocks.syncSkillSyncSource.mockRejectedValueOnce(conflict);
+      saveGithubOauthIntent('src-1', 'sync');
+      renderAt(`${githubEditUrl}&status=connected`);
+
+      expect(await screen.findByDisplayValue('Changed during authorization')).toBeTruthy();
+      expect(mocks.syncSkillSyncSource).toHaveBeenCalledExactlyOnceWith('src-1', { dryRun: true });
+      expect(mocks.syncHook.startSync).not.toHaveBeenCalled();
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(2);
+      expect(mocks.showToast).toHaveBeenCalledWith(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+      expect(mocks.showToast).not.toHaveBeenCalledWith(expect.anything(), 'error');
+    });
+
+    test('a late 404 from the conflict reload cannot close a different provider', async () => {
+      let rejectReload!: (error: unknown) => void;
+      mocks.getSkillSyncSource
+        .mockResolvedValueOnce(githubSource)
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectReload = reject;
+            }),
+        )
+        .mockResolvedValueOnce({ ...githubSource, id: 'src-2', description: 'Second source' });
+      mocks.updateSkillSyncSource.mockRejectedValueOnce(conflict);
+      render(
+        <MemoryRouter
+          initialEntries={[githubEditUrl]}
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+        >
+          <Link to='/federation-edit?id=src-2&provider=github'>Open second source</Link>
+          <FederationRegistryOrEdit />
+        </MemoryRouter>,
+      );
+
+      fireEvent.change(await descriptionInput(), { target: { value: 'My draft' } });
+      clickButton('Update');
+      await waitFor(() => expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(2));
+      expect(screen.queryByRole('button', { name: 'Update' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Delete external provider' })).toBeNull();
+      fireEvent.click(screen.getByRole('link', { name: 'Open second source' }));
+      expect(await screen.findByDisplayValue('Second source')).toBeTruthy();
+      await act(async () => rejectReload({ httpStatus: 404 }));
+
+      expect(screen.getByDisplayValue('Second source')).toBeTruthy();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+      expect(mocks.refreshFederationData).not.toHaveBeenCalled();
+    });
+
+    test('a late update conflict cannot discard a new draft after revisiting the same source', async () => {
+      let rejectUpdate!: (error: unknown) => void;
+      mocks.updateSkillSyncSource.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectUpdate = reject;
+          }),
+      );
+      mocks.getSkillSyncSource
+        .mockResolvedValueOnce(githubSource)
+        .mockResolvedValueOnce({ ...githubSource, id: 'src-2', description: 'Second source' })
+        .mockResolvedValueOnce(githubSource);
+      render(
+        <MemoryRouter
+          initialEntries={[githubEditUrl]}
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+        >
+          <Link to='/federation-edit?id=src-2&provider=github'>Open second source</Link>
+          <Link to={githubEditUrl}>Open first source</Link>
+          <FederationRegistryOrEdit />
+        </MemoryRouter>,
+      );
+      fireEvent.change(await descriptionInput(), { target: { value: 'First draft' } });
+      clickButton('Update');
+      fireEvent.click(screen.getByRole('link', { name: 'Open second source' }));
+      await screen.findByDisplayValue('Second source');
+      fireEvent.click(screen.getByRole('link', { name: 'Open first source' }));
+      fireEvent.change(await descriptionInput(), { target: { value: 'New draft' } });
+      await act(async () => rejectUpdate(conflict));
+
+      expect(screen.getByDisplayValue('New draft')).toBeTruthy();
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(3);
+      expect(mocks.showToast).not.toHaveBeenCalled();
+      expect(mocks.navigate).not.toHaveBeenCalled();
     });
 
     test('Cancel goes to the External Providers tab', async () => {
