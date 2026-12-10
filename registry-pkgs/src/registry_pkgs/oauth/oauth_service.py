@@ -14,12 +14,14 @@ from registry_pkgs.models.mcp_server_oauth import RegistryOAuthClient, RegistryO
 
 from ..core.crypto_utils import decrypt_auth_fields, decrypt_value, encrypt_value
 from ..core.exceptions import DownstreamAuthRejectedException
+from ..core.upstream_errors import describe_upstream_failure
 from .discovery import DiscoveryResult, discover_mcp_oauth
 from .errors import (
     OAuthCoordinationError,
     OAuthDiscoveryError,
     OAuthFlowStorageError,
     OAuthReAuthRequiredError,
+    OAuthRegistrationUnsupportedError,
     OAuthTokenEndpointError,
     RegistryOAuthStateConflictError,
 )
@@ -258,7 +260,9 @@ class MCPOAuthService:
         as_metadata = discovery.authorization_server_metadata
         registration_endpoint = as_metadata.get("registration_endpoint")
         if not registration_endpoint:
-            raise ValueError(f"Server '{server.serverName}' requires client_id or dynamic client registration support")
+            raise OAuthRegistrationUnsupportedError(
+                f"Server '{server.serverName}' requires client_id or dynamic client registration support"
+            )
 
         metadata_obj = OAuthMetadata(
             issuer=discovery.issuer,
@@ -602,9 +606,13 @@ class MCPOAuthService:
             logger.info(f"Initiated OAuth flow: {flow_id} for {user_id}/{server_id}, auth_url: {auth_url}")
             return flow_id, auth_url, None
 
-        except Exception as e:
+        except (OAuthDiscoveryError, OAuthRegistrationUnsupportedError, RegistryOAuthStateConflictError) as e:
+            # The registry writes these messages; discovery errors embed only sanitized upstream text.
             logger.error(f"Failed to initiate OAuth flow: {e}", exc_info=True)
             return None, None, str(e)
+        except Exception as e:
+            logger.error(f"Failed to initiate OAuth flow: {e}", exc_info=True)
+            return None, None, describe_upstream_failure(e)
 
     @staticmethod
     def _flow_binding(flow_metadata: MCPOAuthFlowMetadata) -> dict[str, str | None]:
@@ -803,7 +811,7 @@ class MCPOAuthService:
             raise
         except Exception as e:
             logger.error(f"Error getting valid access token: {e}", exc_info=True)
-            return None, None, str(e)
+            return None, None, describe_upstream_failure(e)
 
     async def get_tokens(self, user_id: str, server_name: str) -> OAuthTokens | None:
         """
@@ -962,7 +970,11 @@ class MCPOAuthService:
             except OAuthTokenEndpointError as e:
                 if e.error_code == INVALID_CLIENT_ERROR and not static:
                     await self.invalidate_registry_oauth_client(server, oauth_config["client_id"])
-                return False, f"Token refresh failed: {e.error_code or e}"
+                return False, (
+                    f"Token refresh failed: {e.error_code}"
+                    if e.error_code
+                    else f"Token refresh failed: {describe_upstream_failure(e)}"
+                )
             if not new_tokens:
                 raise OAuthCoordinationError("OAuth refresh outcome unknown; retry later")
 
@@ -1066,7 +1078,7 @@ class MCPOAuthService:
         logger.info(f"OAuth discovery for {server_name} changed after a downstream 401; a new login is required")
         try:
             await self.ensure_registry_oauth_state(server, force_discovery=True, discovery=discovery)
-        except (RegistryOAuthStateConflictError, httpx2.HTTPError, ValueError) as e:
+        except (RegistryOAuthStateConflictError, OAuthRegistrationUnsupportedError, httpx2.HTTPError, ValueError) as e:
             # The login that follows re-runs discovery and registration.
             logger.warning(f"Could not persist the changed OAuth discovery for {server_name}: {e}")
         await self.token_service.delete_oauth_tokens(user_id, server_name)

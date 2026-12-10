@@ -112,7 +112,7 @@ async def build_complete_headers_for_server(
             raise
         except Exception as exc:
             logger.exception(f"Failed to build AgentCore Runtime authentication for {server.serverName}")
-            raise AuthenticationError(f"Failed to authenticate with AgentCore Runtime: {exc}")
+            raise AuthenticationError(f"Failed to authenticate with AgentCore Runtime ({type(exc).__name__})") from exc
     elif decrypted_config.get("authProvider") == "bedrock-agentcore":
         # Server has authProvider but no runtimeAccess configuration
         logger.warning(

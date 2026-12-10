@@ -24,6 +24,7 @@ from registry_pkgs.core.exceptions import (
     EmbeddingReindexInProgressException,
     FederatedResourceReadOnlyException,
 )
+from registry_pkgs.core.upstream_errors import describe_upstream_failure
 from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models import (
     ExtendedMCPServer,
@@ -1135,10 +1136,12 @@ class ServerServiceV1:
                 raise
             except (OAuthTokenError, MissingUserIdError) as e:
                 # OAuth token errors or missing user ID
-                return _capture_failure(f"Authentication error: {str(e)}")
+                logger.error(f"Authentication error for server {server.serverName}: {e}")
+                return _capture_failure(f"Authentication error: {e}")
             except AuthenticationError as e:
                 # Other authentication errors
-                return _capture_failure(f"Authentication error: {str(e)}")
+                logger.error(f"Authentication error for server {server.serverName}: {e}")
+                return _capture_failure(f"Authentication error: {e}")
 
             oauth = server.mcp_auth_mode is McpAuthMode.OAUTH
             fetch_resources = include_resources and not oauth
@@ -1203,7 +1206,7 @@ class ServerServiceV1:
         except OAuthReAuthRequiredError:
             raise
         except Exception as e:
-            error_msg = f"Error: {type(e).__name__} - {str(e)}"
+            error_msg = f"Error: {describe_upstream_failure(e)}"
             logger.error(f"Retrieval error for server {server.serverName}: {e}")
             return _capture_failure(error_msg)
 

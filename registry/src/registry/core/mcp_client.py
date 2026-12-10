@@ -24,6 +24,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import METHOD_NOT_FOUND
 
 from registry_pkgs.core.exceptions import MisimplementedSpecException
+from registry_pkgs.core.upstream_errors import describe_upstream_failure
 from registry_pkgs.oauth.discovery import discover_mcp_oauth
 from registry_pkgs.oauth.errors import OAuthDiscoveryError
 
@@ -503,10 +504,10 @@ async def _get_from_streamable_http(
     except ExceptionGroup as eg:
         detailed_error = _format_exception_group(eg)
         logger.error(f"Failed to connect to {mcp_url}: ExceptionGroup - {detailed_error}")
-        return MCPServerData(None, None, None, None, f"Connection failed: {detailed_error}")
+        return MCPServerData(None, None, None, None, f"Connection failed: {describe_upstream_failure(eg)}")
     except Exception as e:
         logger.error(f"Failed to connect to {mcp_url}: {type(e).__name__} - {e}")
-        return MCPServerData(None, None, None, None, f"Connection failed: {type(e).__name__} - {e}")
+        return MCPServerData(None, None, None, None, f"Connection failed: {describe_upstream_failure(e)}")
 
 
 async def _get_from_sse(
@@ -627,10 +628,10 @@ async def _get_from_sse(
     except ExceptionGroup as eg:
         detailed_error = _format_exception_group(eg)
         logger.error(f"Failed to connect to {mcp_server_url}: ExceptionGroup - {detailed_error}")
-        return MCPServerData(None, None, None, None, f"Connection failed: {detailed_error}")
+        return MCPServerData(None, None, None, None, f"Connection failed: {describe_upstream_failure(eg)}")
     except Exception as e:
         logger.error(f"Failed to connect to {mcp_server_url}: {type(e).__name__} - {e}")
-        return MCPServerData(None, None, None, None, f"Connection failed: {type(e).__name__} - {e}")
+        return MCPServerData(None, None, None, None, f"Connection failed: {describe_upstream_failure(e)}")
 
 
 def _extract_capabilities(init_result: Any) -> dict | None:
@@ -975,7 +976,7 @@ async def get_tools_and_capabilities_from_server(
         logger.error(
             f"MCP Check Error: Failed to get tools, resources, prompts, and capabilities from {base_url} with {transport_type}: {type(e).__name__} - {e}"
         )
-        return MCPServerData(None, None, None, None, f"Failed to get server data: {type(e).__name__} - {e}")
+        return MCPServerData(None, None, None, None, f"Failed to get server data: {describe_upstream_failure(e)}")
 
 
 async def get_oauth_metadata_from_server(base_url: str) -> dict | None:

@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx2
 import pytest
 from beanie import PydanticObjectId
 from fakeredis import FakeAsyncRedis
@@ -1428,3 +1429,48 @@ def test_registry_oauth_client_model_round_trip() -> None:
         clientId="c", redirectUri="r", tokenEndpointAuthMethod="none", registeredAt=datetime.now(UTC)
     )
     assert RegistryOAuthClient.model_validate(client.model_dump()) == client
+
+
+class TestOAuthServiceErrorSanitization:
+    @pytest.mark.asyncio
+    async def test_initiate_oauth_flow_sanitizes_upstream_error(self, h: Harness) -> None:
+        h.register.side_effect = httpx2.HTTPError("CANARY-BODY")
+
+        flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+
+        assert flow_id is None and auth_url is None
+        assert error == "upstream request failed (HTTPError)"
+        assert "CANARY-BODY" not in error
+
+    @pytest.mark.asyncio
+    async def test_initiate_oauth_flow_relays_discovery_error_text(self, h: Harness) -> None:
+        h.discover.side_effect = OAuthDiscoveryError("No OAuth metadata found for https://mcp.example.com")
+
+        flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+
+        assert flow_id is None and auth_url is None
+        assert error == "No OAuth metadata found for https://mcp.example.com"
+
+    @pytest.mark.asyncio
+    async def test_refresh_without_error_code_sanitizes_exception_text(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", access="old", refresh="refresh-1", metadata=h.dcr_binding(state), access_expired=True)
+        h.refresh.side_effect = OAuthTokenEndpointError("CANARY-REFRESH-BODY", error_code=None, status_code=400)
+
+        success, error = await h.service.validate_and_refresh_tokens(USER, h.server())
+
+        assert success is False
+        assert error == "Token refresh failed: upstream returned HTTP 400"
+        assert "CANARY-REFRESH-BODY" not in error
+
+    @pytest.mark.asyncio
+    async def test_refresh_with_rfc6749_error_code_returns_code(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", access="old", refresh="refresh-1", metadata=h.dcr_binding(state), access_expired=True)
+        h.refresh.side_effect = OAuthTokenEndpointError("CANARY-REFRESH-BODY", error_code="invalid_grant")
+
+        success, error = await h.service.validate_and_refresh_tokens(USER, h.server())
+
+        assert success is False
+        assert error == "Token refresh failed: invalid_grant"
+        assert "CANARY-REFRESH-BODY" not in error

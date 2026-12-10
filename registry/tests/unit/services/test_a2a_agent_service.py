@@ -978,3 +978,33 @@ async def test_sync_wellknown_persists_marker_in_same_write_and_schedules_full_r
     plan = schedule.call_args.args[0]
     assert marker_writes == [(plan.marker, 0)]
     assert plan.full_resync is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json():
+    from registry_pkgs.core import a2a_http
+    from registry_pkgs.core.exceptions import A2AAgentCardParseException
+
+    service = _service()
+    secret_payload = {"AccessKeyId": "ASIA-CANARY", "SecretAccessKey": "CANARY-SECRET"}
+
+    def handler(request: a2a_http.Request) -> a2a_http.Response:
+        return a2a_http.Response(200, json=secret_payload)
+
+    real_async_client = a2a_http.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = a2a_http.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    with (
+        patch("registry.services.a2a_agent_service.a2a_http.AsyncClient", side_effect=make_client),
+        pytest.raises(A2AAgentCardParseException) as exc_info,
+    ):
+        await service._resolve_agent_card_with_fallback(base_url="https://agent.example.com", timeout_seconds=5.0)
+
+    msg = str(exc_info.value)
+    assert "upstream returned an invalid response" in msg
+    assert "ASIA-CANARY" not in msg
+    assert "CANARY-SECRET" not in msg
+    assert "SecretAccessKey" not in msg

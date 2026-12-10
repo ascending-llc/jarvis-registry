@@ -2823,3 +2823,75 @@ async def test_forward_a2a_joins_duplicate_allowlisted_headers():
     assert resp.status_code == 200
     assert headers["accept"] == "application/json, text/event-stream"
     assert headers["a2a-extensions"] == "ext-a, ext-b"
+
+
+async def test_forward_to_downstream_500_truncates_logged_body_and_relays_full_body(caplog):
+    full_body = "E" * 2000
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500, text=full_body)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "path": f"/proxy/server/{VALID_OBJECT_ID}/github",
+            "query_string": b"",
+            "headers": [(b"accept", b"application/json, text/event-stream")],
+        },
+        receive=_proxy_receive(),
+    )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        with caplog.at_level("ERROR", logger="registry.api.proxy_routes"):
+            resp = await proxy_routes._forward_to_downstream(
+                call=ProxyCall.from_message(1, "tools/list", {}, b"{}", None),
+                request=request,
+                target_url="https://example.com/mcp",
+                proxy_client=client,
+                headers={},
+                metrics=_recorder(),
+            )
+
+    assert resp.status_code == 500
+    assert resp.body == full_body.encode("utf-8")
+    error_logs = [rec.getMessage() for rec in caplog.records if "Backend error response (500):" in rec.getMessage()]
+    assert len(error_logs) == 1
+    assert error_logs[0].count("E") == 500
+
+
+async def test_forward_a2a_500_truncates_logged_body_and_relays_full_body(caplog):
+    full_body = "Z" * 2000
+
+    def handler(req: a2a_http.Request) -> a2a_http.Response:
+        return a2a_http.Response(500, text=full_body)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "path": "/proxy/a2a/test-agent",
+        "query_string": b"",
+        "headers": [(b"accept", b"application/json")],
+        "path_params": {"agent_path": "test-agent"},
+    }
+
+    async with a2a_http.AsyncClient(transport=a2a_http.MockTransport(handler)) as client:
+        with caplog.at_level("ERROR", logger="registry.api.proxy_routes"):
+            resp = await proxy_routes._forward_a2a(
+                Request(scope, receive=_proxy_receive()),
+                "https://agent.example.com/a2a",
+                client,
+                "test-agent",
+            )
+
+    assert resp.status_code == 500
+    assert resp.body == full_body.encode("utf-8")
+    error_logs = [
+        rec.getMessage() for rec in caplog.records if "A2A backend [test-agent] error (500):" in rec.getMessage()
+    ]
+    assert len(error_logs) == 1
+    assert error_logs[0].count("Z") == 500

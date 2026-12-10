@@ -18,6 +18,7 @@ Request = httpx.Request
 Response = httpx.Response
 Timeout = httpx.Timeout
 URL = httpx.URL
+ConnectError = httpx.ConnectError
 HTTPError = httpx.HTTPError
 HTTPStatusError = httpx.HTTPStatusError
 TimeoutException = httpx.TimeoutException
@@ -36,6 +37,7 @@ __all__ = [
     "Response",
     "Timeout",
     "URL",
+    "ConnectError",
     "HTTPError",
     "HTTPStatusError",
     "TimeoutException",

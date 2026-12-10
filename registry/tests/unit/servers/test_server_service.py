@@ -1999,3 +1999,39 @@ class TestRetrieveFromServerCapture:
         assert server.config["resources"] == [{"uri": "file:///a"}]
         assert server.config["resourceTemplates"] == [{"uriTemplate": "repo://{name}"}]
         assert server.config["prompts"] == [{"name": "p"}]
+
+    async def test_refresh_capabilities_failure_sanitizes_stored_error_message(self, guarded_write: AsyncMock) -> None:
+        service = self._service()
+        server = self._server()
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch(
+                "registry.services.server_service.build_complete_headers_for_server",
+                AsyncMock(side_effect=RuntimeError("CANARY-SECRET-DETAIL")),
+            ),
+        ):
+            result = await service.refresh_server_capabilities(str(server.id), user_id="user-1")
+
+        assert result["status"] == "failed"
+        assert server.errorMessage is not None
+        assert "CANARY-SECRET-DETAIL" not in server.errorMessage
+        assert "upstream request failed (RuntimeError)" in server.errorMessage
+
+    async def test_refresh_capabilities_auth_failure_keeps_registry_message(self, guarded_write: AsyncMock) -> None:
+        from registry_pkgs.oauth.errors import MissingUserIdError
+
+        service = self._service()
+        server = self._server()
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch(
+                "registry.services.server_service.build_complete_headers_for_server",
+                AsyncMock(side_effect=MissingUserIdError(f"User ID required for OAuth server {server.serverName}")),
+            ),
+        ):
+            result = await service.refresh_server_capabilities(str(server.id), user_id="user-1")
+
+        assert result["status"] == "failed"
+        assert server.errorMessage == f"Authentication error: User ID required for OAuth server {server.serverName}"

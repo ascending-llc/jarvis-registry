@@ -404,3 +404,50 @@ class TestBundledSkillScanScopes:
     def test_scan_routes_not_in_the_opposite_scope(self, reset_scopes_cache):
         # read-only users can GET but not POST the scan.
         assert ("POST", "/skills/{skill_id}/scan") not in self._actions(reset_scopes_cache, "skills-read")
+
+
+class TestBundledRegistrationProbeScopes:
+    """Registration probes map only to write scopes and are excluded from read-only."""
+
+    PROBE_ROUTES = (
+        ("POST", "/servers/connection", "servers-write"),
+        ("GET", "/mcp/oauth/discover", "servers-write"),
+        ("GET", "/agents/.well-known/agent-cards", "agents-write"),
+    )
+
+    @staticmethod
+    def _scope_actions(config: dict, scope_name: str) -> set[tuple[str, str]]:
+        return {(a["method"], a["endpoint"]) for a in config[scope_name]["actions"]}
+
+    def test_probe_endpoints_mapped_only_to_expected_write_scopes(self, reset_scopes_cache):
+        config = scopes.load_scopes_config()
+        all_scopes = {k: v for k, v in config.items() if k != "group_mappings"}
+
+        for method, endpoint, expected_scope in self.PROBE_ROUTES:
+            matching_scopes = [name for name in all_scopes if (method, endpoint) in self._scope_actions(config, name)]
+            assert matching_scopes == [expected_scope]
+
+    def test_read_only_group_lacks_probe_scopes_while_user_group_has_them(self, reset_scopes_cache):
+        config = scopes.load_scopes_config()
+        read_only_scopes = set(map_groups_to_scopes(["jarvis-registry-read-only"]))
+        user_scopes = set(map_groups_to_scopes(["jarvis-registry-user"]))
+
+        read_only_routes = set()
+        for scope_name in read_only_scopes:
+            read_only_routes.update(self._scope_actions(config, scope_name))
+
+        user_routes = set()
+        for scope_name in user_scopes:
+            user_routes.update(self._scope_actions(config, scope_name))
+
+        for method, endpoint, _ in self.PROBE_ROUTES:
+            assert (method, endpoint) not in read_only_routes
+            assert (method, endpoint) in user_routes
+
+    def test_check_agent_health_entry_removed(self, reset_scopes_cache):
+        config = scopes.load_scopes_config()
+        for key, value in config.items():
+            if key == "group_mappings":
+                continue
+            action_names = {a["action"] for a in value["actions"]}
+            assert "check_agent_health" not in action_names

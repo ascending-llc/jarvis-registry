@@ -1084,3 +1084,19 @@ async def test_templates_not_requested_are_none() -> None:
     assert templates is None and prompts is None
     session.list_resource_templates.assert_not_awaited()
     session.list_prompts.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.core
+async def test_mcp_client_error_message_omits_exception_text(monkeypatch) -> None:
+    import httpx2
+
+    def _boom(*args, **kwargs):
+        raise ExceptionGroup("eg", [httpx2.ConnectError("CANARY-INTERNAL-ADDR")])
+
+    monkeypatch.setattr("registry.core.mcp_client.streamable_http_client", _boom)
+
+    result = await _get_from_streamable_http("http://downstream/mcp", headers={})
+
+    assert result.error_message == "Connection failed: could not connect to upstream"
+    assert "CANARY-INTERNAL-ADDR" not in result.error_message
