@@ -960,5 +960,43 @@ class TestExchangeCodeTokenEndpointErrors:
         assert seen[0]["resource"] == "https://mcp.example.com/mcp"
 
 
+class TestDcrErrorSanitization:
+    @pytest.mark.asyncio
+    async def test_register_client_400_omits_response_body_from_exception(self, caplog):
+        oauth_client = OAuthClient(registry_app_name="Test Registry")
+        metadata = OAuthMetadata(
+            authorization_endpoint="https://as.example.com/authorize",
+            token_endpoint="https://as.example.com/token",
+            registration_endpoint="https://as.example.com/register",
+        )
+        body = "CANARY-BODY-" + ("x" * 1000)
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(400, text=body)
+
+        real_async_client = httpx2.AsyncClient
+
+        def make_client(*args, **kwargs):
+            kwargs["transport"] = httpx2.MockTransport(handler)
+            return real_async_client(*args, **kwargs)
+
+        with (
+            patch("registry_pkgs.oauth.oauth_client.httpx2.AsyncClient", side_effect=make_client),
+            caplog.at_level("ERROR", logger="registry_pkgs.oauth.oauth_client"),
+            pytest.raises(httpx2.HTTPError) as exc_info,
+        ):
+            await oauth_client.register_client(
+                server_url="https://mcp.example.com/mcp",
+                metadata=metadata,
+                redirect_uri="https://registry.example.com/cb",
+                scope=None,
+            )
+
+        assert "HTTP 400" in str(exc_info.value)
+        assert "CANARY-BODY" not in str(exc_info.value)
+        # Error log still records the truncated body.
+        assert any("CANARY-BODY" in rec.message and len(rec.message) < 600 for rec in caplog.records)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

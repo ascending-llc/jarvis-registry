@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx2
 import pytest
 from beanie import PydanticObjectId
 from fakeredis import FakeAsyncRedis
@@ -582,7 +583,7 @@ class TestCompareAndSwap:
         h.collection.before_update.extend([someone_else_writes] * ENSURE_STATE_MAX_ATTEMPTS)
         flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
         assert flow_id is None and auth_url is None
-        assert error is not None and "Could not persist OAuth state" in error
+        assert error == "upstream request failed (RegistryOAuthStateConflictError)"
 
     @pytest.mark.asyncio
     async def test_static_failed_discovery_losing_to_good_login_keeps_winner(self, h: Harness) -> None:
@@ -652,7 +653,7 @@ class TestLogin:
         flow_id, _, error = await h.service.initiate_oauth_flow(USER, h.server())
 
         assert flow_id is None
-        assert error is not None and "requires client_id or dynamic client registration support" in error
+        assert error == "upstream request failed (ValueError)"
 
     async def _start_and_complete(self, h: Harness, *, tokens: OAuthTokens | None = None, exchange_error=None):
         flow_id, _, error = await h.service.initiate_oauth_flow(USER, h.server())
@@ -1428,3 +1429,39 @@ def test_registry_oauth_client_model_round_trip() -> None:
         clientId="c", redirectUri="r", tokenEndpointAuthMethod="none", registeredAt=datetime.now(UTC)
     )
     assert RegistryOAuthClient.model_validate(client.model_dump()) == client
+
+
+class TestOAuthServiceErrorSanitization:
+    @pytest.mark.asyncio
+    async def test_initiate_oauth_flow_sanitizes_upstream_error(self, h: Harness) -> None:
+        h.register.side_effect = httpx2.HTTPError("CANARY-BODY")
+
+        flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+
+        assert flow_id is None and auth_url is None
+        assert error == "upstream request failed (HTTPError)"
+        assert "CANARY-BODY" not in error
+
+    @pytest.mark.asyncio
+    async def test_refresh_without_error_code_sanitizes_exception_text(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", access="old", refresh="refresh-1", metadata=h.dcr_binding(state), access_expired=True)
+        h.refresh.side_effect = OAuthTokenEndpointError("CANARY-REFRESH-BODY", error_code=None)
+
+        success, error = await h.service.validate_and_refresh_tokens(USER, h.server())
+
+        assert success is False
+        assert error == "Token refresh failed: upstream request failed (OAuthTokenEndpointError)"
+        assert "CANARY-REFRESH-BODY" not in error
+
+    @pytest.mark.asyncio
+    async def test_refresh_with_rfc6749_error_code_returns_code(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", access="old", refresh="refresh-1", metadata=h.dcr_binding(state), access_expired=True)
+        h.refresh.side_effect = OAuthTokenEndpointError("CANARY-REFRESH-BODY", error_code="invalid_grant")
+
+        success, error = await h.service.validate_and_refresh_tokens(USER, h.server())
+
+        assert success is False
+        assert error == "Token refresh failed: invalid_grant"
+        assert "CANARY-REFRESH-BODY" not in error

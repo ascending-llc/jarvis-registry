@@ -1,12 +1,15 @@
 """OAuth client using Authlib for OAuth 2.0 operations with PKCE support."""
 
 import logging
+import re
 import secrets
 from typing import Any
 
 import httpx2
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
+
+from registry_pkgs.core.upstream_errors import loggable_upstream_body
 
 from .errors import OAuthTokenEndpointError
 from .schemas import (
@@ -20,6 +23,9 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 
 
+_RFC6749_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
 def _raise_for_token_endpoint_4xx(resp: httpx2.Response) -> httpx2.Response:
     """Authlib compliance hook: turn a token-endpoint 4xx into OAuthTokenEndpointError with its error code."""
     if 400 <= resp.status_code < 500:
@@ -29,7 +35,9 @@ def _raise_for_token_endpoint_4xx(resp: httpx2.Response) -> httpx2.Response:
         except ValueError:
             body = None
         if isinstance(body, dict) and isinstance(body.get("error"), str):
-            error_code = body["error"]
+            raw_error = body["error"]
+            if _RFC6749_ERROR_CODE_RE.match(raw_error):
+                error_code = raw_error
         raise OAuthTokenEndpointError(
             f"Token endpoint returned {resp.status_code} ({error_code or 'no error code'})",
             error_code=error_code,
@@ -360,9 +368,12 @@ class OAuthClient:
             )
 
             if not response.is_success:
-                error_detail = response.text
-                logger.error(f"[DCR] Registration failed: {response.status_code} - {error_detail}")
-                raise httpx2.HTTPError(f"Client registration failed: {response.status_code} - {error_detail}")
+                logger.error(
+                    "[DCR] Registration failed: %s - %s",
+                    response.status_code,
+                    loggable_upstream_body(response.text),
+                )
+                raise httpx2.HTTPError(f"Client registration failed: upstream returned HTTP {response.status_code}")
 
         # Parse response
         registration_response = response.json()

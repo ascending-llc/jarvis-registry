@@ -318,3 +318,31 @@ async def test_each_request_carries_the_per_request_timeout() -> None:
             await discover_mcp_oauth(ATLASSIAN_URL, http_client=client)
     assert seen
     assert all(t["read"] == discovery_module.DISCOVERY_TIMEOUT_SECONDS for t in seen)
+
+
+@pytest.mark.asyncio
+async def test_discovery_fetch_error_sanitizes_upstream_exception() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("CANARY-INTERNAL-HOST:8080")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        with pytest.raises(OAuthDiscoveryError) as exc_info:
+            await discover_mcp_oauth(ATLASSIAN_URL, http_client=client, www_authenticate="")
+
+    msg = str(exc_info.value)
+    assert "could not connect to upstream" in msg
+    assert "CANARY-INTERNAL-HOST" not in msg
+
+
+@pytest.mark.asyncio
+async def test_discovery_probe_error_sanitizes_upstream_exception() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("CANARY-TIMEOUT-DETAIL")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        with pytest.raises(OAuthDiscoveryError) as exc_info:
+            await discover_mcp_oauth(ATLASSIAN_URL, http_client=client)
+
+    msg = str(exc_info.value)
+    assert "upstream timed out" in msg
+    assert "CANARY-TIMEOUT-DETAIL" not in msg

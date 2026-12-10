@@ -32,6 +32,8 @@ from mcp.client.auth.utils import (
 from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
 from pydantic import BaseModel, ValidationError
 
+from registry_pkgs.core.upstream_errors import describe_upstream_failure
+
 from .errors import OAuthDiscoveryError
 
 logger = logging.getLogger(__name__)
@@ -79,7 +81,7 @@ async def _fetch_json(http_client: httpx2.AsyncClient, url: str) -> dict[str, An
     try:
         response = await http_client.get(url, timeout=DISCOVERY_TIMEOUT_SECONDS)
     except httpx2.HTTPError as e:
-        raise OAuthDiscoveryError(f"Failed to fetch OAuth metadata from {url}: {e}") from e
+        raise OAuthDiscoveryError(f"Failed to fetch OAuth metadata from {url}: {describe_upstream_failure(e)}") from e
     if response.status_code != 200:
         logger.debug("OAuth discovery candidate %s answered %s", url, response.status_code)
         return None
@@ -103,7 +105,9 @@ async def _probe_challenge(http_client: httpx2.AsyncClient, server_url: str) -> 
                 return None
             return response.headers.get("WWW-Authenticate")
     except httpx2.HTTPError as e:
-        raise OAuthDiscoveryError(f"Failed to probe {server_url} for an OAuth challenge: {e}") from e
+        raise OAuthDiscoveryError(
+            f"Failed to probe {server_url} for an OAuth challenge: {describe_upstream_failure(e)}"
+        ) from e
 
 
 async def _discover(server_url: str, http_client: httpx2.AsyncClient, www_authenticate: str | None) -> DiscoveryResult:
