@@ -43,7 +43,7 @@ def sample_server_request():
         title="Test Server",
         path="/testserver",
         tags=["test"],
-        url="http://localhost:8000",
+        url="https://93.184.216.34/mcp",
         description="Test server description",
         supported_transports=["streamable-http"],
         timeout=None,
@@ -117,6 +117,7 @@ async def test_create_server_route_creates_acl_entry(
             data=sample_server_request,
             user_id=sample_user_context["user_id"],
             session=mock_session,
+            url_validated=True,
         )
 
         # Verify ACL permission was granted
@@ -1038,3 +1039,62 @@ async def test_federation_managed_server_actions_return_conflict(route, kwargs, 
     write.assert_not_awaited()
     server.delete.assert_not_awaited()
     acl.delete_acl_entries_for_resource.assert_not_awaited()
+
+
+async def test_check_server_connection_returns_400_for_blocked_url_without_ip():
+    from registry.schemas.server_api_schemas import ServerConnectionTestRequest
+
+    with (
+        patch("registry.api.v1.server.server_routes.perform_health_check", AsyncMock()) as health_check,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await server_routes.check_server_connection(
+            data=ServerConnectionTestRequest(url="http://169.254.169.254/latest/meta-data/"),
+        )
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "URL is not allowed: its host resolves to a blocked network address"
+    assert "169.254.169.254" not in str(exc.value.detail)
+    health_check.assert_not_awaited()
+
+
+async def test_create_server_blocks_private_url_before_starting_transaction(sample_user_context):
+    req = ServerCreateRequest(
+        title="Blocked Server",
+        path="/blocked-tx-test",
+        url="http://169.254.169.254/latest/meta-data/",
+    )
+    mock_server_service = MagicMock()
+    mock_server_service.create_server = AsyncMock()
+
+    with (
+        patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await create_server(
+            data=req,
+            user_context=sample_user_context,
+            server_service=mock_server_service,
+            acl_service=MagicMock(),
+        )
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "URL is not allowed: its host resolves to a blocked network address"
+    assert "169.254.169.254" not in str(exc.value.detail)
+    mock_get_client.assert_not_called()
+    mock_server_service.create_server.assert_not_awaited()
+
+
+async def test_discover_oauth_metadata_returns_400_for_blocked_url_without_ip():
+    from registry.api.v1.mcp import oauth_router
+
+    with (
+        patch("registry.api.v1.mcp.oauth_router.get_oauth_metadata_from_server", AsyncMock()) as discover,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await oauth_router.discover_oauth_metadata(url="http://169.254.169.254/latest/meta-data/")
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "URL is not allowed: its host resolves to a blocked network address"
+    assert "169.254.169.254" not in str(exc.value.detail)
+    discover.assert_not_awaited()

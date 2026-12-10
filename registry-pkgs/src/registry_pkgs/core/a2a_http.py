@@ -10,6 +10,7 @@ import httpx  # noqa: TID251 -- a2a-sdk compatibility
 from httpx._decoders import SUPPORTED_DECODERS  # noqa: TID251 -- match the SDK client's decoders
 
 AsyncClient = httpx.AsyncClient
+AsyncHTTPTransport = httpx.AsyncHTTPTransport
 Auth = httpx.Auth
 Headers = httpx.Headers
 Limits = httpx.Limits
@@ -29,6 +30,7 @@ DECODABLE_CONTENT_ENCODINGS: frozenset[str] = frozenset(SUPPORTED_DECODERS.keys(
 
 __all__ = [
     "AsyncClient",
+    "AsyncHTTPTransport",
     "Auth",
     "Headers",
     "Limits",

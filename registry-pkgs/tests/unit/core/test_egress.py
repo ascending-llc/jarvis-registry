@@ -1,0 +1,412 @@
+from __future__ import annotations
+
+import socket
+from typing import Any
+
+import httpcore
+import httpcore2
+import httpx2
+import pytest
+
+from registry_pkgs.core import a2a_http, egress
+from registry_pkgs.core.egress import (
+    EgressDeniedError,
+    EgressPolicy,
+    GuardedNetworkBackend,
+    configure_egress_policy,
+    get_egress_policy,
+    guarded_a2a_client,
+    guarded_a2a_transport,
+    guarded_httpx2_client,
+    guarded_httpx2_transport,
+    guarded_mcp_http_client_factory,
+    validate_egress_url,
+)
+
+
+def _addrinfo_for(*ips: str) -> list[tuple[Any, ...]]:
+    result = []
+    for ip in ips:
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        sockaddr = (ip, 80, 0, 0) if family == socket.AF_INET6 else (ip, 80)
+        result.append((family, socket.SOCK_STREAM, 6, "", sockaddr))
+    return result
+
+
+@pytest.fixture(autouse=True)
+def _reset_egress_policy():
+    previous = get_egress_policy()
+    configure_egress_policy(EgressPolicy())
+    try:
+        yield
+    finally:
+        configure_egress_policy(previous)
+
+
+@pytest.mark.unit
+class TestEgressPolicy:
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.255.255.254",
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "169.254.170.2",
+            "::ffff:169.254.169.254",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "fe80::1%en0",
+            "ff02::1",
+            "fd00:ec2::254",
+        ],
+    )
+    def test_always_denied_addresses_rejected_even_with_allowlist(self, address: str):
+        policy = EgressPolicy.from_settings(
+            cidrs=["10.0.0.0/8"],
+            hosts=["allowed.internal", "*.internal"],
+        )
+        with pytest.raises(EgressDeniedError):
+            policy.check_address(address, "allowed.internal")
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.10",
+            "100.64.0.1",
+            "198.18.0.1",
+            "fc00::1",
+            "fd12:3456::1",
+            "2002:c000:0204::1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "::ffff:10.0.0.1",
+        ],
+    )
+    def test_non_global_and_nat64_denied_by_default(self, address: str):
+        policy = EgressPolicy()
+        with pytest.raises(EgressDeniedError):
+            policy.check_address(address, "internal.example.com")
+
+    @pytest.mark.parametrize(
+        ("address", "cidr"),
+        [
+            ("10.0.0.1", "10.0.0.0/8"),
+            ("172.16.5.4", "172.16.0.0/12"),
+            ("192.168.1.10", "192.168.0.0/16"),
+            ("100.64.0.1", "100.64.0.0/10"),
+            ("fd12:3456::1", "fd12:3456::/32"),
+            ("64:ff9b::a00:1", "64:ff9b::/96"),
+        ],
+    )
+    def test_private_and_nat64_allowed_by_matching_cidr(self, address: str, cidr: str):
+        policy = EgressPolicy.from_settings(cidrs=[cidr], hosts=[])
+        policy.check_address(address, "internal.example.com")
+
+    def test_private_allowed_by_exact_or_wildcard_host(self):
+        policy = EgressPolicy.from_settings(
+            cidrs=[],
+            hosts=["mcp.internal.example.com", "*.mcp.svc.cluster.local"],
+        )
+        policy.check_address("10.20.0.5", "MCP.INTERNAL.EXAMPLE.COM.")
+        policy.check_address("10.20.0.5", "github.mcp.svc.cluster.local")
+        policy.check_address("64:ff9b::a00:1", "github.mcp.svc.cluster.local")
+
+        with pytest.raises(EgressDeniedError):
+            policy.check_address("10.20.0.5", "mcp.svc.cluster.local")
+        with pytest.raises(EgressDeniedError):
+            policy.check_address("10.20.0.5", "other.example.com")
+
+    def test_public_address_allowed_by_default(self):
+        policy = EgressPolicy()
+        policy.check_address("93.184.216.34", "example.com")
+        policy.check_address("2606:2800:220:1:248:1893:25c8:1946", "example.com")
+
+    @pytest.mark.parametrize(
+        "bad_cidr",
+        [
+            "127.0.0.0/8",
+            "127.0.0.1/32",
+            "169.254.0.0/16",
+            "169.254.169.254/32",
+            "::ffff:127.0.0.0/104",
+            "::ffff:169.254.169.254/128",
+            "garbage",
+            "",
+        ],
+    )
+    def test_from_settings_rejects_always_denied_or_invalid_cidr(self, bad_cidr: str):
+        with pytest.raises(ValueError):
+            EgressPolicy.from_settings(cidrs=[bad_cidr], hosts=[])
+
+    @pytest.mark.parametrize(
+        "bad_host",
+        [
+            "https://mcp.internal.example.com",
+            "mcp.internal.example.com:8080",
+            "mcp.internal.example.com/path",
+            "user@mcp.internal.example.com",
+            "*",
+            "*.",
+            "*.*.example.com",
+            "foo*.example.com",
+        ],
+    )
+    def test_from_settings_rejects_invalid_hosts(self, bad_host: str):
+        with pytest.raises(ValueError):
+            EgressPolicy.from_settings(cidrs=[], hosts=[bad_host])
+
+    def test_fail_closed_before_configuration(self):
+        with pytest.raises(EgressDeniedError):
+            get_egress_policy().check_address("10.0.0.1", "internal.test")
+
+
+@pytest.mark.unit
+class TestValidateEgressUrl:
+    @pytest.mark.asyncio
+    async def test_rejects_bad_scheme(self):
+        with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: the scheme must be http or https$"):
+            await validate_egress_url("file:///etc/passwd")
+
+    @pytest.mark.asyncio
+    async def test_rejects_empty_host(self):
+        with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: it has no host$"):
+            await validate_egress_url("https:///path")
+
+    @pytest.mark.asyncio
+    async def test_rejects_userinfo(self):
+        with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: credentials in the URL are not supported$"):
+            await validate_egress_url("https://user:pass@example.com/mcp")
+
+    @pytest.mark.asyncio
+    async def test_rejects_unresolved_host(self, monkeypatch: pytest.MonkeyPatch):
+        async def fail_getaddrinfo(*args, **kwargs):
+            raise socket.gaierror("NXDOMAIN")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", fail_getaddrinfo)
+        with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: its host could not be resolved$"):
+            await validate_egress_url("https://does-not-exist.invalid/mcp")
+
+    @pytest.mark.asyncio
+    async def test_rejects_mixed_public_and_private_resolution(self, monkeypatch: pytest.MonkeyPatch):
+        async def mixed_getaddrinfo(*args, **kwargs):
+            return _addrinfo_for("93.184.216.34", "10.0.0.5")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", mixed_getaddrinfo)
+        with pytest.raises(
+            EgressDeniedError,
+            match=r"^URL is not allowed: its host resolves to a blocked network address$",
+        ) as exc_info:
+            await validate_egress_url("https://mixed.example.test/mcp")
+        assert "10.0.0.5" not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_allows_public_url(self, monkeypatch: pytest.MonkeyPatch):
+        async def public_getaddrinfo(*args, **kwargs):
+            return _addrinfo_for("93.184.216.34")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", public_getaddrinfo)
+        await validate_egress_url("https://public.example.test/mcp")
+
+
+@pytest.mark.unit
+class TestGuardedNetworkBackend:
+    @pytest.mark.asyncio
+    async def test_denied_host_never_reaches_inner_backend(self, monkeypatch: pytest.MonkeyPatch):
+        calls: list[tuple[str, int]] = []
+
+        class RecordingBackend:
+            async def connect_tcp(self, host: str, port: int, **kwargs: Any) -> Any:
+                calls.append((host, port))
+                return object()
+
+            async def sleep(self, seconds: float) -> None:
+                pass
+
+        async def fake_getaddrinfo(host, port, **kwargs):
+            return _addrinfo_for("10.0.0.5")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", fake_getaddrinfo)
+        backend = GuardedNetworkBackend(RecordingBackend(), connect_error_cls=httpcore2.ConnectError)
+
+        with pytest.raises(httpcore2.ConnectError, match="Destination address is not allowed by the egress policy"):
+            await backend.connect_tcp("internal.test", 8080)
+
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_allowed_host_connects_by_ip_literal(self, monkeypatch: pytest.MonkeyPatch):
+        calls: list[tuple[str, int]] = []
+
+        class RecordingBackend:
+            async def connect_tcp(self, host: str, port: int, **kwargs: Any) -> Any:
+                calls.append((host, port))
+                return "stream"
+
+            async def sleep(self, seconds: float) -> None:
+                pass
+
+        async def fake_getaddrinfo(host, port, **kwargs):
+            return _addrinfo_for("93.184.216.34")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", fake_getaddrinfo)
+        backend = GuardedNetworkBackend(RecordingBackend(), connect_error_cls=httpcore2.ConnectError)
+
+        stream = await backend.connect_tcp("public.test", 443)
+        assert stream == "stream"
+        assert calls == [("93.184.216.34", 443)]
+
+    @pytest.mark.asyncio
+    async def test_unix_socket_is_denied(self):
+        backend = GuardedNetworkBackend(object(), connect_error_cls=httpcore2.ConnectError)
+        with pytest.raises(httpcore2.ConnectError, match="Destination address is not allowed by the egress policy"):
+            await backend.connect_unix_socket("/var/run/docker.sock")
+
+    @pytest.mark.asyncio
+    async def test_connect_tcp_enforces_shared_timeout_budget_across_ips(self, monkeypatch: pytest.MonkeyPatch):
+        seen_attempts: list[tuple[str, float | None]] = []
+
+        class SlowFailingBackend:
+            async def connect_tcp(self, host: str, port: int, timeout: float | None = None, **kwargs: Any) -> Any:
+                seen_attempts.append((host, timeout))
+                await egress.anyio.sleep(0.06)
+                raise httpcore2.ConnectTimeout("first IP timed out")
+
+            async def sleep(self, seconds: float) -> None:
+                pass
+
+        async def fake_getaddrinfo(host, port, **kwargs):
+            return _addrinfo_for("93.184.216.34", "93.184.216.35")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", fake_getaddrinfo)
+        backend = GuardedNetworkBackend(
+            SlowFailingBackend(),
+            connect_error_cls=httpcore2.ConnectError,
+            connect_timeout_cls=httpcore2.ConnectTimeout,
+        )
+
+        with pytest.raises(httpcore2.ConnectTimeout):
+            await backend.connect_tcp("public.test", 443, timeout=0.05)
+
+        # Budget was exhausted by the first IP, so the second IP must not be attempted.
+        assert len(seen_attempts) == 1
+        assert seen_attempts[0][0] == "93.184.216.34"
+
+    @pytest.mark.asyncio
+    async def test_redirect_recheck_end_to_end_httpx2(self, monkeypatch: pytest.MonkeyPatch):
+        async def fake_getaddrinfo(host, port, **kwargs):
+            if host == "public.test":
+                return _addrinfo_for("93.184.216.34")
+            return _addrinfo_for(host)
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", fake_getaddrinfo)
+
+        mock_inner = httpcore2.AsyncMockBackend(
+            [b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n"]
+        )
+        connect_calls: list[str] = []
+        orig_connect = mock_inner.connect_tcp
+
+        async def counting_connect(host: str, port: int, **kwargs: Any):
+            connect_calls.append(host)
+            return await orig_connect(host, port, **kwargs)
+
+        mock_inner.connect_tcp = counting_connect  # type: ignore[method-assign]
+
+        async with guarded_httpx2_client(follow_redirects=True) as client:
+            client._transport._pool._network_backend._inner = mock_inner  # type: ignore[attr-defined]
+            with pytest.raises(httpx2.ConnectError):
+                await client.get("http://public.test/start")
+
+        assert connect_calls == ["93.184.216.34"]
+
+    @pytest.mark.asyncio
+    async def test_redirect_recheck_end_to_end_a2a_client(self, monkeypatch: pytest.MonkeyPatch):
+        async def fake_getaddrinfo(host, port, **kwargs):
+            if host == "public.test":
+                return _addrinfo_for("93.184.216.34")
+            return _addrinfo_for(host)
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", fake_getaddrinfo)
+
+        mock_inner = httpcore.AsyncMockBackend(
+            [b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n"]
+        )
+        connect_calls: list[str] = []
+        orig_connect = mock_inner.connect_tcp
+
+        async def counting_connect(host: str, port: int, **kwargs: Any):
+            connect_calls.append(host)
+            return await orig_connect(host, port, **kwargs)
+
+        mock_inner.connect_tcp = counting_connect  # type: ignore[method-assign]
+
+        async with guarded_a2a_client(follow_redirects=True) as client:
+            client._transport._pool._network_backend._inner = mock_inner  # type: ignore[attr-defined]
+            with pytest.raises(a2a_http.ConnectError):
+                await client.get("http://public.test/start")
+
+        assert connect_calls == ["93.184.216.34"]
+
+    def test_private_attribute_pin(self):
+        httpx2_transport = guarded_httpx2_transport()
+        a2a_transport = guarded_a2a_transport()
+        assert isinstance(httpx2_transport._pool._network_backend, GuardedNetworkBackend)
+        assert isinstance(a2a_transport._pool._network_backend, GuardedNetworkBackend)
+
+    def test_guarded_mcp_http_client_factory(self):
+        client = guarded_mcp_http_client_factory(headers={"X-Test": "1"})
+        assert client._trust_env is False
+        assert isinstance(client._transport._pool._network_backend, GuardedNetworkBackend)  # type: ignore[attr-defined]
+
+    def test_guarded_factories_reject_proxy(self):
+        with pytest.raises(ValueError, match="Outbound proxy is not supported"):
+            guarded_httpx2_transport(proxy="http://proxy.internal:8080")
+        with pytest.raises(ValueError, match="Outbound proxy is not supported"):
+            guarded_a2a_transport(proxy="http://proxy.internal:8080")
+        with pytest.raises(ValueError, match="Outbound proxy is not supported"):
+            guarded_httpx2_client(proxy="http://proxy.internal:8080")
+        with pytest.raises(ValueError, match="Outbound proxy is not supported"):
+            guarded_a2a_client(proxy="http://proxy.internal:8080")
+
+    def test_no_unmanaged_async_client_calls_in_production_code(self):
+        """Every production AsyncClient(...) must go through egress.py factories or SharedTransport."""
+        import ast
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[4]
+        allowed_files = {
+            "registry-pkgs/src/registry_pkgs/core/egress.py",
+            "registry/src/registry/core/mcp_downstream.py",
+            "registry/src/registry/core/mcp_transport.py",
+        }
+        violations: list[str] = []
+        for src_dir in ("registry-pkgs/src", "registry/src", "workflow-worker/src"):
+            root = repo_root / src_dir
+            if not root.exists():
+                continue
+            for py_file in sorted(root.rglob("*.py")):
+                rel = py_file.relative_to(repo_root).as_posix()
+                if rel in allowed_files:
+                    continue
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    func = node.func
+                    is_async_client = (isinstance(func, ast.Attribute) and func.attr == "AsyncClient") or (
+                        isinstance(func, ast.Name) and func.id == "AsyncClient"
+                    )
+                    if is_async_client:
+                        violations.append(f"{rel}:{node.lineno}")
+        assert violations == [], (
+            "Direct AsyncClient() calls are disallowed outside egress.py factories; "
+            f"use guarded_*_client or internal_*_client instead: {violations}"
+        )

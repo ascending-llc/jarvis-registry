@@ -19,6 +19,7 @@ from typing import Any
 from beanie import PydanticObjectId
 from pymongo.asynchronous.client_session import AsyncClientSession
 
+from registry_pkgs.core.egress import validate_egress_url
 from registry_pkgs.core.exceptions import (
     ConcurrentModificationException,
     EmbeddingReindexInProgressException,
@@ -508,6 +509,8 @@ class ServerServiceV1:
         user_id: str,
         skip_post_registration_checks: bool = False,
         session: AsyncClientSession | None = None,
+        *,
+        url_validated: bool = False,
     ) -> ExtendedMCPServer:
         """
         Create a new server.
@@ -526,6 +529,9 @@ class ServerServiceV1:
         """
         # Guard first: block the Mongo write below when a reindex is in progress.
         raise_if_reindex_active(self._embedding_maintenance_watcher)
+
+        if not url_validated and data.url is not None:
+            await validate_egress_url(data.url)
 
         # Check if path+url combination already exists
         # Only reject if BOTH path AND url are the same (to allow same path for different services)
@@ -793,6 +799,8 @@ class ServerServiceV1:
         data: ServerUpdateRequest,
         user_id: str | None = None,
         session: AsyncClientSession | None = None,
+        *,
+        url_validated: bool = False,
     ) -> tuple[ExtendedMCPServer, VectorSyncPlan]:
         """
         Update a server.
@@ -840,6 +848,9 @@ class ServerServiceV1:
             server.path = data.path
         if data.tags is not None:
             server.tags = [tag.lower() for tag in data.tags]
+
+        if not url_validated and data.url is not None and data.url != previous_url:
+            await validate_egress_url(data.url)
 
         # Update config with MCP-specific values only
         updated_config = _update_config_from_request(config, data, server_name=server.serverName)

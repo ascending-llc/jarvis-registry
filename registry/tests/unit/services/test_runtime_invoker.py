@@ -517,7 +517,7 @@ class TestAgentCoreRuntimeInvoker:
         client = http.return_value.__aenter__.return_value
         client.get = AsyncMock(return_value=Mock())
         client.get.return_value.json.return_value = {"name": "demo"}
-        monkeypatch.setattr("registry.services.federation.agentcore_runtime.httpx2.AsyncClient", http)
+        monkeypatch.setattr("registry.services.federation.agentcore_runtime.internal_httpx2_client", http)
         monkeypatch.setattr(
             "registry.services.federation.agentcore_runtime_auth.mint_agentcore_runtime_jwt",
             Mock(return_value="test-token"),
@@ -539,7 +539,7 @@ class TestAgentCoreRuntimeInvoker:
         http = Mock()
         mcp = AsyncMock()
         monkeypatch.setattr("registry.services.federation.agentcore_runtime_auth.mint_agentcore_runtime_jwt", sign)
-        monkeypatch.setattr("registry.services.federation.agentcore_runtime.httpx2.AsyncClient", http)
+        monkeypatch.setattr("registry.services.federation.agentcore_runtime.internal_httpx2_client", http)
         monkeypatch.setattr(
             "registry.services.federation.agentcore_runtime.get_tools_and_capabilities_from_server", mcp
         )

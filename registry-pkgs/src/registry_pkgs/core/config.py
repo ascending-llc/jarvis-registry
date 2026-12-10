@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import logging
 import os
 import re
 from functools import cached_property
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlparse
 
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -13,6 +15,9 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 
 from .scope_groups import SCOPE_GROUP_OBJECT_ID_FIELDS, validate_scope_group_object_ids
 from .scopes import load_scopes_config
+
+if TYPE_CHECKING:
+    from registry_pkgs.core.egress import EgressPolicy
 
 INTERACTIVE_TOKEN_CLIENT_ID = "user-generated"
 
@@ -254,6 +259,16 @@ class JarvisBaseSettings(MongoSettings):
     # Canonical Redis key prefix for auth-server's OAuth client and consent stores. Registry reads
     # those records directly, so both services must always use the same namespace.
     auth_server_redis_key_prefix: str = "jarvis-auth-server"
+
+    # ==================== Outbound Network Policy ====================
+    egress_allowed_cidrs: list[str] = []
+    egress_allowed_hosts: list[str] = []
+
+    @property
+    def egress_policy(self) -> EgressPolicy:
+        from registry_pkgs.core.egress import EgressPolicy
+
+        return EgressPolicy.from_settings(self.egress_allowed_cidrs, self.egress_allowed_hosts)
 
     # ==================== Server URLs ====================
     auth_server_url: str = "http://localhost:8888"

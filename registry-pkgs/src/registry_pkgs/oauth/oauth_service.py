@@ -13,6 +13,7 @@ from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.models.mcp_server_oauth import RegistryOAuthClient, RegistryOAuthState
 
 from ..core.crypto_utils import decrypt_auth_fields, decrypt_value, encrypt_value
+from ..core.egress import guarded_httpx2_client
 from ..core.exceptions import DownstreamAuthRejectedException
 from ..core.upstream_errors import describe_upstream_failure
 from .discovery import DiscoveryResult, discover_mcp_oauth
@@ -225,7 +226,7 @@ class MCPOAuthService:
         if not server_url:
             raise OAuthDiscoveryError("Server has no URL to discover OAuth metadata for")
         # Follow redirects like the mcp SDK's own client: providers may redirect well-known documents.
-        async with httpx2.AsyncClient(
+        async with guarded_httpx2_client(
             headers={"User-Agent": self._registry_app_name}, follow_redirects=True
         ) as http_client:
             return await discover_mcp_oauth(server_url, http_client=http_client, www_authenticate=www_authenticate)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,6 +12,7 @@ from opentelemetry import context as context_api
 from opentelemetry.sdk.trace import TracerProvider
 
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.egress import GuardedNetworkBackend
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
 from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -211,7 +213,25 @@ class TestAgentCoreMcpExecutor:
 
 @pytest.mark.unit
 class TestManualMcpExecutor:
-    """Case 2: manually-registered MCP server builds headers fresh per step."""
+    """Case 2: manually-registered MCP server builds headers fresh per step on a guarded session."""
+
+    @staticmethod
+    def _stub_streamable_session(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict], object]:
+        captured_transport_calls: list[dict] = []
+        fake_session = SimpleNamespace(name="fake-client-session")
+
+        @asynccontextmanager
+        async def fake_streamable_http_client(url: str, *, http_client=None, **kwargs):
+            captured_transport_calls.append({"url": url, "http_client": http_client})
+            yield object(), object()
+
+        @asynccontextmanager
+        async def fake_client_session(read_stream, write_stream):
+            yield fake_session
+
+        monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.streamable_http_client", fake_streamable_http_client)
+        monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.ClientSession", fake_client_session)
+        return captured_transport_calls, fake_session
 
     @pytest.mark.asyncio
     async def test_rebuilds_tools_and_headers_per_executor_call(self, monkeypatch: pytest.MonkeyPatch):
@@ -223,6 +243,7 @@ class TestManualMcpExecutor:
             tools_calls.append(kwargs)
             return fake_mcp_tools
 
+        transport_calls, fake_session = self._stub_streamable_session(monkeypatch)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.MCPTools", fake_mcp_tools_cls)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.Agent", lambda **kwargs: fake_agent_instance)
 
@@ -243,10 +264,13 @@ class TestManualMcpExecutor:
         assert output.success is True
         assert output.content == "done"
         assert len(tools_calls) == 1
-        assert tools_calls[0]["server_params"].headers == {
-            "Authorization": "Bearer oauth-token",
-            "X-User-Id": "user-42",
-        }
+        assert tools_calls[0]["session"] is fake_session
+        assert "server_params" not in tools_calls[0]
+        assert len(transport_calls) == 1
+        http_client = transport_calls[0]["http_client"]
+        assert isinstance(http_client._transport._pool._network_backend, GuardedNetworkBackend)
+        assert http_client.headers["Authorization"] == "Bearer oauth-token"
+        assert http_client.headers["X-User-Id"] == "user-42"
 
     @pytest.mark.asyncio
     async def test_injects_trace_context_into_static_headers(self, monkeypatch: pytest.MonkeyPatch):
@@ -258,6 +282,7 @@ class TestManualMcpExecutor:
             tools_calls.append(kwargs)
             return fake_mcp_tools
 
+        transport_calls, _ = self._stub_streamable_session(monkeypatch)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.MCPTools", fake_mcp_tools_cls)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.Agent", lambda **kwargs: fake_agent_instance)
 
@@ -279,7 +304,7 @@ class TestManualMcpExecutor:
             finally:
                 context_api.detach(token)
 
-        headers = tools_calls[0]["server_params"].headers
+        headers = transport_calls[0]["http_client"].headers
         assert headers["Authorization"] == "Bearer oauth-token"
         assert "traceparent" in headers
         assert BAGGAGE_KEY_WORKFLOW_RUN_ID in headers["baggage"]
@@ -338,6 +363,7 @@ class TestManualMcpExecutor:
         fake_agent_instance = SimpleNamespace(arun=AsyncMock(side_effect=RuntimeError("init failed")))
         fake_mcp_tools = SimpleNamespace(initialized=True, connect=AsyncMock())
 
+        self._stub_streamable_session(monkeypatch)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.MCPTools", lambda *args, **kwargs: fake_mcp_tools)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.Agent", lambda **kwargs: fake_agent_instance)
 
@@ -369,6 +395,7 @@ class TestManualMcpExecutor:
         )
         fake_mcp_tools = SimpleNamespace(initialized=True, connect=AsyncMock())
 
+        self._stub_streamable_session(monkeypatch)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.MCPTools", lambda *args, **kwargs: fake_mcp_tools)
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.Agent", lambda **kwargs: fake_agent_instance)
         record_tool_calls = MagicMock()

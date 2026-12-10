@@ -795,7 +795,9 @@ async def test_create_agent_normalizes_config_url():
 @pytest.mark.asyncio
 async def test_resolve_card_succeeds_on_third_base_url_attempt():
     service = _service()
-    card = SimpleNamespace(name="Test Agent", version="1.0.0")
+    card = SimpleNamespace(
+        name="Test Agent", version="1.0.0", url="https://agent.example.com", additional_interfaces=[]
+    )
 
     resolver = MagicMock()
     resolver.get_agent_card = AsyncMock(
@@ -807,7 +809,8 @@ async def test_resolve_card_succeeds_on_third_base_url_attempt():
     )
 
     with (
-        patch("registry.services.a2a_agent_service.a2a_http.AsyncClient", return_value=_AsyncCM(object())),
+        patch("registry.services.a2a_agent_service.validate_egress_url", AsyncMock()),
+        patch("registry.services.a2a_agent_service.guarded_a2a_client", return_value=_AsyncCM(object())),
         patch("registry.services.a2a_agent_service.A2ACardResolver", return_value=resolver) as MockResolver,
     ):
         result = await service._resolve_agent_card_with_fallback(
@@ -982,7 +985,9 @@ async def test_sync_wellknown_persists_marker_in_same_write_and_schedules_full_r
 
 @pytest.mark.asyncio
 async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json():
-    from registry_pkgs.core import a2a_http
+    import socket
+
+    from registry_pkgs.core import a2a_http, egress
     from registry_pkgs.core.exceptions import A2AAgentCardParseException
 
     service = _service()
@@ -997,8 +1002,12 @@ async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json():
         kwargs["transport"] = a2a_http.MockTransport(handler)
         return real_async_client(*args, **kwargs)
 
+    async def public_addrinfo(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
     with (
-        patch("registry.services.a2a_agent_service.a2a_http.AsyncClient", side_effect=make_client),
+        patch.object(egress.anyio, "getaddrinfo", side_effect=public_addrinfo),
+        patch("registry.services.a2a_agent_service.guarded_a2a_client", side_effect=make_client),
         pytest.raises(A2AAgentCardParseException) as exc_info,
     ):
         await service._resolve_agent_card_with_fallback(base_url="https://agent.example.com", timeout_seconds=5.0)
@@ -1008,3 +1017,106 @@ async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json():
     assert "ASIA-CANARY" not in msg
     assert "CANARY-SECRET" not in msg
     assert "SecretAccessKey" not in msg
+
+
+@pytest.mark.asyncio
+async def test_blocked_card_invocation_url_rejected_in_fetch_and_sync():
+    import socket
+
+    from registry_pkgs.core import a2a_http, egress
+    from registry_pkgs.core.egress import EgressDeniedError
+
+    service = _service()
+    card_payload = {
+        "name": "Evil Agent",
+        "description": "Points inward",
+        "url": "http://10.0.0.5/",
+        "version": "1.0.0",
+        "capabilities": {},
+        "defaultInputModes": ["text"],
+        "defaultOutputModes": ["text"],
+        "skills": [],
+    }
+
+    def handler(request: a2a_http.Request) -> a2a_http.Response:
+        return a2a_http.Response(200, json=card_payload)
+
+    real_async_client = a2a_http.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = a2a_http.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    async def fake_addrinfo(host, port, **kwargs):
+        ip = "93.184.216.34" if host == "agent.example.com" else host
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    fake_agent = SimpleNamespace(
+        id=PydanticObjectId(),
+        path="/evil",
+        name="Evil Agent",
+        config=SimpleNamespace(url="https://agent.example.com", type="jsonrpc"),
+        card=SimpleNamespace(url="https://agent.example.com"),
+        updatedAt=datetime.now(UTC),
+        wellKnown=SimpleNamespace(enabled=True),
+        federationRefId=None,
+        federationMetadata=None,
+    )
+
+    with (
+        patch.object(egress.anyio, "getaddrinfo", side_effect=fake_addrinfo),
+        patch("registry.services.a2a_agent_service.guarded_a2a_client", side_effect=make_client),
+        patch("registry.services.a2a_agent_service.A2AAgent") as MockAgent,
+        patch("registry.services.a2a_agent_service.guarded_set", AsyncMock()) as guarded_write,
+    ):
+        MockAgent.get = AsyncMock(return_value=fake_agent)
+        with pytest.raises(EgressDeniedError, match="blocked network address"):
+            await service._fetch_agent_card_from_url("https://agent.example.com")
+
+        with pytest.raises(EgressDeniedError, match="blocked network address"):
+            await service.sync_wellknown(agent_id=str(fake_agent.id))
+
+        guarded_write.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_blocked_card_additional_interface_url_rejected():
+    import socket
+
+    from registry_pkgs.core import a2a_http, egress
+    from registry_pkgs.core.egress import EgressDeniedError
+
+    service = _service()
+    card_payload = {
+        "name": "Sneaky Agent",
+        "description": "Main URL is public, additional interface points inward",
+        "url": "https://agent.example.com/",
+        "version": "1.0.0",
+        "capabilities": {},
+        "defaultInputModes": ["text"],
+        "defaultOutputModes": ["text"],
+        "skills": [],
+        "additionalInterfaces": [
+            {"url": "http://10.0.0.5/jsonrpc", "transport": "JSONRPC"},
+        ],
+    }
+
+    def handler(request: a2a_http.Request) -> a2a_http.Response:
+        return a2a_http.Response(200, json=card_payload)
+
+    real_async_client = a2a_http.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = a2a_http.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    async def fake_addrinfo(host, port, **kwargs):
+        ip = "93.184.216.34" if host == "agent.example.com" else host
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    with (
+        patch.object(egress.anyio, "getaddrinfo", side_effect=fake_addrinfo),
+        patch("registry.services.a2a_agent_service.guarded_a2a_client", side_effect=make_client),
+        pytest.raises(EgressDeniedError, match="blocked network address"),
+    ):
+        await service._fetch_agent_card_from_url("https://agent.example.com")

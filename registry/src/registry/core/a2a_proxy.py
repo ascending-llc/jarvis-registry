@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.egress import guarded_a2a_client
 from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url
 from registry_pkgs.models.federation import AgentCoreRuntimeJwtConfig
 
@@ -146,7 +147,7 @@ class A2AProxyClientRegistry:
             runtime_jwt_config=runtime_jwt_config,
         )
 
-        client = a2a_http.AsyncClient(
+        client = guarded_a2a_client(
             timeout=a2a_http.Timeout(30.0, read=60.0),
             follow_redirects=True,
             limits=self._limits,

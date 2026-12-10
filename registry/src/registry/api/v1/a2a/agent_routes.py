@@ -31,6 +31,7 @@ from registry.schemas.a2a_agent_api_schemas import (
     convert_to_list_item,
     convert_to_skills_response,
 )
+from registry_pkgs.core.egress import EgressDeniedError
 from registry_pkgs.core.exceptions import (
     A2AAgentCardNotFoundException,
     A2AAgentCardParseException,
@@ -823,14 +824,7 @@ async def get_agent_wellknown_card(
     Endpoint: /api/v1/agents/.well-known/agent-cards?url=XXXX
     """
     try:
-        # Validate URL format
-        if not url or not url.startswith(("http://", "https://")):
-            raise HTTPException(
-                status_code=http_status.HTTP_400_BAD_REQUEST,
-                detail=create_error_detail(ErrorCode.INVALID_REQUEST, "Invalid URL format"),
-            )
-
-        # Use service layer method with built-in fallback logic
+        # Use service layer method with built-in egress validation and fallback logic
         agent_card = await a2a_agent_service._fetch_agent_card_from_url(url)
 
         # Convert agent card to dict
@@ -844,6 +838,11 @@ async def get_agent_wellknown_card(
         logger.info(f"Successfully fetched and returned agent card from URL: {url}")
         return JSONResponse(content=agent_card_data, headers=headers)
 
+    except EgressDeniedError as e:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=create_error_detail(ErrorCode.INVALID_REQUEST, str(e)),
+        ) from e
     except HTTPException:
         raise
     except AGENT_CARD_ERRORS as e:

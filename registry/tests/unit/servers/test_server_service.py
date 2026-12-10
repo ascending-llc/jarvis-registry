@@ -1083,6 +1083,7 @@ class TestCreateServerNormalizedServerName:
             guarded_write.return_value = outcome == "written"
 
         with (
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()),
             patch("registry.services.server_service.ExtendedMCPServer") as MockServer,
             patch("registry.core.mcp_client.perform_health_check", AsyncMock(return_value=(True, "healthy", 1, None))),
             patch("registry.core.mcp_client.get_tools_and_capabilities_from_server", new_callable=AsyncMock) as fetch,
@@ -1514,6 +1515,7 @@ class TestRegistryOAuthLifecycleOnUpdate:
             return True
 
         with (
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()),
             patch("registry.services.server_service.guarded_set", AsyncMock(side_effect=record_config)) as write,
             patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
         ):
@@ -1533,6 +1535,7 @@ class TestRegistryOAuthLifecycleOnUpdate:
         session = Mock()
         guarded_write.return_value = False
         with (
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()),
             patch.object(service, "get_server_by_id", return_value=server),
             patch.object(ExtendedMCPServer, "get_pymongo_collection") as collection,
             pytest.raises(ConcurrentModificationException),
@@ -2017,3 +2020,56 @@ class TestRetrieveFromServerCapture:
         assert server.errorMessage is not None
         assert "CANARY-SECRET-DETAIL" not in server.errorMessage
         assert "upstream request failed (RuntimeError)" in server.errorMessage
+
+    async def test_create_server_blocks_metadata_url_before_health_check(self) -> None:
+        from registry.schemas.server_api_schemas import ServerCreateRequest
+        from registry_pkgs.core.egress import EgressDeniedError
+
+        service = self._service()
+        req = ServerCreateRequest(
+            title="Metadata Server",
+            path="/meta-test",
+            url="http://169.254.169.254/latest/meta-data/",
+        )
+
+        with (
+            patch("registry.core.mcp_client.perform_health_check", AsyncMock()) as health_check,
+            pytest.raises(EgressDeniedError, match="blocked network address"),
+        ):
+            await service.create_server(req, user_id=str(PydanticObjectId()))
+
+        health_check.assert_not_awaited()
+
+    async def test_update_server_blocks_private_url_change(self, guarded_write: AsyncMock) -> None:
+        from registry.schemas.server_api_schemas import ServerUpdateRequest
+        from registry_pkgs.core.egress import EgressDeniedError
+
+        service = self._service()
+        server = self._server()
+        req = ServerUpdateRequest(url="http://10.0.0.5/mcp")
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            pytest.raises(EgressDeniedError, match="blocked network address"),
+        ):
+            await service.update_server(str(server.id), req, user_id="user-1")
+
+        guarded_write.assert_not_awaited()
+
+    async def test_update_server_enabled_only_does_not_resolve_dns(self, guarded_write: AsyncMock) -> None:
+        from registry.schemas.server_api_schemas import ServerUpdateRequest
+
+        service = self._service()
+        server = self._server()
+        req = ServerUpdateRequest(enabled=False)
+
+        collection = Mock()
+        collection.update_one = AsyncMock()
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+        ):
+            await service.update_server(str(server.id), req, user_id="user-1")
+
+        validate_url.assert_not_awaited()

@@ -31,6 +31,7 @@ from opentelemetry import baggage, trace
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.egress import guarded_a2a_client
 from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url, require_foundry_request_url
 from registry_pkgs.models.a2a_agent import TRANSPORT_HTTP_JSON, TRANSPORT_JSONRPC, A2AAgent, pin_interface_urls
 from registry_pkgs.models.federation_metadata import (
@@ -538,7 +539,7 @@ async def call_a2a(
             factory.register(
                 TransportProtocol.jsonrpc,
                 lambda card, url, cfg, interceptors: _AzureTolerantJsonRpcTransport(
-                    cfg.httpx_client or a2a_http.AsyncClient(),
+                    cfg.httpx_client or guarded_a2a_client(),
                     card,
                     url,
                     interceptors,

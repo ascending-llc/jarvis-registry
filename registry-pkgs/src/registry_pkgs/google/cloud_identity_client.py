@@ -5,6 +5,7 @@ import time
 import httpx2
 from pydantic import BaseModel
 
+from registry_pkgs.core.egress import internal_httpx2_client
 from registry_pkgs.core.jwt_utils import build_jwt_payload, encode_jwt
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,7 @@ class CloudIdentityGroupsClient:
 
     def _client(self) -> httpx2.AsyncClient:
         if self._http is None:
-            self._http = httpx2.AsyncClient(timeout=30.0)
+            self._http = internal_httpx2_client(timeout=30.0)
         return self._http
 
     async def aclose(self) -> None:

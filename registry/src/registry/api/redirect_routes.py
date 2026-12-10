@@ -12,6 +12,7 @@ from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi import APIRouter, Cookie, Depends, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from registry_pkgs.core.egress import internal_httpx2_client
 from registry_pkgs.core.jwt_utils import decode_jwt
 from registry_pkgs.core.scopes import filter_known_groups, map_groups_to_scopes
 from registry_pkgs.oauth.user_service import UserService
@@ -159,7 +160,7 @@ def _is_valid_oauth2_state(client_state: dict[str, Any], expected_nonce: str | N
 async def get_oauth2_providers():
     """Fetch available OAuth2 providers from auth server"""
     try:
-        async with httpx2.AsyncClient() as client:
+        async with internal_httpx2_client() as client:
             logger.info(f"Fetching OAuth2 providers from {settings.auth_server_url}/oauth2/providers")
             response = await client.get(f"{settings.auth_server_url}/oauth2/providers", timeout=5.0)
             logger.info(f"OAuth2 providers response: status={response.status_code}")
@@ -291,7 +292,7 @@ async def oauth2_callback(
 
         # Exchange authorization code for JWT access token (standard OAuth2 flow)
         try:
-            async with httpx2.AsyncClient() as client:
+            async with internal_httpx2_client() as client:
                 response = await client.post(
                     f"{settings.auth_server_url}/oauth2/token",
                     data={
