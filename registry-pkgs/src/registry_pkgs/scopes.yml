@@ -93,9 +93,6 @@ servers-read:
   - action: get_server
     method: GET
     endpoint: /servers/{server_id}
-  - action: servers_connection
-    method: POST
-    endpoint: /servers/connection
   - action: get_server_tools
     method: GET
     endpoint: /servers/{server_id}/tools
@@ -121,6 +118,12 @@ servers-write:
   - action: update_server_tools
     method: PATCH
     endpoint: /servers/{server_id}/tools
+  - action: servers_connection
+    method: POST
+    endpoint: /servers/connection
+  - action: oauth_discover
+    method: GET
+    endpoint: /mcp/oauth/discover
 
 agents-read:
   description: "View registered A2A agents, their skills, health, and ratings, and discover agents by capability."
@@ -143,12 +146,6 @@ agents-read:
   - action: discover_agents_semantic
     method: POST
     endpoint: /agents/discover/semantic
-  - action: check_agent_health
-    method: POST
-    endpoint: /agents/{agent_id}/health
-  - action: get_agent_wellknown_card
-    method: GET
-    endpoint: /agents/.well-known/agent-cards
 
 agents-write:
   description: "Register, modify, delete, enable/disable, and refresh A2A agents, and sync their well-known agent cards."
@@ -171,6 +168,9 @@ agents-write:
   - action: sync_wellknown
     method: POST
     endpoint: /agents/{agent_id}/wellknown
+  - action: get_agent_wellknown_card
+    method: GET
+    endpoint: /agents/.well-known/agent-cards
 
 federations-read:
   description: "View federated registries and their sync jobs."
@@ -276,9 +276,6 @@ user-read:
     method: GET
     endpoint: /mcp/{server_name}/auth-values
   # MCP OAuth management
-  - action: oauth_discover
-    method: GET
-    endpoint: /mcp/oauth/discover
   - action: oauth_initiate
     method: GET
     endpoint: /mcp/{server_id}/oauth/initiate

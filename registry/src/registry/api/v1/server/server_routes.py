@@ -265,7 +265,7 @@ async def get_server_stats(
     "/servers/connection",
     response_model=ServerConnectionTestResponse,
     summary="Check MCP Server Connection",
-    description="Check connection and handshake to an MCP server URL without creating a server entry. Returns initialization result. No authentication required.",
+    description="Check connection and handshake to an MCP server URL without creating a server entry. Returns initialization result. Requires `servers-write`.",
 )
 @track_registry_operation("check", resource_type="connection")
 async def check_server_connection(
@@ -283,7 +283,7 @@ async def check_server_connection(
     - Error details (if failed)
 
     **Use this before creating a server to validate the URL and configuration.**
-    **No authentication required** - this is a public endpoint for testing connectivity.
+    Requires `servers-write`.
     """
     try:
         # Validate URL

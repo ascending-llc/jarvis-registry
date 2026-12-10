@@ -1168,3 +1168,58 @@ class TestReindexJobsScope:
     def test_no_scope_denied(self):
         middleware = ScopePermissionMiddleware(app=MagicMock())
         assert middleware._has_permission([], self._ENDPOINT, "GET") is False
+
+
+@pytest.mark.unit
+class TestRegistrationProbeScopes:
+    """Pre-registration probes require write scopes; read-only users get 403."""
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("POST", "/api/v1/servers/connection"),
+            ("GET", "/api/v1/mcp/oauth/discover"),
+            ("GET", "/api/v1/agents/.well-known/agent-cards"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("group", "expected_status"),
+        [
+            ("jarvis-registry-read-only", 403),
+            ("jarvis-registry-user", 200),
+        ],
+    )
+    def test_probe_route_access_by_group(self, method: str, path: str, group: str, expected_status: int) -> None:
+        from registry_pkgs.core.scopes import map_groups_to_scopes
+
+        app = FastAPI()
+
+        @app.post("/api/v1/servers/connection")
+        def check_connection() -> dict[str, bool]:
+            return {"ok": True}
+
+        @app.get("/api/v1/mcp/oauth/discover")
+        def discover_oauth() -> dict[str, bool]:
+            return {"ok": True}
+
+        @app.get("/api/v1/agents/.well-known/agent-cards")
+        def fetch_card() -> dict[str, bool]:
+            return {"ok": True}
+
+        granted_scopes = map_groups_to_scopes([group])
+
+        class _AuthMiddleware:
+            def __init__(self, inner_app: Any) -> None:
+                self.app = inner_app
+
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                scope.setdefault("state", {})
+                scope["state"]["user"] = {"scopes": granted_scopes}
+                scope["state"]["is_authenticated"] = True
+                await self.app(scope, receive, send)
+
+        app.add_middleware(ScopePermissionMiddleware)
+        app.add_middleware(_AuthMiddleware)
+
+        response = TestClient(app).request(method, path)
+        assert response.status_code == expected_status
