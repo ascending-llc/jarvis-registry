@@ -25,6 +25,7 @@ from registry_pkgs.core.exceptions import (
     ConcurrentModificationException,
     FederatedResourceReadOnlyException,
 )
+from registry_pkgs.core.upstream_errors import describe_upstream_failure
 from registry_pkgs.database.guarded_write import guarded_set
 from registry_pkgs.models.a2a_agent import (
     A2AAgent,
@@ -223,14 +224,18 @@ class A2AAgentService:
 
         if first_non_404_http_error is not None:
             raise A2AAgentCardUpstreamException(
-                f"Failed to fetch agent card from {base_url}: {first_non_404_http_error}"
+                f"Failed to fetch agent card from {base_url}: {describe_upstream_failure(first_non_404_http_error)}"
             )
 
         if first_transport_error is not None:
-            raise A2AAgentCardTransportException(f"Failed to fetch agent card from {base_url}: {first_transport_error}")
+            raise A2AAgentCardTransportException(
+                f"Failed to fetch agent card from {base_url}: {describe_upstream_failure(first_transport_error)}"
+            )
 
         if first_parse_error is not None:
-            raise A2AAgentCardParseException(f"Failed to parse agent card from {base_url}: {first_parse_error}")
+            raise A2AAgentCardParseException(
+                f"Failed to parse agent card from {base_url}: {describe_upstream_failure(first_parse_error)}"
+            )
 
         if last_404_error is not None:
             tried = ", ".join(p if p else "<base url>" for p in well_known_paths)
@@ -266,7 +271,9 @@ class A2AAgentService:
             raise
         except Exception as e:
             logger.error(f"Unexpected error fetching agent card from {url}: {e}", exc_info=True)
-            raise A2AAgentCardUpstreamException(f"Failed to fetch agent card from {url}: {e}")
+            raise A2AAgentCardUpstreamException(
+                f"Failed to fetch agent card from {url}: {describe_upstream_failure(e)}"
+            )
 
     @staticmethod
     def _resolve_current_agent_url(agent: A2AAgent) -> str | None:

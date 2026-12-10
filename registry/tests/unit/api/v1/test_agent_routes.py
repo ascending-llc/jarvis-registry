@@ -1000,3 +1000,44 @@ async def test_federation_managed_agent_actions_return_conflict(route, kwargs, h
     agent.delete.assert_not_awaited()
     fetch.assert_not_awaited()
     acl.delete_acl_entries_for_resource.assert_not_awaited()
+
+
+def test_wellknown_probe_502_omits_secret_upstream_json(test_client: TestClient) -> None:
+    from registry_pkgs.core import a2a_http
+
+    test_client.app.state.container.a2a_agent_service = A2AAgentService()
+    secret_payload = {"AccessKeyId": "ASIA-CANARY", "SecretAccessKey": "CANARY"}
+
+    def handler(request: a2a_http.Request) -> a2a_http.Response:
+        return a2a_http.Response(200, json=secret_payload)
+
+    real_async_client = a2a_http.AsyncClient
+
+    def make_client(*args, **kwargs):
+        kwargs["transport"] = a2a_http.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    with patch("registry.services.a2a_agent_service.a2a_http.AsyncClient", side_effect=make_client):
+        response = test_client.get(
+            "/api/v1/agents/.well-known/agent-cards",
+            params={"url": "https://agent.example.com"},
+        )
+
+    assert response.status_code == 502
+    assert "ASIA-CANARY" not in response.text
+    assert "CANARY" not in response.text
+    assert "upstream returned an invalid response" in response.text
+
+
+def test_wellknown_probe_500_omits_exception_text(test_client: TestClient) -> None:
+    service = MagicMock(spec=A2AAgentService)
+    service._fetch_agent_card_from_url = AsyncMock(side_effect=RuntimeError("CANARY-INTERNAL-500"))
+    test_client.app.state.container.a2a_agent_service = service
+
+    response = test_client.get(
+        "/api/v1/agents/.well-known/agent-cards",
+        params={"url": "https://agent.example.com"},
+    )
+
+    assert response.status_code == 500
+    assert "CANARY-INTERNAL-500" not in response.text

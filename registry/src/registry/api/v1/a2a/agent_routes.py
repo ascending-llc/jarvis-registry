@@ -844,11 +844,13 @@ async def get_agent_wellknown_card(
         logger.info(f"Successfully fetched and returned agent card from URL: {url}")
         return JSONResponse(content=agent_card_data, headers=headers)
 
+    except HTTPException:
+        raise
     except AGENT_CARD_ERRORS as e:
         raise agent_card_http_error(e) from e
     except Exception as e:
         logger.error(f"Error getting well-known agent card from URL {url}: {e}", exc_info=True)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=create_error_detail(ErrorCode.INTERNAL_ERROR, f"Failed to fetch agent card from {url}: {str(e)}"),
+            detail=create_error_detail(ErrorCode.INTERNAL_ERROR, f"Failed to fetch agent card from {url}"),
         )

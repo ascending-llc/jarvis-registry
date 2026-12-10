@@ -50,6 +50,7 @@ from registry_pkgs.core.exceptions import (
     InternalServerException,
     UrlElicitationRequiredException,
 )
+from registry_pkgs.core.upstream_errors import loggable_upstream_body
 from registry_pkgs.models import ResourceType
 from registry_pkgs.models.a2a_agent import NoSupportedTransportError
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode, McpAuthMode
@@ -559,13 +560,11 @@ async def _forward_to_downstream(
                 content_bytes = await backend_response.aread()
 
                 if backend_response.status_code >= 400:
-                    try:
-                        error_body = content_bytes.decode("utf-8")
-                        logger.error(f"Backend error response ({backend_response.status_code}): {error_body}")
-                    except Exception:
-                        logger.error(
-                            f"Backend error response ({backend_response.status_code}): [binary content, {len(content_bytes)} bytes]"
-                        )
+                    logger.error(
+                        "Backend error response (%s): %s",
+                        backend_response.status_code,
+                        loggable_upstream_body(content_bytes),
+                    )
 
                 response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
                 # Starlette recalculates Content-Length from the buffered body; the upstream's
@@ -805,16 +804,12 @@ async def _forward_a2a(
                     content_bytes = await backend_response.aread()
 
                     if backend_response.status_code >= 400:
-                        try:
-                            error_body = content_bytes.decode("utf-8")
-                            logger.error(
-                                f"A2A backend [{agent_path}] error ({backend_response.status_code}): {error_body}"
-                            )
-                        except Exception:
-                            logger.error(
-                                f"A2A backend [{agent_path}] error ({backend_response.status_code}): "
-                                f"[binary, {len(content_bytes)} bytes]"
-                            )
+                        logger.error(
+                            "A2A backend [%s] error (%s): %s",
+                            agent_path,
+                            backend_response.status_code,
+                            loggable_upstream_body(content_bytes),
+                        )
 
                     response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
                     # Starlette recalculates Content-Length from the buffered body; the upstream's
