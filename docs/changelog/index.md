@@ -4,6 +4,7 @@ Release notes for every version of Jarvis Registry.
 
 | Version | Date | Type | Description |
 | ------- | ---- | ---- | ----------- |
+| [asc0.6.0](asc0.6.0.md) | December 10, 2026 | Release | The asc0.6.0 release of Jarvis Registry |
 | [asc0.5.24](asc0.5.24.md) | December 04, 2026 | Release | The asc0.5.24 release of Jarvis Registry |
 | [asc0.5.23](asc0.5.23.md) | December 02, 2026 | Release | The asc0.5.23 release of Jarvis Registry |
 | [asc0.5.22](asc0.5.22.md) | December 01, 2026 | Release | The asc0.5.22 release of Jarvis Registry |

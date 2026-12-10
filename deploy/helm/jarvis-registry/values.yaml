@@ -12,6 +12,13 @@ registry:
   # workloads after databaseEnv (so they override envFrom from registry-env).
   extraEnv: {}
 
+  # Outbound policy for user-registered MCP servers, A2A agents and their OAuth endpoints.
+  # Private (non-global) addresses are denied unless listed here. Loopback, link-local and
+  # metadata addresses are always denied.
+  egress:
+    allowedCidrs: []    # e.g. ["10.20.0.0/16"]
+    allowedHosts: []    # e.g. ["mcp.internal.example.com", "*.mcp.svc.cluster.local"]
+
   serviceAccount:
     # Set to false to use a pre-existing ServiceAccount (e.g., one managed by Terraform/CDK for IRSA).
     create: true

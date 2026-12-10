@@ -276,6 +276,28 @@ On **Azure**, Terraform modules cover AWS only; Azure installs configure the Hel
 - `registry.mongodb.enabled`, `registry.redis.enabled`, `registry.weaviate.enabled`
 - `registry.extraEnv` or Key Vault entries for service URLs and AI Foundry settings
 
+### 5.4 Outbound Network Policy
+
+Jarvis Registry enforces a configurable outbound network policy on all user-registered MCP servers, A2A agents and their OAuth endpoints (in both `registry-backend` and `registry-workflow-worker`).
+
+- **Default behaviour:** Public (globally routable) addresses are allowed. Private / non-global addresses (RFC 1918, CGNAT, ULA, NAT64) are denied unless explicitly allowlisted. Loopback, link-local, multicast and reserved non-routable ranges are always denied and cannot be allowlisted; configuring a CIDR that overlaps an always-denied range fails startup.
+- **Environment variables:**
+  - `EGRESS_ALLOWED_CIDRS` — JSON list of allowlisted CIDR blocks (e.g. `["10.20.0.0/16"]`).
+  - `EGRESS_ALLOWED_HOSTS` — JSON list of allowlisted hostnames, either exact lower-case names or wildcard suffixes `*.suffix` (e.g. `["mcp.internal.example.com", "*.mcp.svc.cluster.local"]`).
+- **Helm values:**
+
+```yaml
+registry:
+  egress:
+    allowedCidrs:
+      - "10.20.0.0/16"
+    allowedHosts:
+      - "mcp.internal.example.com"
+      - "*.mcp.svc.cluster.local"
+```
+
+> **Warning:** Prefer allowlisting specific internal hostnames (`allowedHosts`) over broad VPC or cluster CIDRs. Avoid allowlisting a CIDR that contains the cluster's own pod or service network where `auth-server`, Redis, MongoDB or Weaviate run.
+
 ---
 
 ## Phase 6 — DNS Finalization
