@@ -23,7 +23,7 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 
 
-_RFC6749_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_RFC6749_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 def _raise_for_token_endpoint_4xx(resp: httpx2.Response) -> httpx2.Response:
@@ -36,11 +36,12 @@ def _raise_for_token_endpoint_4xx(resp: httpx2.Response) -> httpx2.Response:
             body = None
         if isinstance(body, dict) and isinstance(body.get("error"), str):
             raw_error = body["error"]
-            if _RFC6749_ERROR_CODE_RE.match(raw_error):
+            if _RFC6749_ERROR_CODE_RE.fullmatch(raw_error):
                 error_code = raw_error
         raise OAuthTokenEndpointError(
             f"Token endpoint returned {resp.status_code} ({error_code or 'no error code'})",
             error_code=error_code,
+            status_code=resp.status_code,
         )
     return resp
 

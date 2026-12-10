@@ -1137,11 +1137,11 @@ class ServerServiceV1:
             except (OAuthTokenError, MissingUserIdError) as e:
                 # OAuth token errors or missing user ID
                 logger.error(f"Authentication error for server {server.serverName}: {e}")
-                return _capture_failure(f"Authentication error: {describe_upstream_failure(e)}")
+                return _capture_failure(f"Authentication error: {e}")
             except AuthenticationError as e:
                 # Other authentication errors
                 logger.error(f"Authentication error for server {server.serverName}: {e}")
-                return _capture_failure(f"Authentication error: {describe_upstream_failure(e)}")
+                return _capture_failure(f"Authentication error: {e}")
 
             oauth = server.mcp_auth_mode is McpAuthMode.OAUTH
             fetch_resources = include_resources and not oauth

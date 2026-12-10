@@ -7,7 +7,7 @@ import httpx2
 import pytest
 
 from registry_pkgs.oauth.errors import OAuthTokenEndpointError
-from registry_pkgs.oauth.oauth_client import OAuthClient
+from registry_pkgs.oauth.oauth_client import OAuthClient, _raise_for_token_endpoint_4xx
 from registry_pkgs.oauth.schemas import (
     MCPOAuthFlowMetadata,
     OAuthClientInformation,
@@ -958,6 +958,27 @@ class TestExchangeCodeTokenEndpointErrors:
 
         assert exc_info.value.error_code == "invalid_client"
         assert seen[0]["resource"] == "https://mcp.example.com/mcp"
+
+
+class TestTokenEndpoint4xxHook:
+    @pytest.mark.parametrize("raw_error", ["x\nCANARY", "invalid_client\n", "has space", "a" * 65, ""])
+    def test_non_rfc6749_error_value_is_dropped(self, raw_error: str) -> None:
+        response = httpx2.Response(400, json={"error": raw_error})
+
+        with pytest.raises(OAuthTokenEndpointError) as exc_info:
+            _raise_for_token_endpoint_4xx(response)
+
+        assert exc_info.value.error_code is None
+        assert exc_info.value.status_code == 400
+
+    def test_rfc6749_error_value_is_kept(self) -> None:
+        response = httpx2.Response(401, json={"error": "invalid_client"})
+
+        with pytest.raises(OAuthTokenEndpointError) as exc_info:
+            _raise_for_token_endpoint_4xx(response)
+
+        assert exc_info.value.error_code == "invalid_client"
+        assert exc_info.value.status_code == 401
 
 
 class TestDcrErrorSanitization:
