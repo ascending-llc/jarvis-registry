@@ -32,6 +32,21 @@ logger = logging.getLogger(__name__)
 McpHeadersProvider = Callable[[ExtendedMCPServer, UserContextDict | None], Awaitable[dict[str, str]]]
 
 
+class McpExecutorError(RuntimeError):
+    """A workflow MCP step failed. The message names the server and the underlying cause."""
+
+
+def _sole_leaf_exception(exc: BaseException) -> BaseException:
+    """Unwrap exception groups that hold a single exception.
+
+    The MCP transport and ``ClientSession`` run anyio task groups, which wrap an exception raised in
+    their body in (nested) ``ExceptionGroup``s, hiding the real cause.
+    """
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return exc
+
+
 def _get_target_url(server: ExtendedMCPServer) -> str:
     """Return the downstream MCP server URL stored in server config."""
     config = server.config or {}
@@ -82,7 +97,7 @@ async def _execute_mcp_agent(
         return StepOutput(content=content)
     except Exception as exc:
         logger.exception("MCP executor %r failed", server.serverName)
-        raise RuntimeError(f"MCP executor {server.serverName!r} failed: {exc}") from exc
+        raise McpExecutorError(f"MCP executor {server.serverName!r} failed: {exc}") from exc
 
 
 def make_mcp_executor(
@@ -206,11 +221,13 @@ def make_mcp_executor(
                                 prompt=prompt,
                                 target_url=target_url,
                             )
-            except RuntimeError:
-                raise
             except Exception as exc:
+                cause = _sole_leaf_exception(exc)
+                if isinstance(cause, McpExecutorError):
+                    # Already logged and described by _execute_mcp_agent.
+                    raise cause from cause.__cause__
                 logger.exception("MCP executor %r failed", mcp_server.serverName)
-                raise RuntimeError(f"MCP executor {mcp_server.serverName!r} failed: {exc}") from exc
+                raise McpExecutorError(f"MCP executor {mcp_server.serverName!r} failed: {cause}") from exc
 
     executor.__name__ = f"{mcp_server.serverName}_mcp_executor"
     return executor

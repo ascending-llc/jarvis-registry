@@ -21,7 +21,7 @@ from registry_pkgs.telemetry.trace_propagation import (
     BAGGAGE_KEY_NODE_ID,
     BAGGAGE_KEY_WORKFLOW_RUN_ID,
 )
-from registry_pkgs.workflows.mcp_executor import make_mcp_executor
+from registry_pkgs.workflows.mcp_executor import McpExecutorError, make_mcp_executor
 from registry_pkgs.workflows.types import WorkflowConfigError
 
 _TRACER = TracerProvider().get_tracer("test")
@@ -226,7 +226,8 @@ class TestManualMcpExecutor:
             yield object(), object()
 
         @asynccontextmanager
-        async def fake_client_session(read_stream, write_stream):
+        async def fake_client_session(read_stream, write_stream, **kwargs):
+            fake_session.init_kwargs = kwargs
             yield fake_session
 
         monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.streamable_http_client", fake_streamable_http_client)
@@ -379,6 +380,56 @@ class TestManualMcpExecutor:
         )
 
         with pytest.raises(RuntimeError, match="MCP executor 'oauth-server' failed: init failed"):
+            await executor(StepInput(input="hello", previous_step_content="ctx"), {})
+
+    @pytest.mark.asyncio
+    async def test_failure_inside_real_mcp_session_keeps_its_cause(self, monkeypatch: pytest.MonkeyPatch):
+        """The real transport and ClientSession wrap a body error in task-group ExceptionGroups; unwrap it."""
+        fake_mcp_tools = SimpleNamespace(initialized=False, connect=AsyncMock())
+        monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.MCPTools", lambda *args, **kwargs: fake_mcp_tools)
+        monkeypatch.setattr("registry_pkgs.workflows.mcp_executor.Agent", lambda **kwargs: SimpleNamespace())
+
+        async def fake_headers_provider(server, auth_context):
+            return {"Authorization": "Bearer token"}
+
+        executor = make_mcp_executor(
+            _mcp_server("oauth-server"),
+            llm=SimpleNamespace(),
+            auth_context={"user_id": "user-42"},
+            jwt_config=_jwt_config(),
+            mcp_headers_provider=fake_headers_provider,
+        )
+
+        with pytest.raises(McpExecutorError) as excinfo:
+            await executor(StepInput(input="hello", previous_step_content="ctx"), {})
+
+        assert str(excinfo.value) == (
+            "MCP executor 'oauth-server' failed: Failed to initialize MCP toolkit at https://oauth-server.example.com/mcp"
+        )
+
+    @pytest.mark.asyncio
+    async def test_transport_error_group_is_reported_by_its_cause(self, monkeypatch: pytest.MonkeyPatch):
+        @asynccontextmanager
+        async def failing_streamable_http_client(url: str, *, http_client=None, **kwargs):
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [ConnectionError("connection refused")])
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(
+            "registry_pkgs.workflows.mcp_executor.streamable_http_client", failing_streamable_http_client
+        )
+
+        async def fake_headers_provider(server, auth_context):
+            return {"Authorization": "Bearer token"}
+
+        executor = make_mcp_executor(
+            _mcp_server("oauth-server"),
+            llm=SimpleNamespace(),
+            auth_context={"user_id": "user-42"},
+            jwt_config=_jwt_config(),
+            mcp_headers_provider=fake_headers_provider,
+        )
+
+        with pytest.raises(McpExecutorError, match="^MCP executor 'oauth-server' failed: connection refused$"):
             await executor(StepInput(input="hello", previous_step_content="ctx"), {})
 
     @pytest.mark.asyncio
