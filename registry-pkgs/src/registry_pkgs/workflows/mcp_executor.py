@@ -29,6 +29,10 @@ from registry_pkgs.workflows.types import WorkflowConfigError
 
 logger = logging.getLogger(__name__)
 
+# Per-request read timeout on the workflow MCP session, matching agno ``MCPTools``' default
+# ``timeout_seconds`` that bounded each request before the executor built its own session.
+MCP_REQUEST_TIMEOUT_SECONDS = 10.0
+
 McpHeadersProvider = Callable[[ExtendedMCPServer, UserContextDict | None], Awaitable[dict[str, str]]]
 
 
@@ -206,7 +210,11 @@ def make_mcp_executor(
                         read_stream,
                         write_stream,
                     ):
-                        async with ClientSession(read_stream, write_stream) as session:
+                        async with ClientSession(
+                            read_stream,
+                            write_stream,
+                            read_timeout_seconds=MCP_REQUEST_TIMEOUT_SECONDS,
+                        ) as session:
                             mcp_tools = MCPTools(session=session)
                             agent = Agent(
                                 model=llm,

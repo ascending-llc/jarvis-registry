@@ -21,7 +21,7 @@ from registry_pkgs.telemetry.trace_propagation import (
     BAGGAGE_KEY_NODE_ID,
     BAGGAGE_KEY_WORKFLOW_RUN_ID,
 )
-from registry_pkgs.workflows.mcp_executor import McpExecutorError, make_mcp_executor
+from registry_pkgs.workflows.mcp_executor import MCP_REQUEST_TIMEOUT_SECONDS, McpExecutorError, make_mcp_executor
 from registry_pkgs.workflows.types import WorkflowConfigError
 
 _TRACER = TracerProvider().get_tracer("test")
@@ -272,6 +272,7 @@ class TestManualMcpExecutor:
         assert isinstance(http_client._transport._pool._network_backend, GuardedNetworkBackend)
         assert http_client.headers["Authorization"] == "Bearer oauth-token"
         assert http_client.headers["X-User-Id"] == "user-42"
+        assert fake_session.init_kwargs == {"read_timeout_seconds": MCP_REQUEST_TIMEOUT_SECONDS}
 
     @pytest.mark.asyncio
     async def test_injects_trace_context_into_static_headers(self, monkeypatch: pytest.MonkeyPatch):
