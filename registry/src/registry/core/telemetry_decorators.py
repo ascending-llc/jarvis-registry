@@ -283,6 +283,10 @@ class ExecutionMetricsContext:
         """Mark a pending client-input round; subclasses choose its metric representation."""
         self._outcome = ExecutionOutcome.INPUT_REQUIRED
 
+    @property
+    def error_type(self) -> str:
+        return self._error_type
+
     def set_error_type(self, error_type: str) -> None:
         """Set a bounded, low-cardinality failure-mode label."""
         self._error_type = error_type

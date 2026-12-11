@@ -22,6 +22,7 @@ from mcp.types import (
     ImageContent,
     Implementation,
     InputRequiredResult,
+    ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
@@ -278,6 +279,7 @@ def test_trace_projection_covers_current_protocol_models() -> None:
         FileWithUri: set(),
         ImageContent: {"data", "meta"},
         InputRequiredResult: {"meta", "input_requests", "request_state"},
+        ReadResourceResult: {"ttl_ms", "cache_scope", "meta", "result_type"},
         ResourceLink: {"icons", "meta"},
         TextContent: {"meta"},
         TextPart: {"metadata"},
@@ -775,6 +777,7 @@ async def test_shared_trace_settings_and_keyword_forwarding(kind: str, outcome: 
         ("mcp.resource.read" if kind == "resource" else "mcp.prompt.get"),
     )
     assert attributes["langfuse.trace.name"] == ("McpResourceRead" if kind == "resource" else "McpPromptGet")
+    assert attributes["registry.mcp.entry_point"] == "tool"
     assert attributes["registry.operation.type"] == f"mcp_{kind}"
     assert attributes["mcp.server.id"] == "server-123"
     assert "mcp.tool.name" not in attributes
@@ -794,3 +797,32 @@ async def test_shared_trace_settings_and_keyword_forwarding(kind: str, outcome: 
     )
     if outcome in ("success", "input_required"):
         span.set_status.assert_not_called()
+
+
+async def test_native_resource_trace_records_projected_contents() -> None:
+    from registry.constants import McpEntryPoint
+    from registry.core.mcp_downstream import ResourceRead
+
+    result = ReadResourceResult(
+        contents=[
+            TextResourceContents(uri="test://doc", text="example"),
+            BlobResourceContents(uri="test://binary", blob="AQID"),
+        ]
+    )
+
+    @trace_server_operation
+    async def execute(ctx, operation, server_id, *, entry_point):
+        return result
+
+    span = MagicMock()
+    with patch("registry.mcpgw.tracing._TRACER") as tracer:
+        tracer.start_as_current_span.return_value = nullcontext(span)
+        assert (
+            await execute(_make_ctx(), ResourceRead("test://doc"), "server", entry_point=McpEntryPoint.NATIVE) is result
+        )
+    call = tracer.start_as_current_span.call_args
+    assert call.args == ("mcp.resource.read",)
+    assert call.kwargs["attributes"]["registry.mcp.entry_point"] == "native"
+    span.set_attribute.assert_any_call("registry.operation.outcome", "success")
+    output = dict(c.args for c in span.set_attribute.call_args_list)["langfuse.observation.output"]
+    assert json.loads(output)["contents"] == [{"uri": "test://doc", "text": "example"}, {"uri": "test://binary"}]

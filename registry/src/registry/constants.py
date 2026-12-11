@@ -1,6 +1,11 @@
 from enum import StrEnum
 
 
+class McpEntryPoint(StrEnum):
+    TOOL = "tool"
+    NATIVE = "native"
+
+
 class ExecutionOutcome(StrEnum):
     """Bounded telemetry outcomes for an execution, including a pending input round."""
 

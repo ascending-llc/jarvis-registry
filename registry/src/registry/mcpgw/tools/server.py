@@ -27,6 +27,7 @@ from mcp.types import (
     LoggingMessageNotification,
     LoggingMessageNotificationParams,
     ReadResourceResult,
+    ResourceLink,
     TextContent,
 )
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
@@ -52,7 +53,7 @@ from registry_pkgs.telemetry.trace_propagation import (
 )
 
 from ...auth.dependencies import UserContextDict
-from ...constants import PENDING_CONSENT_FLOW_FIELD, PendingConsentFlow, UrlElicitationInputKey
+from ...constants import PENDING_CONSENT_FLOW_FIELD, McpEntryPoint, PendingConsentFlow, UrlElicitationInputKey
 from ...core.config import settings
 from ...core.mcp_config import NETWORK_TRANSPORTS, MCPTransport
 from ...core.mcp_downstream import (
@@ -74,6 +75,7 @@ from ...services.access_control_service import ACLService
 from ...services.generated_token_policy import is_consent_exempt
 from ...utils.mcp_headers import build_authenticated_headers
 from ...utils.otel_metrics import record_server_request
+from ..core.gateway_uri import parse_gateway_resource_uri, rewrite_resource_links
 from ..core.types import McpAppContext
 from ..tracing import trace_server_operation
 from .types import forwardable_meta, get_meta_field
@@ -105,8 +107,9 @@ _PROMPT_HEADER_TEMPLATE = "Prompt {prompt_name!r} from {server_name}: {message_c
 _PROMPT_MESSAGE_MARKER = "[message {index}: {role}]"
 
 
-type ResourceResultRenderer = Callable[[ReadResourceResult, ExtendedMCPServer], CallToolResult]
-type PromptResultRenderer = Callable[[GetPromptResult, ExtendedMCPServer], CallToolResult]
+type RenderedResult = CallToolResult | ReadResourceResult
+type ResourceResultRenderer[R] = Callable[[ReadResourceResult, ExtendedMCPServer], R]
+type PromptResultRenderer[R] = Callable[[GetPromptResult, ExtendedMCPServer], R]
 
 
 def _get_server_service(ctx: Context[McpAppContext]):
@@ -441,36 +444,39 @@ async def _execute_server_operation(
 
 
 @overload
-async def _execute_server_operation(
+async def _execute_server_operation[R: RenderedResult](
     ctx: Context[McpAppContext],
     operation: ResourceRead,
     server_id: str,
     *,
     metrics_ctx: ExecutionMetricsContext,
-    render: ResourceResultRenderer,
-) -> CallToolResult | InputRequiredResult: ...
+    render: ResourceResultRenderer[R],
+    entry_point: McpEntryPoint = McpEntryPoint.TOOL,
+) -> R | CallToolResult | InputRequiredResult: ...
 
 
 @overload
-async def _execute_server_operation(
+async def _execute_server_operation[R: RenderedResult](
     ctx: Context[McpAppContext],
     operation: PromptGet,
     server_id: str,
     *,
     metrics_ctx: ExecutionMetricsContext,
-    render: PromptResultRenderer,
-) -> CallToolResult | InputRequiredResult: ...
+    render: PromptResultRenderer[R],
+    entry_point: McpEntryPoint = McpEntryPoint.TOOL,
+) -> R | CallToolResult | InputRequiredResult: ...
 
 
 @trace_server_operation
-async def _execute_server_operation(
+async def _execute_server_operation[R: RenderedResult](
     ctx: Context[McpAppContext],
     operation: DownstreamOperation,
     server_id: str,
     *,
     metrics_ctx: ExecutionMetricsContext,
-    render: ResourceResultRenderer | PromptResultRenderer | None = None,
-) -> CallToolResult | InputRequiredResult:
+    render: ResourceResultRenderer[R] | PromptResultRenderer[R] | None = None,
+    entry_point: McpEntryPoint = McpEntryPoint.TOOL,
+) -> R | CallToolResult | InputRequiredResult:
     """Coordinate authorization, downstream execution and gateway-result mapping for all operations.
 
     The decorator traces this whole pipeline, including rendering and handled failures. The caller
@@ -536,20 +542,22 @@ async def _execute_server_operation(
         # 6. Render native resource/prompt results inside the span. Already-built tool or gateway
         #    error results bypass renderers, which expect operation-specific native result fields.
         if isinstance(result, CallToolResult):
-            # Downstream tool results keep their content and non-reserved _meta; reserved keys describe the
-            # downstream connection, not this gateway response.
-            rendered = result
+            # Link targets name this gateway; reserved result metadata belongs to the downstream connection.
+            updates: dict[str, Any] = {}
+            if isinstance(operation, ToolCall) and any(isinstance(block, ResourceLink) for block in result.content):
+                updates["content"] = rewrite_resource_links(result.content, str(server.id))
             if result.meta and len(meta := forwardable_meta(result.meta)) != len(result.meta):
-                rendered = result.model_copy(update={"meta": meta or None})
+                updates["meta"] = meta or None
+            rendered = result.model_copy(update=updates) if updates else result
         elif isinstance(operation, ResourceRead) and isinstance(result, ReadResourceResult) and render is not None:
             # 6a. Overloads enforce the operation/renderer pairing at the call site; the union
             #     implementation needs an explicit narrowing for the corresponding callback.
-            rendered = cast(ResourceResultRenderer, render)(result, server)
+            rendered = cast(ResourceResultRenderer[R], render)(result, server)
         elif isinstance(operation, PromptGet) and isinstance(result, GetPromptResult) and render is not None:
-            rendered = cast(PromptResultRenderer, render)(result, server)
+            rendered = cast(PromptResultRenderer[R], render)(result, server)
         else:
             raise TypeError("Downstream result requires a matching operation and renderer")
-        metrics_ctx.set_success(not rendered.is_error)
+        metrics_ctx.set_success(not (isinstance(rendered, CallToolResult) and rendered.is_error))
         return rendered
     except UrlElicitationRequiredException as exc:
         # 7a. Registry re-auth is a handled outcome; modern clients may pause for browser login.
@@ -626,7 +634,7 @@ async def execute_tool_impl(
 
     The shared pipeline first runs _authorize_server_call, then _call_with_oauth_recovery.
     The OAuth wrapper delegates native requests to call_downstream. Tracing wraps the shared
-    pipeline; tool results already match the gateway wire type and need no resource/prompt renderer.
+    pipeline, including link rewriting and result metadata filtering.
     """
     async with ToolExecutionMetricsContext(tool_name=tool_name, method="POST") as metrics_ctx:
         return await _execute_server_operation(
@@ -663,7 +671,7 @@ def _render_prompt_result(result: GetPromptResult, server: ExtendedMCPServer, *,
             ]
         )
     return CallToolResult(
-        content=content,
+        content=rewrite_resource_links(content, str(server.id)),
         _meta={**forwardable_meta(result.meta), **get_meta_field(True, str(server.id), server.path)},
     )
 
@@ -673,6 +681,15 @@ async def read_resource_impl(
 ) -> CallToolResult | InputRequiredResult:
     """Read a downstream resource through the shared authorization and execution pipeline."""
     async with ResourceAccessMetricsContext() as metrics_ctx:
+        if parsed := parse_gateway_resource_uri(resource_uri):
+            embedded_id, resource_uri = parsed
+            if embedded_id != server_id:
+                metrics_ctx.set_error_type("server_id_mismatch")
+                message = (
+                    f"resource_uri names server {embedded_id!r}, but server_id is {server_id!r}. "
+                    f"Pass the link unchanged with server_id={embedded_id!r}."
+                )
+                return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
         return await _execute_server_operation(
             ctx, ResourceRead(resource_uri), server_id, metrics_ctx=metrics_ctx, render=_render_resource_result
         )
@@ -761,7 +778,7 @@ def get_tools() -> list[tuple[str, Callable]]:
         resource_uri: Annotated[
             str,
             Field(
-                description="A concrete resource_uri, a fully filled resource_uri_template, or a tool result's resource-link URI."
+                description="A concrete resource_uri, a fully filled resource_uri_template, or an unchanged jarvis://server/... link from a tool or prompt with the server_id it names."
             ),
         ],
     ) -> CallToolResult | InputRequiredResult:
@@ -770,7 +787,7 @@ def get_tools() -> list[tuple[str, Callable]]:
         Use a concrete resource_uri verbatim. Expand resource_uri_template using RFC 6570 with known inputs;
         respect operators and encoding: {?q} adds ?q=value, {+path} preserves reserved characters.
         Ask for missing required inputs; never pass unresolved template expressions as resource_uri.
-        URIs from a tool result's resource link are also valid; use the server_id of that link's source server.
+        Pass a jarvis://server/... resource link from a tool or prompt unchanged, with the server_id it names.
         Returns the contents as embedded resources, preserving text, binary data and metadata."""
         return await read_resource_impl(ctx, server_id, resource_uri)
 

@@ -259,6 +259,14 @@ class TestToolExecutionMetricsContext:
 class TestResourceAccessMetricsContext:
     """Test suite for ResourceAccessMetricsContext context manager."""
 
+    async def test_classified_error_is_readable_during_request(self) -> None:
+        with patch(f"{DOMAIN_FUNCS_PATH}._record_resource_access") as record:
+            async with ResourceAccessMetricsContext() as ctx:
+                assert ctx.error_type == "none"
+                ctx.set_error_type("access_denied")
+                assert ctx.error_type == "access_denied"
+            assert record.call_args.kwargs["error_type"] == ctx.error_type
+
     @pytest.mark.asyncio
     async def test_records_success_without_resource_uri_label(self):
         """Success path records server_name/status/error_type and never a resource_uri label."""
