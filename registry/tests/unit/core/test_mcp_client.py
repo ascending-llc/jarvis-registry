@@ -1061,7 +1061,12 @@ async def test_capture_against_real_sdk_server(monkeypatch) -> None:
 
     async with sdk_endpoint(server_override=server) as transport:
         original = httpx2.AsyncClient
-        monkeypatch.setattr(httpx2, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs))
+
+        def make_client(**kwargs):
+            kwargs["transport"] = transport
+            return original(**kwargs)
+
+        monkeypatch.setattr(httpx2, "AsyncClient", make_client)
 
         result = await _get_from_streamable_http("http://downstream/mcp", headers={})
 

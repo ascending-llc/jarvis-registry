@@ -16,13 +16,13 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from typing import Any
 
-import httpx2
 from mcp import Client
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import METHOD_NOT_FOUND
 
+from registry_pkgs.core.egress import guarded_httpx2_client, guarded_mcp_http_client_factory
 from registry_pkgs.core.exceptions import MisimplementedSpecException
 from registry_pkgs.core.upstream_errors import describe_upstream_failure
 from registry_pkgs.oauth.discovery import discover_mcp_oauth
@@ -109,7 +109,7 @@ async def initialize_mcp(
     recorder = ResponseRecorder()
     try:
         if transport_type == MCPTransport.STREAMABLE_HTTP:
-            async with httpx2.AsyncClient(
+            async with guarded_httpx2_client(
                 headers=headers, timeout=30.0, event_hooks={"request": [recorder.on_request], "response": [recorder]}
             ) as http_client:
                 async with _connect_client(streamable_http_client(url=mcp_url, http_client=http_client)) as session:
@@ -372,7 +372,7 @@ async def detect_server_transport(base_url: str) -> MCPTransport:
     # Test streamable-http first (default preference). v2 transports need an explicit httpx2 client.
     try:
         mcp_url = base_url.rstrip("/") + MCPClientConfig.ENDPOINT_MCP + "/"
-        async with httpx2.AsyncClient(timeout=30.0) as http_client:
+        async with guarded_httpx2_client(timeout=30.0) as http_client:
             async with streamable_http_client(url=mcp_url, http_client=http_client):
                 logger.debug(f"Server at {base_url} supports streamable-http transport")
                 return MCPClientConfig.TRANSPORT_HTTP
@@ -382,7 +382,7 @@ async def detect_server_transport(base_url: str) -> MCPTransport:
     # Fallback to SSE
     try:
         sse_url = base_url.rstrip("/") + MCPClientConfig.ENDPOINT_SSE
-        async with sse_client(sse_url, timeout=30.0):
+        async with sse_client(sse_url, timeout=30.0, httpx_client_factory=guarded_mcp_http_client_factory):
             logger.debug(f"Server at {base_url} supports SSE transport")
             return MCPClientConfig.TRANSPORT_SSE
     except Exception as e:
@@ -453,7 +453,7 @@ async def _get_from_streamable_http(
         # Create custom httpx2 client with headers; the recorder captures the session id off the wire
         # since v2's streamable_http_client no longer yields get_session_id.
         recorder = ResponseRecorder()
-        async with httpx2.AsyncClient(
+        async with guarded_httpx2_client(
             headers=headers,
             timeout=30.0,
             auth=httpx_auth,
@@ -999,7 +999,7 @@ async def get_oauth_metadata_from_server(base_url: str) -> dict | None:
         return None
 
     try:
-        async with httpx2.AsyncClient(
+        async with guarded_httpx2_client(
             headers={"User-Agent": settings.registry_app_name}, follow_redirects=True
         ) as http_client:
             result = await discover_mcp_oauth(base_url, http_client=http_client)

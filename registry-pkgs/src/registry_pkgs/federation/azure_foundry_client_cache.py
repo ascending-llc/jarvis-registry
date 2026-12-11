@@ -16,6 +16,7 @@ from beanie import PydanticObjectId
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.crypto_utils import decrypt_value, is_encrypted
+from registry_pkgs.core.egress import guarded_a2a_client
 from registry_pkgs.models import A2AAgent
 from registry_pkgs.models.enums import FederationProviderType
 from registry_pkgs.models.federation import AzureAiFoundryProviderConfig, Federation
@@ -268,7 +269,7 @@ class AzureFoundryClientCache:
             await self._get_state_locked(federation_id)
             if federation_id not in self._clients:
                 facade = self._facades.setdefault(federation_id, AzureFoundryAuthService(federation_id, self))
-                self._clients[federation_id] = a2a_http.AsyncClient(
+                self._clients[federation_id] = guarded_a2a_client(
                     auth=AzureEntraAuth(facade),
                     timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0),
                     limits=self._limits,

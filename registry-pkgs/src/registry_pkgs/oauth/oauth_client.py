@@ -9,6 +9,7 @@ import httpx2
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 
+from registry_pkgs.core.egress import guarded_httpx2_client, guarded_httpx2_transport
 from registry_pkgs.core.upstream_errors import loggable_upstream_body
 
 from .errors import OAuthTokenEndpointError
@@ -114,6 +115,8 @@ class OAuthClient:
             token_endpoint_auth_method=auth_method,
             code_challenge_method="S256",
             timeout=30.0,
+            transport=guarded_httpx2_transport(),
+            trust_env=False,
         )
 
         # Store code_verifier for token exchange
@@ -272,6 +275,8 @@ class OAuthClient:
             token_endpoint=token_url,
             token_endpoint_auth_method=auth_method,
             timeout=30.0,
+            transport=guarded_httpx2_transport(),
+            trust_env=False,
         )
         client.register_compliance_hook("refresh_token_response", _raise_for_token_endpoint_4xx)
         try:
@@ -356,7 +361,7 @@ class OAuthClient:
         logger.debug(f"[DCR] Client metadata: {client_metadata}")
 
         # Make registration request
-        async with httpx2.AsyncClient(timeout=30.0) as client:
+        async with guarded_httpx2_client(timeout=30.0) as client:
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "application/json",

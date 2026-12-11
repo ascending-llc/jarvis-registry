@@ -9,7 +9,9 @@ from enum import StrEnum
 
 import anyio
 import httpx2
-from mcp.shared._httpx_utils import McpHttpClientFactory, create_mcp_http_client
+from mcp.shared._httpx_utils import McpHttpClientFactory
+
+from registry_pkgs.core.egress import guarded_mcp_http_client_factory
 
 from .mcp_config import MCPClientConfig
 
@@ -209,7 +211,7 @@ def create_sse_client_factory(
                 follow_redirects=True,
             )
             if transport is not None
-            else create_mcp_http_client(headers=headers, auth=auth, timeout=timeout)
+            else guarded_mcp_http_client_factory(headers=headers, auth=auth, timeout=timeout)
         )
         client.event_hooks["request"].append(rewrite_sse_request_url)
         if recorder is not None:

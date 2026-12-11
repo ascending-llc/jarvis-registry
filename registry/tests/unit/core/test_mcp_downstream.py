@@ -461,7 +461,8 @@ async def test_discovery_and_health_negotiate_and_write_era(monkeypatch, era):
     async with sdk_endpoint(era=era) as transport:
 
         def client(**kwargs):
-            return original_client(transport=SharedTransport(transport), **kwargs)
+            kwargs["transport"] = SharedTransport(transport)
+            return original_client(**kwargs)
 
         monkeypatch.setattr(httpx2, "AsyncClient", client)
         result = await _get_from_streamable_http(
@@ -483,15 +484,21 @@ async def test_discovery_and_health_negotiate_and_write_era(monkeypatch, era):
 
 
 async def test_connection_route_reports_actual_modern_version(monkeypatch):
+    from unittest.mock import AsyncMock
+
     from registry.api.v1.server.server_routes import check_server_connection
     from registry.core.mcp_transport import SharedTransport
     from registry.schemas.server_api_schemas import ServerConnectionTestRequest
 
     original_client = httpx2.AsyncClient
     async with sdk_endpoint() as transport:
-        monkeypatch.setattr(
-            httpx2, "AsyncClient", lambda **kwargs: original_client(transport=SharedTransport(transport), **kwargs)
-        )
+
+        def client(**kwargs):
+            kwargs["transport"] = SharedTransport(transport)
+            return original_client(**kwargs)
+
+        monkeypatch.setattr(httpx2, "AsyncClient", client)
+        monkeypatch.setattr("registry.api.v1.server.server_routes.validate_egress_url", AsyncMock())
         result = await check_server_connection(ServerConnectionTestRequest(url="http://downstream/mcp"))
         assert result.success
         assert result.protocolVersion == "2026-07-28"
@@ -781,7 +788,7 @@ def _patch_sse_discovery_client(monkeypatch, transport):
             transport=mcp_transport.SharedTransport(transport), headers=headers, timeout=timeout, auth=auth
         )
 
-    monkeypatch.setattr(mcp_transport, "create_mcp_http_client", client)
+    monkeypatch.setattr(mcp_transport, "guarded_mcp_http_client_factory", client)
 
 
 @pytest.mark.parametrize(

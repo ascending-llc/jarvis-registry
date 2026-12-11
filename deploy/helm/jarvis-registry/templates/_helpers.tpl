@@ -106,6 +106,19 @@ jarvis-registry.reloader/auto
 {{- end }}
 {{- end }}
 
+{{/* Outbound network policy env vars, rendered before extraEnv so extraEnv can override them. */}}
+{{- define "jarvis-registry.egressEnv" -}}
+{{- $egress := .Values.registry.egress | default dict -}}
+{{- with $egress.allowedCidrs }}
+- name: EGRESS_ALLOWED_CIDRS
+  value: {{ toJson . | quote }}
+{{- end }}
+{{- with $egress.allowedHosts }}
+- name: EGRESS_ALLOWED_HOSTS
+  value: {{ toJson . | quote }}
+{{- end }}
+{{- end }}
+
 {{/* Extra env vars (map -> env entries), rendered after databaseEnv. */}}
 {{- define "jarvis-registry.extraEnv" -}}
 {{- $extra := .Values.registry.extraEnv -}}

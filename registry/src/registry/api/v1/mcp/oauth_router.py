@@ -23,6 +23,7 @@ from registry_pkgs.core.downstream_oauth import (
     downstream_mcp_code_key,
     oauth_error_payload,
 )
+from registry_pkgs.core.egress import EgressDeniedError, validate_egress_url
 from registry_pkgs.core.jwt_tokens import mint_managed_agent_token
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 from registry_pkgs.core.redirect_uri import (
@@ -123,6 +124,8 @@ async def discover_oauth_metadata(
         if not url:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Server URL is required")
 
+        await validate_egress_url(url)
+
         logger.info(f"[OAuth Discovery] Discovering OAuth metadata for URL {url}")
 
         # Discover OAuth metadata
@@ -150,6 +153,8 @@ async def discover_oauth_metadata(
             message="OAuth metadata discovered successfully.",
         )
 
+    except EgressDeniedError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     except HTTPException:
         # Re-raise HTTP exceptions with their original status code
         raise

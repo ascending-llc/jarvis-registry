@@ -756,7 +756,8 @@ def _mock_token_endpoint(handler):
     from authlib.integrations.httpx_client import AsyncOAuth2Client as RealAsyncOAuth2Client
 
     def factory(**kwargs):
-        return RealAsyncOAuth2Client(transport=httpx2.MockTransport(handler), **kwargs)
+        kwargs["transport"] = httpx2.MockTransport(handler)
+        return RealAsyncOAuth2Client(**kwargs)
 
     return patch("registry_pkgs.oauth.oauth_client.AsyncOAuth2Client", side_effect=factory)
 
@@ -790,9 +791,14 @@ class TestRegisterClientExplicitScope:
             return httpx2.Response(201, json=response_body)
 
         real_async_client = httpx2.AsyncClient
+
+        def make_client(**kw):
+            kw["transport"] = httpx2.MockTransport(handler)
+            return real_async_client(**kw)
+
         with patch(
-            "registry_pkgs.oauth.oauth_client.httpx2.AsyncClient",
-            side_effect=lambda **kw: real_async_client(transport=httpx2.MockTransport(handler), **kw),
+            "registry_pkgs.oauth.oauth_client.guarded_httpx2_client",
+            side_effect=make_client,
         ):
             result = await oauth_client.register_client(
                 server_url="https://mcp.example.com/mcp",
@@ -1002,7 +1008,7 @@ class TestDcrErrorSanitization:
             return real_async_client(*args, **kwargs)
 
         with (
-            patch("registry_pkgs.oauth.oauth_client.httpx2.AsyncClient", side_effect=make_client),
+            patch("registry_pkgs.oauth.oauth_client.guarded_httpx2_client", side_effect=make_client),
             caplog.at_level("ERROR", logger="registry_pkgs.oauth.oauth_client"),
             pytest.raises(httpx2.HTTPError) as exc_info,
         ):

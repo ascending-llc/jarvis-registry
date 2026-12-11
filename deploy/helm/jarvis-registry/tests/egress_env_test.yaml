@@ -1,0 +1,95 @@
+suite: registry.egress rendering
+release:
+  name: jarvis-registry
+  namespace: jarvis
+values:
+  - ./values/new-install.yaml
+tests:
+  - it: renders egress env vars as JSON on backend main container only (not migrations initContainer)
+    template: registry_backend.yaml
+    documentIndex: 0
+    set:
+      registry.egress.allowedCidrs:
+        - "10.20.0.0/16"
+      registry.egress.allowedHosts:
+        - "mcp.internal.example.com"
+        - "*.mcp.svc.cluster.local"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_CIDRS
+            value: '["10.20.0.0/16"]'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_HOSTS
+            value: '["mcp.internal.example.com","*.mcp.svc.cluster.local"]'
+      - notContains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: EGRESS_ALLOWED_CIDRS
+            value: '["10.20.0.0/16"]'
+
+  - it: renders egress env vars as JSON on workflow-worker main container only
+    template: registry_workflow-worker.yaml
+    documentIndex: 0
+    set:
+      registry.egress.allowedCidrs:
+        - "10.20.0.0/16"
+      registry.egress.allowedHosts:
+        - "mcp.internal.example.com"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_CIDRS
+            value: '["10.20.0.0/16"]'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_HOSTS
+            value: '["mcp.internal.example.com"]'
+      - notContains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: EGRESS_ALLOWED_CIDRS
+            value: '["10.20.0.0/16"]'
+
+  - it: does not render egress env vars on auth-server
+    template: registry_auth-server.yaml
+    documentIndex: 0
+    set:
+      registry.egress.allowedCidrs:
+        - "10.20.0.0/16"
+      registry.egress.allowedHosts:
+        - "mcp.internal.example.com"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_CIDRS
+            value: '["10.20.0.0/16"]'
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_HOSTS
+            value: '["mcp.internal.example.com"]'
+
+  - it: renders no egress env vars when lists are empty
+    template: registry_backend.yaml
+    documentIndex: 0
+    set:
+      registry.egress.allowedCidrs: []
+      registry.egress.allowedHosts: []
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_CIDRS
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EGRESS_ALLOWED_HOSTS
+          any: true

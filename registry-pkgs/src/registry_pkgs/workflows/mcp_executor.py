@@ -4,15 +4,20 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx2
 from agno.agent import Agent
 from agno.models.base import Model
 from agno.tools.mcp import MCPTools
 from agno.tools.mcp.params import StreamableHTTPClientParams
 from agno.workflow import StepInput, StepOutput
 from agno.workflow.step import StepExecutor
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
 
 from registry_pkgs.core.agentcore_jwt import parse_agentcore_runtime_access, sign_agentcore_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.egress import guarded_httpx2_client
 from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -24,7 +29,26 @@ from registry_pkgs.workflows.types import WorkflowConfigError
 
 logger = logging.getLogger(__name__)
 
+# Per-request read timeout on the workflow MCP session, matching agno ``MCPTools``' default
+# ``timeout_seconds`` that bounded each request before the executor built its own session.
+MCP_REQUEST_TIMEOUT_SECONDS = 10.0
+
 McpHeadersProvider = Callable[[ExtendedMCPServer, UserContextDict | None], Awaitable[dict[str, str]]]
+
+
+class McpExecutorError(RuntimeError):
+    """A workflow MCP step failed. The message names the server and the underlying cause."""
+
+
+def _sole_leaf_exception(exc: BaseException) -> BaseException:
+    """Unwrap exception groups that hold a single exception.
+
+    The MCP transport and ``ClientSession`` run anyio task groups, which wrap an exception raised in
+    their body in (nested) ``ExceptionGroup``s, hiding the real cause.
+    """
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return exc
 
 
 def _get_target_url(server: ExtendedMCPServer) -> str:
@@ -59,7 +83,7 @@ async def _execute_mcp_agent(
     """Run the shared MCP connect/agent/error lifecycle for either auth strategy."""
     logger.debug("  → calling MCP server %r  url=%s  prompt=%r", server.serverName, target_url, prompt[:120])
     try:
-        await mcp_tools.connect(force=not mcp_tools.initialized)
+        await mcp_tools.connect(force=not mcp_tools.initialized and getattr(mcp_tools, "session", None) is None)
         if not mcp_tools.initialized:
             raise RuntimeError(f"Failed to initialize MCP toolkit at {target_url}")
 
@@ -77,7 +101,7 @@ async def _execute_mcp_agent(
         return StepOutput(content=content)
     except Exception as exc:
         logger.exception("MCP executor %r failed", server.serverName)
-        raise RuntimeError(f"MCP executor {server.serverName!r} failed: {exc}") from exc
+        raise McpExecutorError(f"MCP executor {server.serverName!r} failed: {exc}") from exc
 
 
 def make_mcp_executor(
@@ -177,24 +201,41 @@ def make_mcp_executor(
             target_url = _get_target_url(mcp_server)
             headers = await mcp_headers_provider(mcp_server, auth_context)
             headers = inject_trace_context(headers)
-            mcp_tools = MCPTools(
-                transport="streamable-http",
-                server_params=StreamableHTTPClientParams(url=target_url, headers=headers),
-            )
-            agent = Agent(
-                model=llm,
-                tools=[mcp_tools],
-                name=f"{mcp_server.serverName}-agent",
-                description=description,
-            )
-
-            return await _execute_mcp_agent(
-                server=mcp_server,
-                mcp_tools=mcp_tools,
-                agent=agent,
-                prompt=prompt,
-                target_url=target_url,
-            )
+            try:
+                async with guarded_httpx2_client(
+                    headers=headers,
+                    timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+                ) as http_client:
+                    async with streamable_http_client(target_url, http_client=http_client) as (
+                        read_stream,
+                        write_stream,
+                    ):
+                        async with ClientSession(
+                            read_stream,
+                            write_stream,
+                            read_timeout_seconds=MCP_REQUEST_TIMEOUT_SECONDS,
+                        ) as session:
+                            mcp_tools = MCPTools(session=session)
+                            agent = Agent(
+                                model=llm,
+                                tools=[mcp_tools],
+                                name=f"{mcp_server.serverName}-agent",
+                                description=description,
+                            )
+                            return await _execute_mcp_agent(
+                                server=mcp_server,
+                                mcp_tools=mcp_tools,
+                                agent=agent,
+                                prompt=prompt,
+                                target_url=target_url,
+                            )
+            except Exception as exc:
+                cause = _sole_leaf_exception(exc)
+                if isinstance(cause, McpExecutorError):
+                    # Already logged and described by _execute_mcp_agent.
+                    raise cause from cause.__cause__
+                logger.exception("MCP executor %r failed", mcp_server.serverName)
+                raise McpExecutorError(f"MCP executor {mcp_server.serverName!r} failed: {cause}") from exc
 
     executor.__name__ = f"{mcp_server.serverName}_mcp_executor"
     return executor

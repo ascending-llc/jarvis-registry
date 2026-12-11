@@ -1003,7 +1003,9 @@ async def test_federation_managed_agent_actions_return_conflict(route, kwargs, h
 
 
 def test_wellknown_probe_502_omits_secret_upstream_json(test_client: TestClient) -> None:
-    from registry_pkgs.core import a2a_http
+    import socket
+
+    from registry_pkgs.core import a2a_http, egress
 
     test_client.app.state.container.a2a_agent_service = A2AAgentService()
     secret_payload = {"AccessKeyId": "ASIA-CANARY", "SecretAccessKey": "CANARY"}
@@ -1017,7 +1019,13 @@ def test_wellknown_probe_502_omits_secret_upstream_json(test_client: TestClient)
         kwargs["transport"] = a2a_http.MockTransport(handler)
         return real_async_client(*args, **kwargs)
 
-    with patch("registry.services.a2a_agent_service.a2a_http.AsyncClient", side_effect=make_client):
+    async def public_addrinfo(*args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    with (
+        patch.object(egress.anyio, "getaddrinfo", side_effect=public_addrinfo),
+        patch("registry.services.a2a_agent_service.guarded_a2a_client", side_effect=make_client),
+    ):
         response = test_client.get(
             "/api/v1/agents/.well-known/agent-cards",
             params={"url": "https://agent.example.com"},
@@ -1027,6 +1035,19 @@ def test_wellknown_probe_502_omits_secret_upstream_json(test_client: TestClient)
     assert "ASIA-CANARY" not in response.text
     assert "CANARY" not in response.text
     assert "upstream returned an invalid response" in response.text
+
+
+def test_wellknown_probe_returns_400_for_blocked_address_without_ip(test_client: TestClient) -> None:
+    test_client.app.state.container.a2a_agent_service = A2AAgentService()
+
+    response = test_client.get(
+        "/api/v1/agents/.well-known/agent-cards",
+        params={"url": "http://10.0.0.5/"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["message"] == "URL is not allowed: its host resolves to a blocked network address"
+    assert "10.0.0.5" not in response.text
 
 
 def test_wellknown_probe_500_omits_exception_text(test_client: TestClient) -> None:

@@ -7,13 +7,13 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
-import httpx2
 from mcp.types import METHOD_NOT_FOUND, ClientCapabilities, Implementation, InitializeRequestParams
 from mcp_types.version import LATEST_HANDSHAKE_VERSION
 
 from registry.core.config import settings
 from registry.core.mcp_client import MCPServerData, get_tools_and_capabilities_from_server
 from registry.core.mcp_config import MCPClientConfig, MCPTransport
+from registry_pkgs.core.egress import internal_httpx2_client
 from registry_pkgs.models import A2AAgent, ExtendedMCPServer
 from registry_pkgs.models.a2a_agent import (
     TRANSPORT_JSONRPC,
@@ -457,7 +457,7 @@ class AgentCoreRuntimeInvoker:
             region=region,
             assume_role_arn=assume_role_arn,
         )
-        async with httpx2.AsyncClient(
+        async with internal_httpx2_client(
             timeout=settings.agentcore_jwt_http_timeout_seconds,
             headers=headers,
             auth=httpx_auth,

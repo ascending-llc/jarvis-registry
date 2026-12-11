@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
+from registry_pkgs.core.egress import guarded_a2a_client, guarded_httpx2_client, guarded_httpx2_transport
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStateStore, OAuthClientStore, OAuthStateStore
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.federation.azure_foundry_client_cache import AzureFoundryClientCache
@@ -445,7 +446,7 @@ class RegistryContainer:
     @cached_property
     def mcp_proxy_client(self) -> httpx2.AsyncClient:
         """Shared httpx2 client for the direct-proxy `/proxy/{server}` routes and skill-sync's GitHub/OAuth calls."""
-        return httpx2.AsyncClient(
+        return guarded_httpx2_client(
             timeout=httpx2.Timeout(30.0, read=60.0),
             follow_redirects=True,
             limits=httpx2.Limits(max_connections=100, max_keepalive_connections=20),
@@ -456,7 +457,7 @@ class RegistryContainer:
         """Gateway-only connection pools (GET streams apart from requests), independent of direct-proxy traffic."""
 
         def pool(max_connections: int) -> httpx2.AsyncHTTPTransport:
-            return httpx2.AsyncHTTPTransport(
+            return guarded_httpx2_transport(
                 limits=httpx2.Limits(
                     max_connections=max_connections,
                     max_keepalive_connections=MCPClientConfig.DOWNSTREAM_MAX_KEEPALIVE_CONNECTIONS,
@@ -479,7 +480,7 @@ class RegistryContainer:
     @cached_property
     def a2a_httpx_client(self) -> a2a_http.AsyncClient:
         """Shared classic httpx client for A2A agent invocations (workflow executors + mcpgw)."""
-        return a2a_http.AsyncClient(
+        return guarded_a2a_client(
             timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0),
             follow_redirects=False,
             limits=a2a_http.Limits(

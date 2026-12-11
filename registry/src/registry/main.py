@@ -11,6 +11,7 @@ from agno.run.cancel import get_cancellation_manager, set_cancellation_manager
 from agno.run.cancellation_management.in_memory_cancellation_manager import InMemoryRunCancellationManager
 from fastapi import FastAPI
 
+from registry_pkgs.core.egress import configure_egress_policy
 from registry_pkgs.core.structured_logging import configure_structured_logging
 from registry_pkgs.database.mongodb import MongoDB, close_mongodb, init_mongodb
 from registry_pkgs.database.redis_client import close_async_redis_client, create_async_redis_client
@@ -182,6 +183,7 @@ async def lifespan(app: FastAPI):
 
     resources = _RuntimeResources()
     try:
+        configure_egress_policy(settings.egress_policy)
         _initialize_telemetry()
         try:
             await _startup_container(app, resources)

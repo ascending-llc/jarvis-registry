@@ -9,6 +9,7 @@ from agno.run.cancel import set_cancellation_manager
 from redis.asyncio import Redis
 
 from registry_pkgs.core import a2a_http
+from registry_pkgs.core.egress import configure_egress_policy, guarded_a2a_client
 from registry_pkgs.core.structured_logging import configure_structured_logging
 from registry_pkgs.database.leased_job import interruptible_sleep
 from registry_pkgs.database.mongodb import MongoDB, close_mongodb, init_mongodb
@@ -288,6 +289,7 @@ async def _run_scheduler_loop(
 
 async def main() -> None:
     """Worker entrypoint: init shared resources → run scheduler loop → graceful shutdown."""
+    configure_egress_policy(settings.egress_policy)
     _initialize_telemetry()
     logger.info("Starting workflow worker")
 
@@ -315,7 +317,7 @@ async def main() -> None:
         azure_client_cache = AzureFoundryClientCache(encryption_key=settings.encryption_key)
         resources.push_async_callback(azure_client_cache.close)
         # read=None: workflow runs can be long-lived (LLM inference, external API calls)
-        http_client = a2a_http.AsyncClient(timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0))
+        http_client = guarded_a2a_client(timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0))
         resources.push_async_callback(http_client.aclose)
         runner = await _build_runner(
             directive_queue,

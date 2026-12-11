@@ -10,6 +10,7 @@ from azure.ai.projects.aio import AIProjectClient
 from beanie import PydanticObjectId
 
 from registry_pkgs.core import a2a_http
+from registry_pkgs.core.egress import internal_a2a_client
 from registry_pkgs.federation.azure_foundry_auth import AzureFoundryAuthService
 from registry_pkgs.federation.provider_endpoints import validate_foundry_project_endpoint
 from registry_pkgs.models import A2AAgent
@@ -84,7 +85,7 @@ class AzureFoundryDiscoveryClient:
 
         # Enrich with the full agentCard/v0.3 (parallel; failures kept per-agent).
         headers = await auth.build_headers()
-        async with a2a_http.AsyncClient(headers=headers, timeout=a2a_http.Timeout(60.0)) as http_client:
+        async with internal_a2a_client(headers=headers, timeout=a2a_http.Timeout(60.0)) as http_client:
             outcomes = await run_bounded(
                 agents,
                 lambda agent: self._enrich_agent_card(agent, http_client),

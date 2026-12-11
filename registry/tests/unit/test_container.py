@@ -136,8 +136,8 @@ def test_workflow_runner_uses_gateway_without_fallback(mock_mongodb: MagicMock, 
 
 
 @pytest.mark.unit
-@patch("registry.container.a2a_http.AsyncClient")
-def test_a2a_httpx_client_pool_limits_come_from_settings(mock_async_client):
+@patch("registry.container.guarded_a2a_client")
+def test_a2a_httpx_client_pool_limits_come_from_settings(mock_guarded_client):
     """Long A2A reads hold pooled connections for the whole call, so the pool size must
     stay settings-tunable rather than hardcoded."""
     settings = _make_settings()
@@ -151,7 +151,7 @@ def test_a2a_httpx_client_pool_limits_come_from_settings(mock_async_client):
 
     _ = container.a2a_httpx_client
 
-    limits = mock_async_client.call_args.kwargs["limits"]
+    limits = mock_guarded_client.call_args.kwargs["limits"]
     assert limits.max_connections == 777
     assert limits.max_keepalive_connections == 13
 
@@ -248,3 +248,26 @@ def test_cloud_identity_client_is_scoped_to_google_customer_id():
 
     assert client._key_json == "{}"
     assert client._customer_id == "C046psxkn"
+
+
+@pytest.mark.unit
+def test_container_user_steerable_clients_use_guarded_network_backend():
+    from registry_pkgs.core.egress import GuardedNetworkBackend
+
+    settings = _make_settings()
+    settings.a2a_max_connections = 100
+    settings.a2a_max_keepalive_connections = 20
+    settings.a2a_proxy_max_connections = 100
+    settings.a2a_proxy_max_keepalive_connections = 20
+    container = RegistryContainer(
+        settings=settings,
+        db_client=MagicMock(),
+        redis_client=AsyncMock(),
+    )
+
+    assert isinstance(container.mcp_proxy_client._transport._pool._network_backend, GuardedNetworkBackend)
+    assert isinstance(container.mcpgw_downstream_transport.request_pool._pool._network_backend, GuardedNetworkBackend)
+    assert isinstance(container.mcpgw_downstream_transport.stream_pool._pool._network_backend, GuardedNetworkBackend)
+    assert isinstance(container.a2a_httpx_client._transport._pool._network_backend, GuardedNetworkBackend)
+    proxy_a2a_client = container.a2a_proxy_client_registry.get("example-agent")
+    assert isinstance(proxy_a2a_client._transport._pool._network_backend, GuardedNetworkBackend)

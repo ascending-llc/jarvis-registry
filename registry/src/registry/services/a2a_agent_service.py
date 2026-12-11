@@ -17,6 +17,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
 from registry_pkgs.core import a2a_http
+from registry_pkgs.core.egress import EgressDeniedError, guarded_a2a_client, validate_egress_url
 from registry_pkgs.core.exceptions import (
     A2AAgentCardNotFoundException,
     A2AAgentCardParseException,
@@ -185,15 +186,18 @@ class A2AAgentService:
 
     async def _resolve_agent_card_with_fallback(self, base_url: str, timeout_seconds: float) -> AgentCard:
         """Fetch the card from a standard well-known path or the service root."""
+        await validate_egress_url(base_url)
+
         timeout = a2a_http.Timeout(timeout_seconds)
         last_404_error: Exception | None = None
         first_non_404_http_error: Exception | None = None
         first_transport_error: Exception | None = None
         first_parse_error: Exception | None = None
+        fetched_card: AgentCard | None = None
 
         well_known_paths = (".well-known/agent-card.json", ".well-known/agent.json", "")
 
-        async with a2a_http.AsyncClient(timeout=timeout) as client:
+        async with guarded_a2a_client(timeout=timeout) as client:
             for path in well_known_paths:
                 try:
                     resolver = A2ACardResolver(
@@ -203,7 +207,8 @@ class A2AAgentService:
                     )
                     agent_card = await resolver.get_agent_card()
                     logger.info(f"Successfully fetched agent card from {base_url}/{path}: {agent_card.name}")
-                    return agent_card
+                    fetched_card = agent_card
+                    break
                 except A2AClientHTTPError as e:
                     if e.status_code == 404:
                         logger.debug(f"Agent card not found at {base_url}/{path}, trying next path")
@@ -221,6 +226,14 @@ class A2AAgentService:
                     logger.error(f"Error parsing or validating card from {base_url}/{path}: {e}")
                     if first_parse_error is None:
                         first_parse_error = e
+
+        if fetched_card is not None:
+            if fetched_card.url:
+                await validate_egress_url(str(fetched_card.url))
+            for interface in fetched_card.additional_interfaces or []:
+                if interface.url:
+                    await validate_egress_url(str(interface.url))
+            return fetched_card
 
         if first_non_404_http_error is not None:
             raise A2AAgentCardUpstreamException(
@@ -267,6 +280,7 @@ class A2AAgentService:
             A2AAgentCardTransportException,
             A2AAgentCardUpstreamException,
             A2AAgentCardParseException,
+            EgressDeniedError,
         ):
             raise
         except Exception as e:

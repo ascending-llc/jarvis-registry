@@ -34,6 +34,7 @@ async def test_main_initializes_and_closes_shared_resources(
         redis_config=object(),
         redis_key_prefix="worker-prefix",
         encryption_key=b"0" * 32,
+        egress_policy=object(),
     )
     redis_client = object()
     directive_queue = object()
@@ -62,7 +63,7 @@ async def test_main_initializes_and_closes_shared_resources(
     monkeypatch.setattr(main, "DirectiveQueue", lambda: directive_queue)
     monkeypatch.setattr(main, "MongoBackedCancellationManager", lambda **_kwargs: cancellation_manager)
     monkeypatch.setattr(main, "set_cancellation_manager", MagicMock())
-    monkeypatch.setattr(main.a2a_http, "AsyncClient", lambda **_kwargs: http_client)
+    monkeypatch.setattr(main, "guarded_a2a_client", lambda **_kwargs: http_client)
     monkeypatch.setattr(main, "AzureFoundryClientCache", lambda **_kwargs: azure_client_cache)
     monkeypatch.setattr(main, "AzureModelCredential", lambda: azure_model_credential)
     build_runner = AsyncMock(return_value=runner, side_effect=runner_error)
@@ -194,6 +195,7 @@ async def test_main_closes_redis_and_telemetry_after_scheduler_drains(monkeypatc
         redis_config=object(),
         redis_key_prefix="worker-prefix",
         encryption_key=b"0" * 32,
+        egress_policy=object(),
     )
 
     async def scheduler_loop(*_args: object) -> None:
@@ -209,7 +211,7 @@ async def test_main_closes_redis_and_telemetry_after_scheduler_drains(monkeypatc
     monkeypatch.setattr(main, "DirectiveQueue", object)
     monkeypatch.setattr(main, "MongoBackedCancellationManager", lambda **_kwargs: object())
     monkeypatch.setattr(main, "set_cancellation_manager", MagicMock())
-    monkeypatch.setattr(main.a2a_http, "AsyncClient", lambda **_kwargs: SimpleNamespace(aclose=AsyncMock()))
+    monkeypatch.setattr(main, "guarded_a2a_client", lambda **_kwargs: SimpleNamespace(aclose=AsyncMock()))
     monkeypatch.setattr(main, "AzureFoundryClientCache", lambda **_kwargs: SimpleNamespace(close=AsyncMock()))
     monkeypatch.setattr(
         main,

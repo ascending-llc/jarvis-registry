@@ -13,6 +13,7 @@ from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import status as http_status
 
+from registry_pkgs.core.egress import EgressDeniedError, validate_egress_url
 from registry_pkgs.core.exceptions import (
     ConcurrentModificationException,
     EmbeddingReindexInProgressException,
@@ -298,6 +299,8 @@ async def check_server_connection(
                 error="URL is required",
             )
 
+        await validate_egress_url(data.url)
+
         # Perform health check
         is_healthy, status_msg, response_time_ms, init_result = await perform_health_check(
             url=data.url,
@@ -347,6 +350,11 @@ async def check_server_connection(
             error=None,
         )
 
+    except EgressDeniedError as e:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
     except Exception as e:
         logger.error(f"Error testing connection to {data.url}: {e}", exc_info=True)
         raise HTTPException(
@@ -437,12 +445,16 @@ async def create_server(
     try:
         user_id = user_context.get("user_id")
 
+        if data.url is not None:
+            await validate_egress_url(data.url)
+
         async with MongoDB.get_client().start_session() as mongo_session:
             async with await mongo_session.start_transaction():
                 server = await server_service.create_server(
                     data=data,
                     user_id=user_id,
                     session=mongo_session,
+                    url_validated=True,
                 )
 
                 await acl_service.grant_permission(
