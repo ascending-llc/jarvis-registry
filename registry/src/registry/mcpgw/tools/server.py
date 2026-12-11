@@ -440,7 +440,8 @@ async def execute_server_operation(
     server_id: str,
     *,
     metrics_ctx: ExecutionMetricsContext,
-) -> CallToolResult | InputRequiredResult: ...
+) -> CallToolResult | InputRequiredResult:
+    pass
 
 
 @overload
@@ -452,7 +453,8 @@ async def execute_server_operation[R: RenderedResult](
     metrics_ctx: ExecutionMetricsContext,
     render: ResourceResultRenderer[R],
     entry_point: McpEntryPoint = McpEntryPoint.TOOL,
-) -> R | CallToolResult | InputRequiredResult: ...
+) -> R | CallToolResult | InputRequiredResult:
+    pass
 
 
 @overload
@@ -464,7 +466,8 @@ async def execute_server_operation[R: RenderedResult](
     metrics_ctx: ExecutionMetricsContext,
     render: PromptResultRenderer[R],
     entry_point: McpEntryPoint = McpEntryPoint.TOOL,
-) -> R | CallToolResult | InputRequiredResult: ...
+) -> R | CallToolResult | InputRequiredResult:
+    pass
 
 
 @trace_server_operation
