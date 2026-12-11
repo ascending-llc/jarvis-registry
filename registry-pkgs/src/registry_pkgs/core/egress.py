@@ -34,7 +34,9 @@ logger = logging.getLogger(__name__)
 IPNetwork = IPv4Network | IPv6Network
 IPAddress = IPv4Address | IPv6Address
 
-# Networks that are never allowed regardless of configuration.
+# Networks that are never allowed regardless of configuration. IPv4 addresses
+# embedded in IPv6 (``::ffff:0:0/96`` IPv4-mapped and ``64:ff9b::/96`` NAT64) are
+# unwrapped before every check, so these IPv4 ranges also cover their IPv6 forms.
 ALWAYS_DENIED_NETWORKS: tuple[IPNetwork, ...] = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("127.0.0.0/8"),
@@ -48,22 +50,18 @@ ALWAYS_DENIED_NETWORKS: tuple[IPNetwork, ...] = (
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
 
-# IPv4-mapped IPv6 equivalents of every IPv4 network in ALWAYS_DENIED_NETWORKS
-# (e.g. ::ffff:127.0.0.0/104) so misconfigured IPv6 allowlist CIDRs also fail startup.
-_IPV4_MAPPED_PREFIX_INT = int(IPv6Address("::ffff:0:0"))
-_ALWAYS_DENIED_IPV4_MAPPED_NETWORKS: tuple[IPv6Network, ...] = tuple(
-    IPv6Network((_IPV4_MAPPED_PREFIX_INT | int(net.network_address), 96 + net.prefixlen))
-    for net in ALWAYS_DENIED_NETWORKS
-    if isinstance(net, IPv4Network)
-)
-_STARTUP_DENIED_NETWORKS: tuple[IPNetwork, ...] = ALWAYS_DENIED_NETWORKS + _ALWAYS_DENIED_IPV4_MAPPED_NETWORKS
+# IPv6 prefixes whose addresses carry an IPv4 address in their low 32 bits.
+# Addresses inside them are checked as that IPv4 address, so allowlist CIDRs
+# inside them could never match and are rejected at startup.
+_IPV4_MAPPED_NETWORK = IPv6Network("::ffff:0:0/96")
+_NAT64_WELL_KNOWN_NETWORK = IPv6Network("64:ff9b::/96")
+_IPV4_EMBEDDING_NETWORKS: tuple[IPv6Network, ...] = (_IPV4_MAPPED_NETWORK, _NAT64_WELL_KNOWN_NETWORK)
+_IPV4_ADDRESS_MASK = 0xFFFFFFFF
 
-# NAT64 prefixes embed IPv4 addresses (including private ones), yet Python 3.12
-# reports addresses inside these prefixes as ``is_global == True``.
-DEFAULT_DENIED_NETWORKS: tuple[IPNetwork, ...] = (
-    ipaddress.ip_network("64:ff9b::/96"),
-    ipaddress.ip_network("64:ff9b:1::/48"),
-)
+# The NAT64 local-use prefix (RFC 8215) may embed IPv4 addresses at varying bit
+# offsets, so they can't be unwrapped. Python 3.12 still reports its addresses as
+# ``is_global == True``, so it is denied unless explicitly allowlisted.
+DEFAULT_DENIED_NETWORKS: tuple[IPNetwork, ...] = (ipaddress.ip_network("64:ff9b:1::/48"),)
 
 _CONNECT_DENIED_MESSAGE = "Destination address is not allowed by the egress policy"
 
@@ -86,8 +84,12 @@ def _parse_and_unwrap_ip(address: str) -> IPAddress:
     # Strip any IPv6 zone identifier (e.g. "fe80::1%en0") before network checks.
     clean = address.split("%", 1)[0]
     ip = ipaddress.ip_address(clean)
-    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
+    if isinstance(ip, IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        if ip in _NAT64_WELL_KNOWN_NETWORK:
+            # Check the IPv4 destination behind the NAT64 translator, not the IPv6 address.
+            return IPv4Address(int(ip) & _IPV4_ADDRESS_MASK)
     return ip
 
 
@@ -106,7 +108,8 @@ class EgressPolicy:
     def from_settings(cls, cidrs: list[str], hosts: list[str]) -> EgressPolicy:
         """Build an ``EgressPolicy`` from configured CIDR and hostname allowlists.
 
-        Raises ``ValueError`` if any CIDR fails to parse or overlaps
+        Raises ``ValueError`` if any CIDR fails to parse, is written in an
+        IPv6 form of IPv4 addresses (IPv4-mapped or NAT64), or overlaps
         ``ALWAYS_DENIED_NETWORKS``.
         """
         parsed_networks: list[IPNetwork] = []
@@ -116,7 +119,14 @@ class EgressPolicy:
                 net = ipaddress.ip_network(cidr, strict=False)
             except ValueError as exc:
                 raise ValueError(f"Invalid egress allowed CIDR {raw_cidr!r}: {exc}") from exc
-            for denied in _STARTUP_DENIED_NETWORKS:
+            if isinstance(net, IPv6Network):
+                for embedding in _IPV4_EMBEDDING_NETWORKS:
+                    if net.overlaps(embedding):
+                        raise ValueError(
+                            f"Egress allowed CIDR {raw_cidr!r} overlaps {embedding}, whose addresses are checked "
+                            "as the IPv4 address they embed; list the IPv4 CIDR instead"
+                        )
+            for denied in ALWAYS_DENIED_NETWORKS:
                 if net.version == denied.version and net.overlaps(denied):
                     raise ValueError(f"Egress allowed CIDR {raw_cidr!r} overlaps always-denied network {denied}")
             parsed_networks.append(net)

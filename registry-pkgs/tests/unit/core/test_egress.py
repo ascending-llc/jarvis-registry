@@ -64,6 +64,9 @@ class TestEgressPolicy:
             "fe80::1%en0",
             "ff02::1",
             "fd00:ec2::254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::e000:1",
         ],
     )
     def test_always_denied_addresses_rejected_even_with_allowlist(self, address: str):
@@ -103,7 +106,8 @@ class TestEgressPolicy:
             ("192.168.1.10", "192.168.0.0/16"),
             ("100.64.0.1", "100.64.0.0/10"),
             ("fd12:3456::1", "fd12:3456::/32"),
-            ("64:ff9b::a00:1", "64:ff9b::/96"),
+            ("64:ff9b::a00:1", "10.0.0.0/8"),
+            ("::ffff:10.0.0.1", "10.0.0.0/8"),
         ],
     )
     def test_private_and_nat64_allowed_by_matching_cidr(self, address: str, cidr: str):
@@ -128,6 +132,13 @@ class TestEgressPolicy:
         policy = EgressPolicy()
         policy.check_address("93.184.216.34", "example.com")
         policy.check_address("2606:2800:220:1:248:1893:25c8:1946", "example.com")
+        # NAT64 address of 93.184.216.34: allowed because the embedded IPv4 is public.
+        policy.check_address("64:ff9b::5db8:d822", "example.com")
+
+    def test_nat64_private_address_not_allowed_by_ipv6_or_other_ipv4_cidr(self):
+        policy = EgressPolicy.from_settings(cidrs=["192.168.0.0/16", "fd12:3456::/32"], hosts=[])
+        with pytest.raises(EgressDeniedError):
+            policy.check_address("64:ff9b::a00:1", "internal.example.com")
 
     @pytest.mark.parametrize(
         "bad_cidr",
@@ -136,8 +147,6 @@ class TestEgressPolicy:
             "127.0.0.1/32",
             "169.254.0.0/16",
             "169.254.169.254/32",
-            "::ffff:127.0.0.0/104",
-            "::ffff:169.254.169.254/128",
             "garbage",
             "",
         ],
@@ -145,6 +154,25 @@ class TestEgressPolicy:
     def test_from_settings_rejects_always_denied_or_invalid_cidr(self, bad_cidr: str):
         with pytest.raises(ValueError):
             EgressPolicy.from_settings(cidrs=[bad_cidr], hosts=[])
+
+    @pytest.mark.parametrize(
+        "embedded_ipv4_cidr",
+        [
+            "::ffff:10.0.0.0/104",
+            "::ffff:127.0.0.0/104",
+            "::ffff:169.254.169.254/128",
+            "64:ff9b::/96",
+            "64:ff9b::a00:0/104",
+            "64:ff9b::/32",
+        ],
+    )
+    def test_from_settings_rejects_ipv6_forms_of_ipv4_cidrs(self, embedded_ipv4_cidr: str):
+        with pytest.raises(ValueError, match="list the IPv4 CIDR instead"):
+            EgressPolicy.from_settings(cidrs=[embedded_ipv4_cidr], hosts=[])
+
+    def test_from_settings_accepts_nat64_local_use_cidr(self):
+        policy = EgressPolicy.from_settings(cidrs=["64:ff9b:1::/48"], hosts=[])
+        policy.check_address("64:ff9b:1::a00:1", "internal.example.com")
 
     @pytest.mark.parametrize(
         "bad_host",
@@ -193,6 +221,20 @@ class TestValidateEgressUrl:
         monkeypatch.setattr(egress.anyio, "getaddrinfo", fail_getaddrinfo)
         with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: its host could not be resolved$"):
             await validate_egress_url("https://does-not-exist.invalid/mcp")
+
+    @pytest.mark.asyncio
+    async def test_rejects_nat64_address_of_link_local_range(self, monkeypatch: pytest.MonkeyPatch):
+        configure_egress_policy(EgressPolicy.from_settings(cidrs=[], hosts=["nat64.example.test"]))
+
+        async def nat64_getaddrinfo(*args, **kwargs):
+            return _addrinfo_for("64:ff9b::a9fe:a9fe")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", nat64_getaddrinfo)
+        with pytest.raises(
+            EgressDeniedError,
+            match=r"^URL is not allowed: its host resolves to a blocked network address$",
+        ):
+            await validate_egress_url("https://nat64.example.test/mcp")
 
     @pytest.mark.asyncio
     async def test_rejects_mixed_public_and_private_resolution(self, monkeypatch: pytest.MonkeyPatch):

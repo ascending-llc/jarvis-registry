@@ -280,7 +280,8 @@ On **Azure**, Terraform modules cover AWS only; Azure installs configure the Hel
 
 Jarvis Registry enforces a configurable outbound network policy on all user-registered MCP servers, A2A agents and their OAuth endpoints (in both `registry-backend` and `registry-workflow-worker`).
 
-- **Default behaviour:** Public (globally routable) addresses are allowed. Private / non-global addresses (RFC 1918, CGNAT, ULA, NAT64) are denied unless explicitly allowlisted. Loopback, link-local, multicast and reserved non-routable ranges are always denied and cannot be allowlisted; configuring a CIDR that overlaps an always-denied range fails startup.
+- **Default behaviour:** Public (globally routable) addresses are allowed. Private / non-global addresses (RFC 1918, CGNAT, ULA, the NAT64 local-use prefix `64:ff9b:1::/48`) are denied unless explicitly allowlisted. Loopback, link-local, multicast and reserved non-routable ranges are always denied and cannot be allowlisted; configuring a CIDR that overlaps an always-denied range fails startup.
+- **IPv4 inside IPv6:** IPv4-mapped (`::ffff:a.b.c.d`) and well-known NAT64 (`64:ff9b::a.b.c.d`) addresses are checked as the IPv4 address they embed. Public IPv4 servers reached through DNS64/NAT64 therefore need no allowlist entry, and private ones are allowlisted with their IPv4 CIDR (e.g. `10.20.0.0/16`). CIDRs written in these IPv6 forms are rejected at startup.
 - **Environment variables:**
   - `EGRESS_ALLOWED_CIDRS` — JSON list of allowlisted CIDR blocks (e.g. `["10.20.0.0/16"]`).
   - `EGRESS_ALLOWED_HOSTS` — JSON list of allowlisted hostnames, either exact lower-case names or wildcard suffixes `*.suffix` (e.g. `["mcp.internal.example.com", "*.mcp.svc.cluster.local"]`).
