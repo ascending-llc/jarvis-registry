@@ -78,7 +78,7 @@ from ...utils.otel_metrics import record_server_request
 from ..core.gateway_uri import parse_gateway_resource_uri, rewrite_resource_links
 from ..core.types import McpAppContext
 from ..tracing import trace_server_operation
-from .types import forwardable_meta, get_meta_field
+from .types import build_provenance_meta, forwardable_meta
 from .utils import (
     _build_url_elicitation_result,
     _extract_authenticated_user_context,
@@ -178,7 +178,7 @@ async def _call_with_oauth_recovery(
     A second 401 runs the OAuth loop guard, never a third call_downstream invocation.
 
     Returns native results or a gateway error result for unsupported transport / changed authorization.
-    Login-required and loop-guard exceptions are mapped by _execute_server_operation.
+    Login-required and loop-guard exceptions are mapped by execute_server_operation.
     """
     lifespan = ctx.request_context.lifespan_context
     oauth_service = lifespan.oauth_service
@@ -434,7 +434,7 @@ async def _authorize_server_call(
 
 
 @overload
-async def _execute_server_operation(
+async def execute_server_operation(
     ctx: Context[McpAppContext],
     operation: ToolCall,
     server_id: str,
@@ -444,7 +444,7 @@ async def _execute_server_operation(
 
 
 @overload
-async def _execute_server_operation[R: RenderedResult](
+async def execute_server_operation[R: RenderedResult](
     ctx: Context[McpAppContext],
     operation: ResourceRead,
     server_id: str,
@@ -456,7 +456,7 @@ async def _execute_server_operation[R: RenderedResult](
 
 
 @overload
-async def _execute_server_operation[R: RenderedResult](
+async def execute_server_operation[R: RenderedResult](
     ctx: Context[McpAppContext],
     operation: PromptGet,
     server_id: str,
@@ -468,7 +468,7 @@ async def _execute_server_operation[R: RenderedResult](
 
 
 @trace_server_operation
-async def _execute_server_operation[R: RenderedResult](
+async def execute_server_operation[R: RenderedResult](
     ctx: Context[McpAppContext],
     operation: DownstreamOperation,
     server_id: str,
@@ -562,10 +562,11 @@ async def _execute_server_operation[R: RenderedResult](
     except UrlElicitationRequiredException as exc:
         # 7a. Registry re-auth is a handled outcome; modern clients may pause for browser login.
         metrics_ctx.set_error_type("url_elicitation")
+        retry_target = "request" if entry_point == McpEntryPoint.NATIVE else "tool call"
         template = (
             f"Calling the '{exc.server_name}' MCP server requires the user to authorize (or re-authorize) it in a "
-            "browser. Show the user this {} so they can open it and authorize, then retry the same tool call once "
-            "they confirm they are done."
+            f"browser. Show the user this {{}} so they can open it and authorize, then retry the same {retry_target} "
+            "once they confirm they are done."
         )
         human_message = (
             f"The tokens for the '{exc.server_name}' MCP server managed by Jarvis Registry have expired. "
@@ -584,9 +585,10 @@ async def _execute_server_operation[R: RenderedResult](
     except ConsentRequiredException as exc:
         # 7b. Registry consent uses its own input key so a retry can distinguish it from re-auth.
         metrics_ctx.set_error_type("consent_required")
+        retry_target = "request" if entry_point == McpEntryPoint.NATIVE else "tool call"
         template = (
             f"Calling the '{exc.server_name}' MCP server requires the user's explicit consent in a browser. "
-            "Show the user this {} so they can open it and approve, then retry the same tool call once they "
+            f"Show the user this {{}} so they can open it and approve, then retry the same {retry_target} once they "
             "confirm they are done."
         )
         human_message = (
@@ -637,7 +639,7 @@ async def execute_tool_impl(
     pipeline, including link rewriting and result metadata filtering.
     """
     async with ToolExecutionMetricsContext(tool_name=tool_name, method="POST") as metrics_ctx:
-        return await _execute_server_operation(
+        return await execute_server_operation(
             ctx,
             ToolCall(tool_name, arguments),
             server_id,
@@ -650,7 +652,7 @@ def _render_resource_result(result: ReadResourceResult, server: ExtendedMCPServe
     content = [EmbeddedResource(type="resource", resource=item) for item in result.contents]
     return CallToolResult(
         content=content or [TextContent(type="text", text=_EMPTY_RESOURCE_MESSAGE)],
-        _meta={**forwardable_meta(result.meta), **get_meta_field(True, str(server.id), server.path)},
+        _meta=build_provenance_meta(result.meta, str(server.id), server.path),
     )
 
 
@@ -672,7 +674,7 @@ def _render_prompt_result(result: GetPromptResult, server: ExtendedMCPServer, *,
         )
     return CallToolResult(
         content=rewrite_resource_links(content, str(server.id)),
-        _meta={**forwardable_meta(result.meta), **get_meta_field(True, str(server.id), server.path)},
+        _meta=build_provenance_meta(result.meta, str(server.id), server.path),
     )
 
 
@@ -690,7 +692,7 @@ async def read_resource_impl(
                     f"Pass the link unchanged with server_id={embedded_id!r}."
                 )
                 return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
-        return await _execute_server_operation(
+        return await execute_server_operation(
             ctx, ResourceRead(resource_uri), server_id, metrics_ctx=metrics_ctx, render=_render_resource_result
         )
 
@@ -700,7 +702,7 @@ async def get_prompt_impl(
 ) -> CallToolResult | InputRequiredResult:
     """Retrieve a rendered downstream prompt through the shared execution pipeline."""
     async with PromptGetMetricsContext(prompt_name=prompt_name) as metrics_ctx:
-        return await _execute_server_operation(
+        return await execute_server_operation(
             ctx,
             PromptGet(prompt_name, arguments),
             server_id,

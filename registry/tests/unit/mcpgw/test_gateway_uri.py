@@ -41,6 +41,8 @@ def test_encoding_and_literal_plus() -> None:
         PREFIX + "%ZZ",
         PREFIX + "%2",
         PREFIX + "%ff",
+        PREFIX + "a b",
+        PREFIX + "a\n",
     ],
 )
 def test_invalid_gateway_uri(uri: str) -> None:

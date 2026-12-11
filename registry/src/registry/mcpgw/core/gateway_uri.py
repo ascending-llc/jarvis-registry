@@ -10,7 +10,7 @@ _AUTHORITY = "server"
 _RESOURCE = "resource"
 _QUERY_KEY = "uri"
 _PREFIX = f"{_SCHEME}://{_AUTHORITY}/"
-_GATEWAY_URI = re.compile(rf"{_PREFIX}([0-9a-f]{{24}})/{_RESOURCE}\?{_QUERY_KEY}=([^&#]+)")
+_GATEWAY_URI = re.compile(rf"{_PREFIX}([0-9a-f]{{24}})/{_RESOURCE}\?{_QUERY_KEY}=([^&#\s]+)")
 _BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 
 

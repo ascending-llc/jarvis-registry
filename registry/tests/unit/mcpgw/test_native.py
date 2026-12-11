@@ -35,12 +35,15 @@ async def test_native_handler_registered_and_empty_lists(version: str) -> None:
 @pytest.mark.parametrize("uri", ["test://doc", LINK + "#"])
 async def test_invalid_uri_precedes_pipeline(uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
     pipeline = AsyncMock()
-    monkeypatch.setattr(native, "_execute_server_operation", pipeline)
+    monkeypatch.setattr(native, "execute_server_operation", pipeline)
+    metrics = native.ResourceAccessMetricsContext()
+    monkeypatch.setattr(native, "ResourceAccessMetricsContext", lambda: metrics)
     with pytest.raises(MCPError) as caught:
         await native._read_resource(MagicMock(), ReadResourceRequestParams(uri=uri), mcp=MagicMock())
     assert caught.value.code == -32602
     assert caught.value.data == {"uri": uri}
     assert "read_resource tool with its server_id" in caught.value.message
+    assert metrics.error_type == "invalid_gateway_uri"
     pipeline.assert_not_awaited()
 
 
@@ -81,11 +84,16 @@ def test_classified_gateway_error(classification: str, code: int) -> None:
     assert (error.code, error.message) == (code, "first\nsecond")
 
 
+def test_gateway_error_without_text_uses_default_message() -> None:
+    error = native.gateway_error_to_mcp_error(CallToolResult(content=[], is_error=True), "unauthenticated")
+    assert (error.code, error.message) == (-32603, native._DEFAULT_GATEWAY_ERROR_MESSAGE)
+
+
 @pytest.mark.parametrize(
     "exc,code", [(InternalServerException("gateway failed"), -32603), (MCPError(-32081, "downstream failed"), -32081)]
 )
 async def test_pipeline_exception(exc: Exception, code: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(native, "_execute_server_operation", AsyncMock(side_effect=exc))
+    monkeypatch.setattr(native, "execute_server_operation", AsyncMock(side_effect=exc))
     with pytest.raises(MCPError) as caught:
         await native._read_resource(MagicMock(), ReadResourceRequestParams(uri=LINK), mcp=MagicMock())
     assert caught.value.code == code

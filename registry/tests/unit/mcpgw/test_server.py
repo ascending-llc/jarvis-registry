@@ -13,11 +13,13 @@ from mcp.types import (
     ElicitationCapability,
     ElicitRequestURLParams,
     ElicitResult,
+    EmbeddedResource,
     Implementation,
     InitializeRequestParams,
     InputRequiredResult,
     ResourceLink,
     TextContent,
+    TextResourceContents,
     UrlElicitationCapability,
 )
 from opentelemetry import trace
@@ -2008,7 +2010,10 @@ async def test_execute_tool_drops_reserved_downstream_meta(monkeypatch, meta, ex
     ctx.request_context.lifespan_context.server_service.get_server_by_id.return_value = _make_server(server_id)
     ctx.request_context.lifespan_context.consent_store.has_server_consent.return_value = True
     monkeypatch.setattr(server, "build_authenticated_headers", AsyncMock(return_value={}))
-    blocks = [TextContent(type="text", text="ok")]
+    blocks = [
+        TextContent(type="text", text="ok"),
+        EmbeddedResource(type="resource", resource=TextResourceContents(uri="demo://embedded", text="body")),
+    ]
     if has_link:
         blocks.append(ResourceLink(type="resource_link", name="doc", uri="demo://file/0002?x=1#y"))
     downstream = CallToolResult(content=blocks, _meta=meta, structured_content={"uri": "demo://file"}, is_error=True)
@@ -2037,7 +2042,7 @@ async def test_read_resource_routes_gateway_uri(kind: str, monkeypatch: pytest.M
     elif kind == "malformed":
         uri += "#"
     pipeline = AsyncMock()
-    monkeypatch.setattr(server, "_execute_server_operation", pipeline)
+    monkeypatch.setattr(server, "execute_server_operation", pipeline)
     metrics = server.ResourceAccessMetricsContext()
     monkeypatch.setattr(server, "ResourceAccessMetricsContext", lambda: metrics)
     result = await server.read_resource_impl(_make_ctx(), server_id, uri)

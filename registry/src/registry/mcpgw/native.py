@@ -23,20 +23,21 @@ from ..core.mcp_downstream import ResourceRead
 from ..core.telemetry_decorators import ResourceAccessMetricsContext
 from .core.gateway_uri import parse_gateway_resource_uri
 from .core.types import McpAppContext
-from .tools.server import _execute_server_operation
-from .tools.types import forwardable_meta, get_meta_field
+from .tools.server import execute_server_operation
+from .tools.types import build_provenance_meta
 
 _INVALID_PARAMS_ERROR_TYPES = frozenset({"server_not_found", "access_denied"})
+_DEFAULT_GATEWAY_ERROR_MESSAGE = "Gateway request failed"
 
 
 def gateway_error_to_mcp_error(result: CallToolResult, error_type: str) -> MCPError:
     code = INVALID_PARAMS if error_type in _INVALID_PARAMS_ERROR_TYPES else INTERNAL_ERROR
     message = "\n".join(block.text for block in result.content if isinstance(block, TextContent))
-    return MCPError(code=code, message=message)
+    return MCPError(code=code, message=message or _DEFAULT_GATEWAY_ERROR_MESSAGE)
 
 
 def _render_native_resource(result: ReadResourceResult, server: ExtendedMCPServer) -> ReadResourceResult:
-    meta = {**forwardable_meta(result.meta), **get_meta_field(True, str(server.id), server.path)}
+    meta = build_provenance_meta(result.meta, str(server.id), server.path)
     return result.model_copy(update={"meta": meta})
 
 
@@ -46,19 +47,20 @@ async def _read_resource(
     *,
     mcp: MCPServer[McpAppContext],
 ) -> ReadResourceResult | InputRequiredResult:
-    parsed = parse_gateway_resource_uri(params.uri)
-    if parsed is None:
-        raise MCPError(
-            code=INVALID_PARAMS,
-            message="Jarvis Registry reads only resource links it returned (jarvis://server/...). "
-            "To read a resource found by discover_servers, call the read_resource tool with its server_id.",
-            data={"uri": params.uri},
-        )
-    server_id, inner_uri = parsed
-    context = Context(request_context=ctx, mcp_server=mcp, input_params=params)
     try:
         async with ResourceAccessMetricsContext() as metrics:
-            result = await _execute_server_operation(
+            parsed = parse_gateway_resource_uri(params.uri)
+            if parsed is None:
+                metrics.set_error_type("invalid_gateway_uri")
+                raise MCPError(
+                    code=INVALID_PARAMS,
+                    message="Jarvis Registry reads only resource links it returned (jarvis://server/...). "
+                    "To read a resource found by discover_servers, call the read_resource tool with its server_id.",
+                    data={"uri": params.uri},
+                )
+            server_id, inner_uri = parsed
+            context = Context(request_context=ctx, mcp_server=mcp, input_params=params)
+            result = await execute_server_operation(
                 context,
                 ResourceRead(inner_uri),
                 server_id,

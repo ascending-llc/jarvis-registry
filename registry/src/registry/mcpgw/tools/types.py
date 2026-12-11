@@ -37,3 +37,12 @@ def forwardable_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
     response; forwarding them would make the gateway's own result claim the downstream identity.
     """
     return {key: value for key, value in (meta or {}).items() if not is_reserved_meta_key(key)}
+
+
+def build_provenance_meta(
+    downstream_meta: dict[str, Any] | None,
+    server_id: str,
+    server_path: str | None,
+) -> dict[str, Any]:
+    """Merge non-reserved downstream `_meta` with Jarvis gateway provenance keys."""
+    return {**forwardable_meta(downstream_meta), **get_meta_field(True, server_id, server_path)}
