@@ -18,6 +18,7 @@ type SkillSecurityPanelProps = {
   loading: boolean;
   error: string | null;
   availableFilePaths: readonly string[];
+  pdfFilePaths?: readonly string[];
   selectedFindingKey: string | null;
   canRequestScan: boolean;
   onLocate: (target: SkillScanTarget) => void;
@@ -28,6 +29,7 @@ const SkillSecurityPanel = ({
   loading,
   error,
   availableFilePaths,
+  pdfFilePaths = [],
   selectedFindingKey,
   canRequestScan,
   onLocate,
@@ -72,6 +74,7 @@ const SkillSecurityPanel = ({
     const resolvedPath = resolveScanFilePath(finding.filePath, availableFilePaths);
     const scanVersion = scan?.summary?.skillVersion;
     const canLocate = resolvedPath !== null && scanVersion !== undefined;
+    const opensPdf = resolvedPath !== null && pdfFilePaths.includes(resolvedPath);
     const reportedLines = formatReportedScanLines(finding);
     const location = finding.filePath ? `${finding.filePath}${reportedLines ? ` · ${reportedLines}` : ''}` : null;
 
@@ -127,11 +130,17 @@ const SkillSecurityPanel = ({
                   });
                 }}
                 className='break-all text-left font-mono text-xs text-[var(--jarvis-primary-text)] hover:underline'
-                aria-label={`Open ${finding.title} in Source${reportedLines ? `, reported at ${reportedLines}` : ''}`}
+                aria-label={
+                  opensPdf
+                    ? `Open PDF for ${finding.title}`
+                    : `Open ${finding.title} in Source${reportedLines ? `, reported at ${reportedLines}` : ''}`
+                }
                 title={
-                  reportedLines
-                    ? `Scanner reported ${reportedLines}. Open the matching location in Source.`
-                    : 'Open file in Source.'
+                  opensPdf
+                    ? 'Open PDF preview.'
+                    : reportedLines
+                      ? `Scanner reported ${reportedLines}. Open the matching location in Source.`
+                      : 'Open file in Source.'
                 }
               >
                 {location} ↗

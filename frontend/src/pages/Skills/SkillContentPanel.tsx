@@ -3,11 +3,13 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import SERVICES from '@/services';
+import { isSkillPdf } from '@/services/skill/pdf';
 import type { SkillScanResponse } from '@/services/skill/scanTypes';
 import type { SkillFileContent, SkillFileMetadata } from '@/services/skill/type';
 import { SKILL_MARKDOWN_PATH } from './constants';
 import HighlightedTextarea from './HighlightedTextarea';
 import SkillMarkdownPreview from './SkillMarkdownPreview';
+import SkillPdfPreview from './SkillPdfPreview';
 import { SkillPreviewScanText } from './SkillPreviewScanMarker';
 import SkillSourceView from './SkillSourceView';
 import { createMarkdownScanPlugin } from './skillPreviewScanMarkdown';
@@ -36,6 +38,7 @@ type SkillContentPanelProps = {
   markdownError: string | null;
   editorMode: EditorMode;
   canEdit: boolean;
+  isFilesTabActive?: boolean;
   fileMetadata?: SkillFileMetadata;
   availableFilePaths?: readonly string[];
   onSelectFile?: (path: string) => void;
@@ -79,6 +82,7 @@ const SkillContentPanel: React.FC<SkillContentPanelProps> = ({
   markdownError,
   editorMode,
   canEdit,
+  isFilesTabActive = true,
   fileMetadata,
   availableFilePaths = [],
   onSelectFile,
@@ -89,14 +93,16 @@ const SkillContentPanel: React.FC<SkillContentPanelProps> = ({
   const [retryToken, setRetryToken] = useState(0);
   const [sourceMode, setSourceMode] = useState(false);
   const [sourceCache] = useState(() => new Map<string, string>());
-  const showSource = sourceMode && editorMode !== 'edit' && Boolean(skillId);
+  const isSkillMarkdown = selectedPath === SKILL_MARKDOWN_PATH;
+  const isPdf = !isSkillMarkdown && isSkillPdf(selectedPath, fileMetadata?.mimeType);
+  const showSource = !isPdf && sourceMode && editorMode !== 'edit' && Boolean(skillId);
+  const pdfFindingKey = isPdf && scanTarget?.path === selectedPath ? scanTarget.findingKey : null;
 
   useEffect(() => {
-    if (scanTarget?.path === selectedPath) setSourceMode(true);
-  }, [scanTarget, selectedPath]);
+    if (!isPdf && scanTarget?.path === selectedPath) setSourceMode(true);
+  }, [isPdf, scanTarget, selectedPath]);
   const cacheRef = useRef<Map<string, SkillFileContent>>(new Map());
   const requestSequenceRef = useRef(0);
-  const isSkillMarkdown = selectedPath === SKILL_MARKDOWN_PATH;
   const reportKey = `${scan?.summary?.contentDigest ?? ''}:${scan?.summary?.scannedAt ?? ''}`;
   const fileKey = `${skillId}:${skillVersion}:${selectedPath}`;
 
@@ -172,7 +178,7 @@ const SkillContentPanel: React.FC<SkillContentPanelProps> = ({
   }, [skillId, skillVersion]);
 
   useEffect(() => {
-    if (isSkillMarkdown || showSource) {
+    if (isSkillMarkdown || showSource || (isPdf && skillId)) {
       requestSequenceRef.current += 1;
       setFileState({ status: 'idle' });
       return;
@@ -205,9 +211,13 @@ const SkillContentPanel: React.FC<SkillContentPanelProps> = ({
     return () => {
       if (requestSequenceRef.current === sequence) requestSequenceRef.current += 1;
     };
-  }, [isSkillMarkdown, retryToken, selectedPath, skillId, fileKey, showSource]);
+  }, [isPdf, isSkillMarkdown, retryToken, selectedPath, skillId, fileKey, showSource]);
 
   const renderSupportingFile = () => {
+    if (isPdf && skillId) {
+      return isFilesTabActive ? <SkillPdfPreview key={fileKey} skillId={skillId} path={selectedPath} /> : null;
+    }
+
     if (!fileState || fileState.status === 'idle' || fileState.status === 'loading') {
       return (
         <div className='flex min-h-72 flex-col items-center justify-center gap-3 text-sm text-[var(--jarvis-muted)]'>
@@ -292,10 +302,12 @@ const SkillContentPanel: React.FC<SkillContentPanelProps> = ({
   };
 
   return (
-    <div className='flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)]'>
+    <div
+      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)]${isPdf ? ' w-full md:w-auto' : ''}`}
+    >
       <div className='flex min-w-0 flex-shrink-0 items-center justify-between border-b border-[color:var(--jarvis-border)] px-4 py-3'>
         <span className='min-w-0 truncate font-mono text-xs text-[var(--jarvis-muted)]'>{selectedPath}</span>
-        {skillId && (
+        {skillId && !isPdf && (
           <div className='ml-auto mr-3 flex gap-2 text-xs'>
             <button
               type='button'
@@ -317,6 +329,15 @@ const SkillContentPanel: React.FC<SkillContentPanelProps> = ({
               Source
             </button>
           </div>
+        )}
+        {pdfFindingKey && onShowFinding && (
+          <button
+            type='button'
+            className='ml-auto mr-3 text-xs text-[var(--jarvis-primary-text)] underline underline-offset-2'
+            onClick={() => onShowFinding(pdfFindingKey)}
+          >
+            Back to finding
+          </button>
         )}
         {isSkillMarkdown ? (
           canEdit && (

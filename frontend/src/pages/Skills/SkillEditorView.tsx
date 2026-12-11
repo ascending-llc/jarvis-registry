@@ -1,5 +1,6 @@
 import { ArrowLeftIcon, EyeIcon, PencilSquareIcon } from '@heroicons/react/24/outline';
 import type React from 'react';
+import { isSkillPdf } from '@/services/skill/pdf';
 import { SKILL_MARKDOWN_PATH } from './constants';
 import SkillCategoryMenu from './SkillCategoryMenu';
 import SkillContentPanel from './SkillContentPanel';
@@ -137,6 +138,9 @@ const SkillEditorView: React.FC<SkillEditorViewProps> = ({
     // The preview renders the raw invalid Markdown below, so no frontmatter source is needed.
   }
   const supportingFiles = draft.files.filter(file => file.relativePath !== SKILL_MARKDOWN_PATH);
+  const pdfFilePaths = supportingFiles
+    .filter(file => isSkillPdf(file.relativePath, file.mimeType))
+    .map(file => file.relativePath);
   const selectedMetadata = draft.files.find(file => file.relativePath === selectedPath);
 
   return (
@@ -342,6 +346,7 @@ const SkillEditorView: React.FC<SkillEditorViewProps> = ({
               loading={scanState.loading}
               error={scanState.error}
               availableFilePaths={availableFilePaths}
+              pdfFilePaths={pdfFilePaths}
               selectedFindingKey={selectedFindingKey}
               canRequestScan={canRequestScan && !scanState.forbidden}
               onLocate={target => onLocateFinding?.(target)}
@@ -390,6 +395,7 @@ const SkillEditorView: React.FC<SkillEditorViewProps> = ({
               markdownError={markdownError}
               editorMode={editorMode}
               canEdit={canEdit}
+              isFilesTabActive={activeTab === 'files'}
               fileMetadata={selectedMetadata}
               availableFilePaths={draft.files.map(file => file.relativePath)}
               onSelectFile={onSelectFile}

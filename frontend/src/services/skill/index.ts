@@ -1,5 +1,6 @@
 import API from '@/services/api';
 import Request from '@/services/request';
+import { getSkillPdf } from './pdf';
 import type { SkillScanRequestResult, SkillScanResponse } from './scanTypes';
 import type * as TYPE from './type';
 
@@ -34,6 +35,7 @@ export default {
   getSkillsList,
   getSkillDetail,
   getSkillFile,
+  getSkillPdf,
   createSkill,
   updateSkill,
   deleteSkill,
