@@ -17,8 +17,10 @@ from mcp.types import (
     BlobResourceContents,
     CallToolResult,
     EmbeddedResource,
+    GetPromptResult,
     ImageContent,
     InputRequiredResult,
+    PromptMessage,
     ReadResourceResult,
     ResourceLink,
     TextContent,
@@ -64,8 +66,10 @@ _TRACE_MODEL_FIELDS: dict[type[BaseModel], tuple[str, ...]] = {
     FilePart: ("kind", "file"),
     FileWithBytes: ("name", "mime_type"),
     FileWithUri: ("name", "mime_type", "uri"),
+    GetPromptResult: ("description", "messages"),
     ImageContent: ("type", "mime_type", "annotations"),
     InputRequiredResult: ("result_type",),
+    PromptMessage: ("role", "content"),
     ReadResourceResult: ("contents",),
     ResourceLink: ("type", "name", "title", "uri", "description", "mime_type", "size", "annotations"),
     TextContent: ("type", "text", "annotations"),
@@ -240,13 +244,16 @@ def _set_serialized_attribute(
             logger.warning("Failed to record trace attribute error event for %s", key, exc_info=True)
 
 
-def _record_result(span: Span, result: CallToolResult | ReadResourceResult | InputRequiredResult) -> ExecutionOutcome:
+def _record_result(
+    span: Span,
+    result: CallToolResult | ReadResourceResult | GetPromptResult | InputRequiredResult,
+) -> ExecutionOutcome:
     _set_serialized_attribute(span, "langfuse.observation.output", result)
     # A URL elicitation delivered as an input_required tool result is neither a success nor an error: the
     # call is paused awaiting the client's retry. Record it as not successful without an ERROR span status.
     if isinstance(result, InputRequiredResult):
         return ExecutionOutcome.INPUT_REQUIRED
-    success = isinstance(result, ReadResourceResult) or result.is_error is not True
+    success = isinstance(result, (ReadResourceResult, GetPromptResult)) or result.is_error is not True
     if success:
         return ExecutionOutcome.SUCCESS
     try:
@@ -316,7 +323,7 @@ def _build_server_trace_input(operation: DownstreamOperation, server_id: str) ->
     return {"server_id": server_id, "prompt_name": operation.name, "arguments": operation.arguments}
 
 
-def trace_server_operation[R: CallToolResult | ReadResourceResult | InputRequiredResult, **P](
+def trace_server_operation[R: CallToolResult | ReadResourceResult | GetPromptResult | InputRequiredResult, **P](
     func: Callable[
         Concatenate[Context[McpAppContext], DownstreamOperation, str, P],
         Awaitable[R],

@@ -1085,3 +1085,165 @@ async def test_native_read_oauth_reauth_and_retry(
             read = await client.session.read_resource(gateway_uri, **retry)
             assert [(item.uri, item.text) for item in read.contents] == [("test://doc/42", "42")]
         assert downstream.count("resources/read") == 1
+
+
+@pytest.mark.parametrize("modern", [False, True])
+async def test_native_prompts_list_and_get_end_to_end(
+    modern: bool,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from registry.mcpgw.tools.types import ProxyingMetaKey
+    from registry.services.server_service import PromptCatalogServer
+
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", modern)
+    async with sdk_endpoint() as downstream:
+        container = _container_stub(FakeServer(), has_consent=True, downstream_transport=downstream)
+        container.server_service.list_prompt_catalog = AsyncMock(
+            return_value=[
+                PromptCatalogServer(
+                    server_id=SERVER_ID,
+                    server_name="GitHub",
+                    normalized_server_name="github",
+                    prompts=[
+                        {
+                            "name": "greet",
+                            "description": "Greet a user",
+                            "arguments": [{"name": "name", "description": "User name", "required": True}],
+                        }
+                    ],
+                )
+            ]
+        )
+
+        async with _sdk_client(container, auth_headers, mode="auto") as client:
+            listed = await client.list_prompts()
+            assert len(listed.prompts) == 1
+            prompt = listed.prompts[0]
+            assert prompt.name == "github__greet"
+            assert prompt.title == "greet"
+            assert prompt.description == "[GitHub] Greet a user"
+            assert listed.next_cursor is None
+
+            result = await client.get_prompt("github__greet", {"name": "Ada"})
+            assert result.messages
+            assert result.messages[0].role == "user"
+            assert result.messages[0].content.text == "done"
+            assert result.meta[ProxyingMetaKey.SERVER_ID] == SERVER_ID
+            assert result.meta[ProxyingMetaKey.SERVER_PATH] == "/github"
+        assert downstream.count("prompts/get") == 1
+        native_call = next(message for message in downstream.messages if message["method"] == "prompts/get")
+        assert native_call["params"]["name"] == "greet"
+        assert native_call["params"]["arguments"] == {"name": "Ada"}
+
+
+@pytest.mark.parametrize("modern", [False, True])
+async def test_native_prompt_consent_retry_rewrites_link_and_reads_natively(
+    modern: bool,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.server.context import ServerRequestContext
+    from mcp.server.mcpserver import MCPServer
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import (
+        GetPromptRequestParams,
+        GetPromptResult,
+        InputRequiredResult,
+        PromptMessage,
+        ReadResourceRequestParams,
+        ReadResourceResult,
+        ResourceLink,
+        TextContent,
+        TextResourceContents,
+    )
+
+    from registry.mcpgw.tools.types import ProxyingMetaKey
+    from registry.services.server_service import PromptCatalogServer
+
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", modern)
+
+    downstream_server = MCPServer("prompt-and-resource-provider")
+
+    async def handle_get_prompt(_ctx: ServerRequestContext, params: GetPromptRequestParams) -> GetPromptResult:
+        return GetPromptResult(
+            description="Review prompt",
+            messages=[
+                PromptMessage(
+                    role="user",
+                    content=TextContent(type="text", text=f"Review {(params.arguments or {}).get('pr', '')}"),
+                ),
+                PromptMessage(
+                    role="assistant",
+                    content=ResourceLink(type="resource_link", name="Diff", uri="demo://doc/42"),
+                ),
+            ],
+            _meta={"app": "kept", "io.mcp/private": "strip"},
+        )
+
+    async def handle_read_resource(_ctx: ServerRequestContext, params: ReadResourceRequestParams) -> ReadResourceResult:
+        return ReadResourceResult(
+            contents=[TextResourceContents(uri=str(params.uri), mimeType="text/plain", text="doc-42-body")]
+        )
+
+    downstream_server._lowlevel_server.add_request_handler("prompts/get", GetPromptRequestParams, handle_get_prompt)
+    downstream_server._lowlevel_server.add_request_handler(
+        "resources/read", ReadResourceRequestParams, handle_read_resource
+    )
+
+    async def callback(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
+        pytest.fail("Expected wire-level response before retry")
+
+    async with sdk_endpoint(server_override=downstream_server) as downstream:
+        container = _container_stub(FakeServer(), has_consent=False, downstream_transport=downstream)
+        container.server_service.list_prompt_catalog = AsyncMock(
+            return_value=[
+                PromptCatalogServer(
+                    server_id=SERVER_ID,
+                    server_name="GitHub",
+                    normalized_server_name="github",
+                    prompts=[{"name": "code.review", "description": "Review PR", "arguments": [{"name": "pr"}]}],
+                )
+            ]
+        )
+
+        async with _sdk_client(container, auth_headers, callback=callback, mode="auto") as client:
+            # 1. prompts/list succeeds without consent.
+            listed = await client.list_prompts()
+            assert [p.name for p in listed.prompts] == ["github__code_review"]
+
+            # 2. prompts/get without consent elicits per protocol era and makes zero downstream calls.
+            retry: dict[str, Any] = {}
+            if modern:
+                paused = await client.session.get_prompt("github__code_review", {"pr": "42"}, allow_input_required=True)
+                assert isinstance(paused, InputRequiredResult)
+                assert "/consent/server?nonce=" in paused.input_requests[UrlElicitationInputKey.CONSENT].params.url
+                retry = {
+                    "input_responses": {UrlElicitationInputKey.CONSENT: ElicitResult(action="accept")},
+                    "request_state": paused.request_state,
+                }
+            else:
+                with pytest.raises(MCPError) as caught:
+                    await client.session.get_prompt("github__code_review", {"pr": "42"}, allow_input_required=True)
+                assert caught.value.code == -32042
+                assert "/consent/server?nonce=" in caught.value.data["elicitations"][0]["url"]
+            assert downstream.count("prompts/get") == 0
+
+            # 3. Grant consent and retry: roles preserved, ResourceLink rewritten, _meta filtered+merged.
+            container.consent_store.has_server_consent.return_value = True
+            prompt_result = await client.session.get_prompt("github__code_review", {"pr": "42"}, **retry)
+            assert [m.role for m in prompt_result.messages] == ["user", "assistant"]
+            assert prompt_result.messages[0].content.text == "Review 42"
+            link = prompt_result.messages[1].content
+            assert isinstance(link, ResourceLink)
+            assert link.uri == f"jarvis://server/{SERVER_ID}/resource?uri=demo%3A%2F%2Fdoc%2F42"
+            assert prompt_result.meta["app"] == "kept"
+            assert "io.mcp/private" not in prompt_result.meta
+            assert prompt_result.meta[ProxyingMetaKey.SERVER_ID] == SERVER_ID
+
+            # 4. AS-2077 combo: read the rewritten ResourceLink directly via native resources/read.
+            read_result = await client.session.read_resource(link.uri)
+            assert [(item.uri, item.text) for item in read_result.contents] == [("demo://doc/42", "doc-42-body")]
+
+        assert downstream.count("prompts/get") == 1
+        assert downstream.count("resources/read") == 1
