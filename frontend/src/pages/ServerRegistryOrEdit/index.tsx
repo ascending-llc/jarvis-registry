@@ -10,7 +10,7 @@ import ShareModal from '@/components/ShareModal';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
-import type { GetServersDetailResponse, OauthConfig, Server } from '@/services/server/type';
+import type { GetServersDetailResponse, Server } from '@/services/server/type';
 import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 import MainConfigForm from './MainConfigForm';
@@ -20,7 +20,6 @@ import type { AuthenticationConfig as AuthConfigType, ServerConfig } from './typ
 const DEFAULT_AUTH_CONFIG: AuthConfigType = { type: 'auto', source: 'admin', authorizationType: 'bearer' };
 
 const AUTH_ERROR_KEYS = ['key', 'customHeader', 'authorizationUrl', 'tokenUrl'] as const;
-const STATIC_OAUTH_FIELDS = ['clientId', 'clientSecret', 'scope', 'authorizationUrl', 'tokenUrl'] as const;
 
 const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   if (result.apiKey) {
@@ -46,11 +45,7 @@ const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   return { ...DEFAULT_AUTH_CONFIG };
 };
 
-const processDataByAuthType = (
-  data: ServerConfig,
-  originalData: ServerConfig | null,
-  oauthChanges?: Partial<OauthConfig>,
-): Record<string, unknown> => {
+const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | null): Record<string, unknown> => {
   const baseData: Partial<Server> = {
     title: data.title,
     description: data.description,
@@ -82,9 +77,6 @@ const processDataByAuthType = (
         requiresOauth: false,
       };
     case 'oauth':
-      if (oauthChanges) {
-        return Object.keys(oauthChanges).length ? { ...baseData, oauth: oauthChanges } : baseData;
-      }
       return {
         ...baseData,
         oauth: data.authConfig.useDynamicRegistration
@@ -135,7 +127,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
   const [loadingDetail, setLoadingDetail] = useState(!!id);
   const detailRequestRef = useRef(0);
   const [serverDetail, setServerDetail] = useState<GetServersDetailResponse | null>(null);
-  const [loadedAfterConflict, setLoadedAfterConflict] = useState(false);
+  const [detailVersion, setDetailVersion] = useState(0);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ServerConfig>(INIT_DATA);
   const [originalData, setOriginalData] = useState<ServerConfig | null>(null);
@@ -164,7 +156,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const getDetail = async (reason: 'initial' | 'conflict' = 'initial') => {
+  const getDetail = async () => {
     if (!id) return;
     const requestId = ++detailRequestRef.current;
     setLoadingDetail(true);
@@ -183,7 +175,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
         tags: result.tags || [],
       };
       setServerDetail(result);
-      setLoadedAfterConflict(reason === 'conflict');
+      setDetailVersion(v => v + 1);
       setFormData(data);
       setErrors({});
       setOriginalData(data);
@@ -196,7 +188,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     }
   };
 
-  const validate = (oauthChanges?: Partial<OauthConfig>) => {
+  const validate = () => {
     const newErrors: Record<string, string> = {};
 
     if (!formData.title.trim()) {
@@ -248,10 +240,8 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
         newErrors.customHeader = 'Custom Header Name is required';
       }
     } else if (auth.type === 'oauth' && !auth.useDynamicRegistration) {
-      const missing = (field: 'authorizationUrl' | 'tokenUrl') =>
-        (!oauthChanges || field in oauthChanges) && !auth[field]?.trim();
-      if (missing('authorizationUrl')) newErrors.authorizationUrl = 'Authorization URL is required';
-      if (missing('tokenUrl')) newErrors.tokenUrl = 'Token URL is required';
+      if (!auth.authorizationUrl?.trim()) newErrors.authorizationUrl = 'Authorization URL is required';
+      if (!auth.tokenUrl?.trim()) newErrors.tokenUrl = 'Token URL is required';
     }
 
     setErrors(newErrors);
@@ -297,7 +287,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     } catch (error: unknown) {
       if (isConcurrentModificationError(error)) {
         showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
-        await Promise.all([getDetail('conflict'), refreshServerData(true)]);
+        await Promise.all([getDetail(), refreshServerData(true)]);
         return;
       }
       showToast(getErrorMessage(error, 'Failed to delete server'), 'error');
@@ -305,27 +295,10 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
   };
 
   const handleSave = async () => {
-    const auth = formData.authConfig;
-    // Unchanged endpoints can stay empty after a conflict reload when discovery supplies them.
-    let oauthChanges: Partial<OauthConfig> | undefined;
-    if (
-      loadedAfterConflict &&
-      originalData?.authConfig.type === 'oauth' &&
-      !originalData.authConfig.useDynamicRegistration &&
-      auth.type === 'oauth' &&
-      !auth.useDynamicRegistration &&
-      formData.url === originalData.url
-    ) {
-      oauthChanges = {};
-      for (const field of STATIC_OAUTH_FIELDS) {
-        const value = auth[field] ?? '';
-        if (value !== (originalData.authConfig[field] ?? '')) oauthChanges[field] = value;
-      }
-    }
-    if (!validate(oauthChanges)) return;
+    if (!validate()) return;
 
     setLoading(true);
-    const data: any = processDataByAuthType(formData, originalData, oauthChanges);
+    const data: any = processDataByAuthType(formData, originalData);
     try {
       if (isEditMode) {
         const result = await SERVICES.SERVER.updateServer(id, data);
@@ -347,7 +320,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     } catch (error: unknown) {
       if (isEditMode && isConcurrentModificationError(error)) {
         showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
-        await getDetail('conflict');
+        await getDetail();
         return;
       }
       showToast(getErrorMessage(error, 'Failed to save server'), 'error');
@@ -409,10 +382,10 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
               </div>
             ) : (
               <MainConfigForm
-                key={detailRequestRef.current}
+                key={detailVersion}
                 formData={formData}
                 serverDetail={serverDetail}
-                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly && !loadedAfterConflict}
+                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly}
                 updateField={updateField}
                 errors={errors}
                 isEditMode={isEditMode}

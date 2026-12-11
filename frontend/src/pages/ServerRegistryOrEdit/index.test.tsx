@@ -348,90 +348,79 @@ test('editing only the title of a static OAuth server saves the discovered endpo
 
 async function reloadAfterStaticOAuthConflict(
   edit: () => void = () => fireEvent.change(screen.getByDisplayValue(native.title), { target: { value: 'My title' } }),
-  oauth = storedStaticOAuth,
 ) {
-  const server = { ...native, requiresOauth: true, oauth };
+  const server = { ...native, requiresOauth: true, oauth: storedStaticOAuth };
   api.getServerDetail.mockResolvedValueOnce(server).mockResolvedValueOnce({ ...server, title: 'Renamed elsewhere' });
   api.updateServer.mockRejectedValueOnce(concurrentError).mockResolvedValueOnce(server);
   getDiscover.mockResolvedValue({ metadata: discoveredMetadata });
   renderPage('?id=native');
-  await screen.findByText(discoveredMetadata.registrationEndpoint);
+  await screen.findByDisplayValue(discoveredMetadata.authorizationEndpoint);
   edit();
   fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
   await screen.findByDisplayValue('Renamed elsewhere');
-  await screen.findByText(discoveredMetadata.registrationEndpoint);
+  // A conflict reload behaves like a fresh load: discovery fills the endpoint the stored record lacks.
+  await screen.findByDisplayValue(discoveredMetadata.authorizationEndpoint);
 }
 
-test('a title can be reapplied after a static OAuth conflict without resending authentication', async () => {
-  await reloadAfterStaticOAuthConflict();
-  expect(screen.getByPlaceholderText<HTMLInputElement>('https://auth.example.com/oauth/authorize').value).toBe('');
-  expect(screen.getByDisplayValue(storedStaticOAuth.tokenUrl)).toBeTruthy();
-  expect(api.getServerDetail).toHaveBeenCalledTimes(2);
-  expect(api.updateServer).toHaveBeenCalledOnce();
+// What a fresh load of the stored static OAuth server sends for an edit that leaves authentication alone.
+const reloadedStaticOAuth = {
+  clientId: storedStaticOAuth.clientId,
+  authorizationUrl: discoveredMetadata.authorizationEndpoint,
+  tokenUrl: storedStaticOAuth.tokenUrl,
+  scope: storedStaticOAuth.scope,
+};
 
-  fireEvent.change(screen.getByDisplayValue('Renamed elsewhere'), { target: { value: 'My title' } });
+async function saveAgain() {
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Update' }));
   });
   expect(api.updateServer).toHaveBeenCalledTimes(2);
   const [id, payload] = api.updateServer.mock.calls[1];
   expect(id).toBe(native.id);
-  expect(payload.title).toBe('My title');
-  expect(payload).not.toHaveProperty('oauth');
-  expect(payload).not.toHaveProperty('apiKey');
-  expect(payload).not.toHaveProperty('requiresOauth');
+  return payload;
+}
+
+test('a title retry after a static OAuth conflict saves what a fresh load would', async () => {
+  await reloadAfterStaticOAuthConflict();
+  expect(screen.getByDisplayValue(storedStaticOAuth.tokenUrl)).toBeTruthy();
+  expect(api.getServerDetail).toHaveBeenCalledTimes(2);
+  expect(api.updateServer).toHaveBeenCalledOnce();
+
+  fireEvent.change(screen.getByDisplayValue('Renamed elsewhere'), { target: { value: 'My title' } });
+  const payload = await saveAgain();
+  expect(payload).toMatchObject({ title: 'My title', requiresOauth: true, apiKey: null });
+  expect(payload.oauth).toEqual(reloadedStaticOAuth);
 });
 
 test('SSE can be reselected and saved after a static OAuth conflict', async () => {
   const selectSse = () => fireEvent.click(screen.getByRole('button', { name: 'SSE' }));
   await reloadAfterStaticOAuthConflict(selectSse);
   expect(api.updateServer.mock.calls[0][1].type).toBe('sse');
-  expect(screen.getByPlaceholderText<HTMLInputElement>('https://auth.example.com/oauth/authorize').value).toBe('');
 
   selectSse();
-  expect(api.updateServer).toHaveBeenCalledOnce();
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
-  });
-  expect(api.updateServer).toHaveBeenCalledTimes(2);
-  const [id, payload] = api.updateServer.mock.calls[1];
-  expect(id).toBe(native.id);
-  expect(payload).toMatchObject({ type: 'sse', url: native.url, title: 'Renamed elsewhere' });
-  expect(payload).not.toHaveProperty('oauth');
-  expect(payload).not.toHaveProperty('apiKey');
-  expect(payload).not.toHaveProperty('requiresOauth');
+  const payload = await saveAgain();
+  expect(payload).toMatchObject({ type: 'sse', url: native.url, title: 'Renamed elsewhere', requiresOauth: true });
+  expect(payload.oauth).toEqual(reloadedStaticOAuth);
 });
 
 test.each([
   ['scope', 'read write', 'weather:write'],
   ['clientId', 'your-client-id-here', 'new-client'],
   ['clientSecret', storedStaticOAuth.clientSecret, 'new-test-credential'],
-  [
-    'authorizationUrl',
-    'https://auth.example.com/oauth/authorize',
-    'https://new.example.com/authorize',
-    { ...storedStaticOAuth, authorizationUrl: 'https://custom.example.com/authorize', tokenUrl: '' },
-  ],
+  ['authorizationUrl', 'https://auth.example.com/oauth/authorize', 'https://new.example.com/authorize'],
   ['tokenUrl', 'https://auth.example.com/oauth/token', 'https://new.example.com/token'],
-] as const)('reapplying %s after a static OAuth conflict sends only that OAuth field', async (field, placeholder, value, stored: typeof storedStaticOAuth = storedStaticOAuth) => {
+] as const)('reapplying %s after a static OAuth conflict saves it with the reloaded OAuth config', async (field, placeholder, value) => {
   const input = () => screen.getByPlaceholderText<HTMLInputElement>(placeholder);
   const edit = () => fireEvent.change(input(), { target: { value } });
-  await reloadAfterStaticOAuthConflict(edit, stored);
+  await reloadAfterStaticOAuthConflict(edit);
 
   expect(api.updateServer.mock.calls[0][1].oauth[field]).toBe(value);
-  expect(input().value).toBe(field === 'clientSecret' ? '' : stored[field]);
+  expect(input().value).toBe(field === 'clientSecret' ? '' : { ...storedStaticOAuth, ...reloadedStaticOAuth }[field]);
   edit();
-  expect(api.updateServer).toHaveBeenCalledOnce();
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
-  });
-  expect(api.updateServer).toHaveBeenCalledTimes(2);
-  const [id, payload] = api.updateServer.mock.calls[1];
-  expect(id).toBe(native.id);
-  expect(payload.oauth).toEqual({ [field]: value });
-  expect(payload).not.toHaveProperty('apiKey');
-  expect(payload).not.toHaveProperty('requiresOauth');
+  const payload = await saveAgain();
+  expect(payload.oauth).toEqual({ ...reloadedStaticOAuth, [field]: value });
+  expect(payload.requiresOauth).toBe(true);
 });
 
 test('clearing a stored static OAuth endpoint after a conflict requires a replacement', async () => {
@@ -441,28 +430,6 @@ test('clearing a stored static OAuth endpoint after a conflict requires a replac
   expect(screen.getByText('Token URL is required')).toBeTruthy();
   expect(screen.queryByText('Authorization URL is required')).toBeNull();
   expect(api.updateServer).toHaveBeenCalledOnce();
-});
-
-test('changing the server URL after a static OAuth conflict requires a valid endpoint until reverted', async () => {
-  await reloadAfterStaticOAuthConflict();
-  getDiscover.mockResolvedValue({ metadata: null });
-  const changed = 'https://other.example.com/mcp';
-  await act(async () => {
-    fireEvent.change(screen.getByDisplayValue(native.url), { target: { value: changed } });
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
-  expect(screen.getByText('Authorization URL is required')).toBeTruthy();
-  expect(api.updateServer).toHaveBeenCalledOnce();
-
-  await act(async () => {
-    fireEvent.change(screen.getByDisplayValue(changed), { target: { value: native.url } });
-  });
-  fireEvent.change(screen.getByDisplayValue('Renamed elsewhere'), { target: { value: 'My title' } });
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
-  });
-  expect(api.updateServer).toHaveBeenCalledTimes(2);
-  expect(api.updateServer.mock.calls[1][1]).not.toHaveProperty('oauth');
 });
 
 test('a late OAuth discovery cannot restore credentials from the discarded draft', async () => {
