@@ -314,8 +314,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       !originalData.authConfig.useDynamicRegistration &&
       auth.type === 'oauth' &&
       !auth.useDynamicRegistration &&
-      formData.url === originalData.url &&
-      formData.type === originalData.type
+      formData.url === originalData.url
     ) {
       oauthChanges = {};
       for (const field of STATIC_OAUTH_FIELDS) {

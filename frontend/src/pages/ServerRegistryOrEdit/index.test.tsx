@@ -383,6 +383,26 @@ test('a title can be reapplied after a static OAuth conflict without resending a
   expect(payload).not.toHaveProperty('requiresOauth');
 });
 
+test('SSE can be reselected and saved after a static OAuth conflict', async () => {
+  const selectSse = () => fireEvent.click(screen.getByRole('button', { name: 'SSE' }));
+  await reloadAfterStaticOAuthConflict(selectSse);
+  expect(api.updateServer.mock.calls[0][1].type).toBe('sse');
+  expect(screen.getByPlaceholderText<HTMLInputElement>('https://auth.example.com/oauth/authorize').value).toBe('');
+
+  selectSse();
+  expect(api.updateServer).toHaveBeenCalledOnce();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  });
+  expect(api.updateServer).toHaveBeenCalledTimes(2);
+  const [id, payload] = api.updateServer.mock.calls[1];
+  expect(id).toBe(native.id);
+  expect(payload).toMatchObject({ type: 'sse', url: native.url, title: 'Renamed elsewhere' });
+  expect(payload).not.toHaveProperty('oauth');
+  expect(payload).not.toHaveProperty('apiKey');
+  expect(payload).not.toHaveProperty('requiresOauth');
+});
+
 test.each([
   ['scope', 'read write', 'weather:write'],
   ['clientId', 'your-client-id-here', 'new-client'],
