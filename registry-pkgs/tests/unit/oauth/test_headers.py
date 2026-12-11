@@ -141,6 +141,19 @@ class TestBuildCompleteHeaders:
         signer.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_agentcore_jwt_failure_omits_exception_text(self, mock_agentcore_jwt_server):
+        from registry_pkgs.oauth.errors import AuthenticationError
+
+        with (
+            patch("registry_pkgs.oauth.headers.decrypt_auth_fields", return_value=mock_agentcore_jwt_server.config),
+            patch("registry_pkgs.oauth.headers.sign_agentcore_jwt", side_effect=RuntimeError("CANARY-KEY-MATERIAL")),
+            pytest.raises(AuthenticationError) as exc_info,
+        ):
+            await _bch(Mock(), mock_agentcore_jwt_server, None)
+
+        assert str(exc_info.value) == "Failed to authenticate with AgentCore Runtime (RuntimeError)"
+
+    @pytest.mark.asyncio
     async def test_agentcore_jwt_uses_server_runtime_access_claims(
         self,
         mock_agentcore_jwt_server,

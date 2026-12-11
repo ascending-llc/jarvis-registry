@@ -93,11 +93,17 @@ class OAuthTokenEndpointError(AuthenticationError):
     Attributes:
         error_code: The RFC 6749 §5.2 ``error`` value (e.g. ``invalid_client``, ``invalid_grant``),
             or None when the response carried none.
+        status_code: The HTTP status the token endpoint answered with, when known.
     """
 
-    def __init__(self, message: str, error_code: str | None = None):
+    def __init__(self, message: str, error_code: str | None = None, status_code: int | None = None):
         super().__init__(message)
         self.error_code = error_code
+        self.status_code = status_code
+
+
+class OAuthRegistrationUnsupportedError(AuthenticationError):
+    """The server has no static client_id and its authorization server offers no dynamic client registration."""
 
 
 class RegistryOAuthStateConflictError(AuthenticationError):
