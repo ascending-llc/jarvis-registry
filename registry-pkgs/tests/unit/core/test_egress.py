@@ -3,6 +3,7 @@ from __future__ import annotations
 import socket
 from typing import Any
 
+import anyio
 import httpcore
 import httpcore2
 import httpx2
@@ -221,6 +222,17 @@ class TestValidateEgressUrl:
         monkeypatch.setattr(egress.anyio, "getaddrinfo", fail_getaddrinfo)
         with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: its host could not be resolved$"):
             await validate_egress_url("https://does-not-exist.invalid/mcp")
+
+    @pytest.mark.asyncio
+    async def test_rejects_host_whose_lookup_times_out(self, monkeypatch: pytest.MonkeyPatch):
+        async def hanging_getaddrinfo(*args, **kwargs):
+            await anyio.sleep(10)
+            return _addrinfo_for("93.184.216.34")
+
+        monkeypatch.setattr(egress.anyio, "getaddrinfo", hanging_getaddrinfo)
+        monkeypatch.setattr(egress, "VALIDATE_DNS_TIMEOUT_SECONDS", 0.01)
+        with pytest.raises(EgressDeniedError, match=r"^URL is not allowed: its host could not be resolved$"):
+            await validate_egress_url("https://slow-dns.example.test/mcp")
 
     @pytest.mark.asyncio
     async def test_rejects_nat64_address_of_link_local_range(self, monkeypatch: pytest.MonkeyPatch):

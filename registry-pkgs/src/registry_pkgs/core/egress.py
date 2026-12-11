@@ -71,6 +71,10 @@ _MSG_USERINFO = "URL is not allowed: credentials in the URL are not supported"
 _MSG_UNRESOLVED = "URL is not allowed: its host could not be resolved"
 _MSG_BLOCKED_ADDRESS = "URL is not allowed: its host resolves to a blocked network address"
 
+# Upper bound on the DNS lookup in ``validate_egress_url``, which runs before API
+# requests (server create, probes, OAuth discovery) start their own HTTP timeouts.
+VALIDATE_DNS_TIMEOUT_SECONDS = 5.0
+
 # Client kwargs that httpx/httpx2 ignore once a custom transport is supplied and
 # therefore must be forwarded to the transport constructor instead.
 _TRANSPORT_ONLY_KWARGS = ("verify", "cert", "http1", "http2", "retries", "local_address", "uds", "proxy")
@@ -423,8 +427,9 @@ async def validate_egress_url(url: str) -> None:
 
     try:
         port = parsed.port or (443 if scheme == "https" else 80)
-        infos = await anyio.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (OSError, ValueError) as exc:
+        with anyio.fail_after(VALIDATE_DNS_TIMEOUT_SECONDS):
+            infos = await anyio.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, ValueError, TimeoutError) as exc:
         raise EgressDeniedError(_MSG_UNRESOLVED) from exc
 
     addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
