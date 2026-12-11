@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from beanie import PydanticObjectId
+from bson import ObjectId
+from pydantic import BaseModel, Field
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from registry_pkgs.core.egress import validate_egress_url
@@ -56,7 +58,7 @@ from ..constants import (
     VECTOR_SYNC_SKIPPED_FALLBACK,
 )
 from ..core.mcp_client import MCPServerData
-from ..core.mcp_config import MCPTransport
+from ..core.mcp_config import MCPTransport, network_transport
 from ..core.mcp_downstream import DownstreamEraCache
 from ..core.telemetry_decorators import track_tool_discovery
 from ..schemas.server_api_schemas import (
@@ -72,6 +74,33 @@ from .embedding_maintenance_watcher import EmbeddingMaintenanceWatcher, raise_if
 from .vector_sync_helpers import VectorSyncBusyError, VectorSyncPlan, sync_pending_vectors
 
 logger = logging.getLogger(__name__)
+
+
+class PromptCatalogServer(BaseModel):
+    """Lightweight server prompt catalog entry for native MCP prompt listing."""
+
+    server_id: str
+    server_name: str
+    normalized_server_name: str
+    prompts: list[Any]
+
+
+class _PromptCatalogProjection(BaseModel):
+    """Beanie projection loading only the fields needed to list prompts (omitting toolFunctions)."""
+
+    id: PydanticObjectId = Field(alias="_id")
+    serverName: str
+    normalizedServerName: str
+    config: dict[str, Any] = Field(default_factory=dict)
+
+    class Settings:
+        projection = {
+            "_id": 1,
+            "serverName": 1,
+            "normalizedServerName": 1,
+            "config.type": 1,
+            "config.prompts": 1,
+        }
 
 
 def _extract_config_field(server: ExtendedMCPServer, field: str, default: Any = None) -> Any:
@@ -441,6 +470,39 @@ class ServerServiceV1:
             await ExtendedMCPServer.find(query_filter).sort([("createdAt", -1)]).skip(skip).limit(per_page).to_list()
         )
         return servers, total
+
+    async def list_prompt_catalog(self, server_ids: list[str]) -> list[PromptCatalogServer]:
+        """Return enabled, network-reachable servers with stored prompts for the given accessible IDs."""
+        if not server_ids:
+            return []
+
+        object_ids = [PydanticObjectId(sid) for sid in server_ids if ObjectId.is_valid(sid)]
+        if not object_ids:
+            return []
+
+        query_filter = {
+            "_id": {"$in": object_ids},
+            "config.enabled": True,
+            "config.prompts.0": {"$exists": True},
+        }
+        docs = await ExtendedMCPServer.find(query_filter).project(_PromptCatalogProjection).to_list()
+
+        catalog: list[PromptCatalogServer] = []
+        for doc in docs:
+            if network_transport(doc.config) is None:
+                continue
+            prompts = doc.config.get("prompts")
+            if not isinstance(prompts, list) or not prompts:
+                continue
+            catalog.append(
+                PromptCatalogServer(
+                    server_id=str(doc.id),
+                    server_name=doc.serverName,
+                    normalized_server_name=doc.normalizedServerName,
+                    prompts=prompts,
+                )
+            )
+        return catalog
 
     async def get_server_by_id(
         self,

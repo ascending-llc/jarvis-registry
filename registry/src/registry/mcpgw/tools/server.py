@@ -55,7 +55,7 @@ from registry_pkgs.telemetry.trace_propagation import (
 from ...auth.dependencies import UserContextDict
 from ...constants import PENDING_CONSENT_FLOW_FIELD, McpEntryPoint, PendingConsentFlow, UrlElicitationInputKey
 from ...core.config import settings
-from ...core.mcp_config import NETWORK_TRANSPORTS, MCPTransport
+from ...core.mcp_config import network_transport
 from ...core.mcp_downstream import (
     DownstreamCallUnauthorized,
     DownstreamOperation,
@@ -107,7 +107,7 @@ _PROMPT_HEADER_TEMPLATE = "Prompt {prompt_name!r} from {server_name}: {message_c
 _PROMPT_MESSAGE_MARKER = "[message {index}: {role}]"
 
 
-type RenderedResult = CallToolResult | ReadResourceResult
+type RenderedResult = CallToolResult | ReadResourceResult | GetPromptResult
 type ResourceResultRenderer[R] = Callable[[ReadResourceResult, ExtendedMCPServer], R]
 type PromptResultRenderer[R] = Callable[[GetPromptResult, ExtendedMCPServer], R]
 
@@ -183,12 +183,9 @@ async def _call_with_oauth_recovery(
     lifespan = ctx.request_context.lifespan_context
     oauth_service = lifespan.oauth_service
     # 1. Reject unsupported transports before building credentials or attempting network I/O.
-    configured_type = server.config.get("type")
-    try:
-        transport_type = MCPTransport(configured_type)
-    except ValueError:
-        transport_type = None
-    if transport_type not in NETWORK_TRANSPORTS:
+    transport_type = network_transport(server.config)
+    if transport_type is None:
+        configured_type = server.config.get("type")
         metrics_ctx.set_error_type("unsupported_transport")
         return CallToolResult(
             content=[

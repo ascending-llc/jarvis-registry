@@ -5,8 +5,10 @@ Centralized configuration constants for MCP client operations.
 Eliminates hardcoded values scattered across the codebase.
 """
 
+from collections.abc import Mapping
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Any
 
 
 class MCPTransport(StrEnum):
@@ -24,6 +26,16 @@ class MCPTransport(StrEnum):
 
 # Transports the Registry can call over the network (stdio servers are not reachable from the gateway).
 NETWORK_TRANSPORTS = frozenset({MCPTransport.STREAMABLE_HTTP, MCPTransport.SSE})
+
+
+def network_transport(config: Mapping[str, Any] | None) -> MCPTransport | None:
+    """Return the network transport for a server config, or None when unsupported or non-network."""
+    configured_type = config.get("type") if config else None
+    try:
+        transport = MCPTransport(configured_type)
+    except ValueError:
+        return None
+    return transport if transport in NETWORK_TRANSPORTS else None
 
 
 class MCPClientConfig:
