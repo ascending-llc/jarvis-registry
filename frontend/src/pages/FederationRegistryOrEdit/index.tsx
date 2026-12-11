@@ -608,8 +608,11 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
                 <div className='h-8 w-8 animate-spin rounded-full border-b-2 border-[var(--jarvis-primary)]' />
               </div>
             ) : isGithubSource && id && !skillSyncSource ? (
-              <div role='alert'>
-                <p>Could not load the latest provider details.</p>
+              <div
+                role='alert'
+                className='rounded-lg border border-[var(--jarvis-danger)]/30 bg-[var(--jarvis-danger-soft)] px-4 py-3 text-sm text-[var(--jarvis-danger-text)]'
+              >
+                <p className='font-medium'>Could not load the latest provider details.</p>
                 <button type='button' onClick={() => void getDetail('conflict')} className='btn-primary mt-4'>
                   Reload details
                 </button>
