@@ -2074,6 +2074,25 @@ class TestRetrieveFromServerCapture:
 
         validate_url.assert_not_awaited()
 
+    async def test_update_server_unchanged_url_does_not_resolve_dns(self, guarded_write: AsyncMock) -> None:
+        """The edit form resends the stored URL with every save; that must not trigger a DNS lookup."""
+        from registry.schemas.server_api_schemas import ServerUpdateRequest
+
+        service = self._service()
+        server = self._server()
+        req = ServerUpdateRequest(url=server.config["url"], title="Renamed")
+
+        collection = Mock()
+        collection.update_one = AsyncMock()
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+        ):
+            await service.update_server(str(server.id), req, user_id="user-1")
+
+        validate_url.assert_not_awaited()
+
     async def test_refresh_capabilities_auth_failure_keeps_registry_message(self, guarded_write: AsyncMock) -> None:
         from registry_pkgs.oauth.errors import MissingUserIdError
 

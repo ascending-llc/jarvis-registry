@@ -520,9 +520,6 @@ async def update_server(
     """Update a server with partial data"""
     try:
         user_id = user_context.get("user_id")
-        if data.url is not None:
-            await validate_egress_url(data.url)
-
         async with MongoDB.get_client().start_session() as mongo_session:
             async with await mongo_session.start_transaction():
                 permissions = await acl_service.check_user_permission(
@@ -538,7 +535,6 @@ async def update_server(
                     data=data,
                     user_id=user_id,
                     session=mongo_session,
-                    url_validated=True,
                 )
 
         # Schedule the vector sync only after the transaction has committed, so the immediate task

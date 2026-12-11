@@ -799,8 +799,6 @@ class ServerServiceV1:
         data: ServerUpdateRequest,
         user_id: str | None = None,
         session: AsyncClientSession | None = None,
-        *,
-        url_validated: bool = False,
     ) -> tuple[ExtendedMCPServer, VectorSyncPlan]:
         """
         Update a server.
@@ -849,7 +847,9 @@ class ServerServiceV1:
         if data.tags is not None:
             server.tags = [tag.lower() for tag in data.tags]
 
-        if not url_validated and data.url is not None and data.url != previous_url:
+        # Resolve DNS only when the URL actually changes: the edit form always resends the stored URL,
+        # and an unrelated edit must not fail on a transient lookup error or a now-blocked address.
+        if data.url is not None and data.url != previous_url:
             await validate_egress_url(data.url)
 
         # Update config with MCP-specific values only

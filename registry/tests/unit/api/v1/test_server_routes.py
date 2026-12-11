@@ -782,6 +782,43 @@ async def test_update_server_route_schedules_vector_sync_after_commit(sample_use
 
 
 @pytest.mark.asyncio
+async def test_update_server_route_leaves_url_validation_to_the_service(sample_user_context):
+    """The route doesn't resolve the URL itself: the service validates it only when it changes, after the ACL check."""
+    events: list[str] = []
+    mock_acl_service = MagicMock()
+    mock_acl_service.check_user_permission = AsyncMock(side_effect=lambda **_: events.append("acl") or MagicMock())
+    mock_server_service = MagicMock()
+    mock_server_service.update_server = AsyncMock(
+        side_effect=lambda **_: events.append("service") or (_fake_mcp_server(enabled=True), MagicMock())
+    )
+    data = ServerUpdateRequest(url="https://mcp.example.com/mcp", title="Renamed")
+    server_id = str(PydanticObjectId())
+
+    with (
+        patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client,
+        patch("registry.api.v1.server.server_routes.convert_to_detail", return_value="ok"),
+        patch("registry.api.v1.server.server_routes.validate_egress_url", AsyncMock()) as validate_url,
+    ):
+        mock_session = _mock_mongo_transaction(mock_get_client)
+        await update_server(
+            server_id=server_id,
+            data=data,
+            user_context=sample_user_context,
+            acl_service=mock_acl_service,
+            server_service=mock_server_service,
+        )
+
+    validate_url.assert_not_awaited()
+    assert events == ["acl", "service"]
+    mock_server_service.update_server.assert_awaited_once_with(
+        server_id=server_id,
+        data=data,
+        user_id=sample_user_context["user_id"],
+        session=mock_session,
+    )
+
+
+@pytest.mark.asyncio
 async def test_update_server_route_does_not_schedule_when_transaction_raises(sample_user_context):
     """A failure inside the transaction must leave the vector sync unscheduled (no stale write)."""
     mock_acl_service = MagicMock()
