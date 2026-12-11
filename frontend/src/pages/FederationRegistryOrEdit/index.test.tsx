@@ -121,11 +121,12 @@ const awsFederation: Federation = {
   permissions: { VIEW: true, EDIT: true, DELETE: true, SHARE: true },
 };
 
-const renderAt = (entry: string) =>
+const renderAt = (entry: string, options?: { reactStrictMode: boolean }) =>
   render(
     <MemoryRouter initialEntries={[entry]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
       <FederationRegistryOrEdit />
     </MemoryRouter>,
+    options,
   );
 
 /** Waits for the detail to load (the form replaces the spinner) and returns the description input. */
@@ -285,6 +286,36 @@ describe('FederationRegistryOrEdit exit navigation', () => {
       expect(mocks.showToast).not.toHaveBeenCalledWith(expect.anything(), 'error');
     });
 
+    test.each(['Test Connection', 'OAuth sync'])('%s ignores a late success after a conflict reload', async action => {
+      let finishTest!: () => void;
+      mocks.syncSkillSyncSource.mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            finishTest = () => resolve({ ok: true });
+          }),
+      );
+      mocks.getSkillSyncSource
+        .mockResolvedValueOnce(githubSource)
+        .mockResolvedValueOnce({ ...githubSource, repo: 'updated-repo' });
+      mocks.updateSkillSyncSource.mockRejectedValueOnce(conflict);
+
+      const oauthSync = action === 'OAuth sync';
+      if (oauthSync) saveGithubOauthIntent('src-1', 'sync');
+      renderAt(oauthSync ? `${githubEditUrl}&status=connected` : githubEditUrl);
+      const description = await descriptionInput();
+      if (!oauthSync) clickButton('Test Connection');
+      expect(mocks.syncSkillSyncSource).toHaveBeenCalledExactlyOnceWith('src-1', { dryRun: true });
+      fireEvent.change(description, { target: { value: 'Local draft' } });
+      clickButton('Update');
+      await screen.findByDisplayValue('updated-repo');
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Test Connection' }).disabled).toBe(false);
+
+      await act(async () => finishTest());
+      expect(screen.getByText('Not tested yet')).toBeTruthy();
+      expect(mocks.syncHook.startSync).not.toHaveBeenCalled();
+      expect(mocks.getSkillSyncSource).toHaveBeenCalledTimes(2);
+    });
+
     test('a late 404 from the conflict reload cannot close a different provider', async () => {
       let rejectReload!: (error: unknown) => void;
       mocks.getSkillSyncSource
@@ -365,6 +396,18 @@ describe('FederationRegistryOrEdit exit navigation', () => {
       clickButton('Cancel');
 
       await expectExitToProvidersList();
+    });
+
+    test('OAuth resumes the sync intent once with the current source under Strict Mode', async () => {
+      mocks.getSkillSyncSource.mockResolvedValue(githubSource);
+      mocks.syncSkillSyncSource.mockResolvedValue({ ok: true });
+      saveGithubOauthIntent('src-1', 'sync');
+      renderAt(`${githubEditUrl}&status=connected`, { reactStrictMode: true });
+
+      await waitFor(() =>
+        expect(mocks.syncHook.startSync).toHaveBeenCalledExactlyOnceWith({ allowAuthorizationRedirect: false }),
+      );
+      expect(mocks.syncSkillSyncSource).toHaveBeenCalledExactlyOnceWith('src-1', { dryRun: true });
     });
 
     test('Update right after the OAuth callback goes to the External Providers tab', async () => {

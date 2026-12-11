@@ -150,6 +150,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
       const detailRequestGeneration = ++detailRequestGenerationRef.current;
       const isCurrentRequest = () => detailRequestGeneration === detailRequestGenerationRef.current;
       setLoadingDetail(true);
+      if (isGithubSource) setTestConnectionLoading(false);
       if (reason === 'conflict') {
         setSkillSyncSource(null);
         setErrors({});
@@ -356,11 +357,13 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
     } = {}): Promise<boolean> => {
       if (!id) return false;
 
+      const detailGeneration = detailRequestGenerationRef.current;
+      const isCurrent = () => detailGeneration === detailRequestGenerationRef.current;
       setTestConnectionLoading(true);
       setTestConnectionResult(null);
       try {
         const result = await SERVICES.SKILL_SYNC_SOURCE.syncSkillSyncSource(id, { dryRun: true });
-        if (!mountedRef.current) return false;
+        if (!isCurrent()) return false;
         if (result.needsAuthorization) {
           const redirected = allowAuthorizationRedirect && confirmGithubAuthorizationRedirect(id, redirectIntent);
           if (!redirected) {
@@ -381,14 +384,14 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
         });
         return success;
       } catch (error: unknown) {
-        if (!mountedRef.current || handleSkillSourceConflict(error)) return false;
+        if (!isCurrent() || handleSkillSourceConflict(error)) return false;
         setTestConnectionResult({
           success: false,
           message: getErrorMessage(error, 'Connection failed — check your settings and try again'),
         });
         return false;
       } finally {
-        if (mountedRef.current) setTestConnectionLoading(false);
+        if (isCurrent()) setTestConnectionLoading(false);
       }
     },
     [handleSkillSourceConflict, id],
@@ -447,6 +450,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
     const oauthError = searchParams.get('error');
     const oauthStatus = searchParams.get('status');
     if (!oauthError && !oauthStatus) return;
+    if (oauthStatus === 'connected' && !skillSyncSource) return;
 
     oauthCallbackHandledRef.current = true;
     const nextSearchParams = new URLSearchParams(searchParams);
@@ -467,11 +471,22 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
     void (async () => {
       const detailGeneration = detailRequestGenerationRef.current;
       const connected = await runGithubConnectionTest({ allowAuthorizationRedirect: false });
+      if (detailGeneration !== detailRequestGenerationRef.current) return;
       if (intent === 'sync' && connected) await startSync({ allowAuthorizationRedirect: false });
       // A conflict already reloaded the provider, and navigation invalidates this callback.
       if (detailGeneration === detailRequestGenerationRef.current) await getDetail();
     })();
-  }, [getDetail, id, isGithubSource, runGithubConnectionTest, searchParams, setSearchParams, showToast, startSync]);
+  }, [
+    getDetail,
+    id,
+    isGithubSource,
+    runGithubConnectionTest,
+    searchParams,
+    setSearchParams,
+    showToast,
+    skillSyncSource,
+    startSync,
+  ]);
 
   const handleSave = async () => {
     if (!canSave) return;
