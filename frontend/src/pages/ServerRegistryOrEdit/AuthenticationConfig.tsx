@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from 'react';
 import FormFields from '@/components/FormFields';
 import { getBasePath } from '@/config';
 import SERVICES from '@/services';
-import Request from '@/services/request';
 import type { ApiKeyHeaderFormat, AuthenticationConfig as AuthConfigType } from './types';
 
 interface AuthenticationConfigProps {
@@ -16,9 +15,14 @@ interface AuthenticationConfigProps {
   isEditMode?: boolean;
   isReadOnly?: boolean;
   hasOauth?: boolean;
+  autoFillOnLoad?: boolean;
 }
 
-const DISCOVER_CANCEL_KEY = 'discoverOAuthEndpoints';
+interface OAuthEndpoints {
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  registrationEndpoint?: string;
+}
 
 const API_KEY_HINTS: Record<ApiKeyHeaderFormat, string> = {
   bearer: 'Sent as "Authorization: Bearer <key>".',
@@ -36,14 +40,19 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
   isEditMode = false,
   isReadOnly = false,
   hasOauth = false,
+  autoFillOnLoad = false,
 }) => {
   const [isApiKeyDirty, setIsApiKeyDirty] = useState(false);
   const [isClientSecretDirty, setIsClientSecretDirty] = useState(false);
   const [isDiscoverLoading, setIsDiscoverLoading] = useState(false);
-  const [registrationEndpoint, setRegistrationEndpoint] = useState<string | null>(null);
+  const [discovered, setDiscovered] = useState<{ url: string; endpoints: OAuthEndpoints } | null>(null);
+  const endpoints = discovered?.url === mcpUrl ? discovered.endpoints : undefined;
+  const registrationEndpoint = endpoints?.registrationEndpoint;
   const [isAuthUrlAutoFilled, setIsAuthUrlAutoFilled] = useState(false);
   const [isTokenUrlAutoFilled, setIsTokenUrlAutoFilled] = useState(false);
 
+  const discovery = useRef<AbortController | null>(null);
+  const previousUrl = useRef(mcpUrl);
   const configRef = useRef(config);
   configRef.current = config;
 
@@ -51,54 +60,55 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
     onChange({ ...config, ...updates });
   };
 
-  useEffect(() => {
-    if (config.type === 'oauth' && mcpUrl && isEditMode) {
-      handleGetDiscover();
+  const setRegistrationMode = (current: AuthConfigType, useDynamicRegistration: boolean, defaults?: OAuthEndpoints) => {
+    const next = { ...current, useDynamicRegistration };
+    if (!next.authorizationUrl && defaults?.authorizationEndpoint) {
+      next.authorizationUrl = defaults.authorizationEndpoint;
+      setIsAuthUrlAutoFilled(true);
     }
-    return () => {
-      const cancel = Request.cancels[DISCOVER_CANCEL_KEY];
-      if (cancel) {
-        cancel();
-        delete Request.cancels[DISCOVER_CANCEL_KEY];
-      }
-    };
-  }, [mcpUrl, isEditMode]);
+    if (!next.tokenUrl && defaults?.tokenEndpoint) {
+      next.tokenUrl = defaults.tokenEndpoint;
+      setIsTokenUrlAutoFilled(true);
+    }
+    onChange(next);
+  };
 
-  const handleGetDiscover = async (baseConfig?: AuthConfigType) => {
-    if (!mcpUrl) return;
-    const existingCancel = Request.cancels[DISCOVER_CANCEL_KEY];
-    if (existingCancel) {
-      existingCancel();
-      delete Request.cancels[DISCOVER_CANCEL_KEY];
+  useEffect(() => {
+    setIsDiscoverLoading(false);
+    if (config.type === 'oauth' && mcpUrl && isEditMode) {
+      const fillMissingEndpoints = autoFillOnLoad && (!config.authorizationUrl || !config.tokenUrl);
+      handleGetDiscover(mcpUrl !== previousUrl.current || fillMissingEndpoints ? config : undefined);
     }
+    previousUrl.current = mcpUrl;
+    return () => discovery.current?.abort();
+  }, [mcpUrl, isEditMode, autoFillOnLoad]);
+
+  const handleGetDiscover = async (configToFill?: AuthConfigType) => {
+    if (!mcpUrl) return;
+    discovery.current?.abort();
+    const controller = new AbortController();
+    discovery.current = controller;
+    const { signal } = controller;
     setIsDiscoverLoading(true);
-    setRegistrationEndpoint(null);
+    setDiscovered(null);
     setIsAuthUrlAutoFilled(false);
     setIsTokenUrlAutoFilled(false);
-    onChange({ ...(baseConfig || configRef.current), useDynamicRegistration: false });
+    if (configToFill) onChange({ ...configToFill, useDynamicRegistration: false });
     try {
-      const res = await SERVICES.MCP.getDiscover(mcpUrl, { cancelTokenKey: DISCOVER_CANCEL_KEY });
-      if (res?.Code === -200) return;
+      const res = await SERVICES.MCP.getDiscover(mcpUrl, { signal });
+      if (signal.aborted) return;
       if (res?.metadata) {
-        const { authorizationEndpoint, tokenEndpoint, registrationEndpoint } = res.metadata;
-        const currentConfig = baseConfig || configRef.current;
-        const useDynamicRegistration = registrationEndpoint && !hasOauth;
-        if (useDynamicRegistration || isEditMode) setRegistrationEndpoint(registrationEndpoint);
-        const shouldFillAuthUrl = authorizationEndpoint && !currentConfig.authorizationUrl;
-        const shouldFillTokenUrl = tokenEndpoint && !currentConfig.tokenUrl;
-        if (shouldFillAuthUrl) setIsAuthUrlAutoFilled(true);
-        if (shouldFillTokenUrl) setIsTokenUrlAutoFilled(true);
-        onChange({
-          ...currentConfig,
-          authorizationUrl: currentConfig.authorizationUrl || authorizationEndpoint,
-          tokenUrl: currentConfig.tokenUrl || tokenEndpoint,
-          useDynamicRegistration: useDynamicRegistration,
-        });
+        const metadata: OAuthEndpoints = res.metadata;
+        setDiscovered({ url: mcpUrl, endpoints: metadata });
+        const currentConfig = configRef.current;
+        if (configToFill && currentConfig.type === 'oauth') {
+          setRegistrationMode(currentConfig, Boolean(metadata.registrationEndpoint) && !hasOauth, metadata);
+        }
       }
     } catch (error) {
-      console.error('Failed to discover OAuth endpoints:', error);
+      if (!signal.aborted) console.error('Failed to discover OAuth endpoints:', error);
     } finally {
-      setIsDiscoverLoading(false);
+      if (!signal.aborted) setIsDiscoverLoading(false);
     }
   };
 
@@ -235,7 +245,9 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
                     id='useDynamicRegistration'
                     disabled={isReadOnly}
                     checked={config.useDynamicRegistration ?? false}
-                    onChange={e => updateConfig({ useDynamicRegistration: e.target.checked })}
+                    onChange={e =>
+                      setRegistrationMode(config, e.target.checked, e.target.checked ? undefined : endpoints)
+                    }
                     label='Use Dynamic Client Registration'
                     description='Client will be registered dynamically at startup. No manual credentials needed.'
                   />

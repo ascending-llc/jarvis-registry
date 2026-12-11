@@ -1,6 +1,6 @@
 import { TrashIcon } from '@heroicons/react/24/outline';
 import type React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { HiOutlineShare } from 'react-icons/hi2';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
@@ -12,6 +12,7 @@ import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
 import type { Agent } from '@/services/agent/type';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 import MainConfigForm from './MainConfigForm';
 import type { AgentConfig } from './types';
@@ -56,6 +57,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
 
   const [loading, setLoading] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(!!id);
+  const detailRequestRef = useRef(0);
   const [shareOpen, setShareOpen] = useState(false);
   const [agentDetail, setAgentDetail] = useState<Agent | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -73,11 +75,14 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
 
   const getDetail = useCallback(async () => {
     if (!id) return;
+    const requestId = ++detailRequestRef.current;
+    setLoadingDetail(true);
     try {
       const result = await SERVICES.AGENT.getAgentDetail(id);
+      if (requestId !== detailRequestRef.current) return;
       const data: AgentConfig = {
-        title: result.config?.title || result.name,
-        description: result.config?.description || result.description,
+        title: result.config?.title ?? result.name,
+        description: result.config?.description ?? result.description,
         type: result.config?.type || '',
         path: result.path,
         url: result.config?.url || result.url || '',
@@ -85,11 +90,13 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
       };
       setAgentDetail(result);
       setFormData(data);
+      setErrors({});
     } catch (error: unknown) {
+      if (requestId !== detailRequestRef.current) return;
       setAgentDetail(null);
       setDetailError(getErrorMessage(error, ''));
     } finally {
-      setLoadingDetail(false);
+      if (requestId === detailRequestRef.current) setLoadingDetail(false);
     }
   }, [id]);
 
@@ -168,6 +175,11 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
       navigate('/', { replace: true });
       refreshAgentData(true);
     } catch (error) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await getDetail();
+        return;
+      }
       showToast(getErrorMessage(error, 'Failed to delete agent'), 'error');
     }
   };
@@ -196,6 +208,11 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
       }
       goBack();
     } catch (error) {
+      if (isEditMode && isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await getDetail();
+        return;
+      }
       showToast(getErrorMessage(error, isEditMode ? 'Failed to update agent' : 'Failed to create agent'), 'error');
     } finally {
       setLoading(false);
@@ -279,6 +296,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
                 <MainConfigForm
                   formData={formData}
                   agentDetail={agentDetail}
+                  onReload={getDetail}
                   updateField={updateField}
                   errors={errors}
                   isReadOnly={isReadOnly}
@@ -293,7 +311,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
                 <button
                   aria-label='Delete agent'
                   onClick={handleDelete}
-                  disabled={loading}
+                  disabled={loading || loadingDetail}
                   className='inline-flex items-center px-4 py-2 border border-[color:var(--jarvis-border)] rounded-md shadow-sm text-sm font-medium text-[var(--jarvis-danger-text)] bg-[var(--jarvis-card)] hover:bg-[var(--jarvis-danger-soft)] hover:bg-[var(--jarvis-danger-soft)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-danger)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
                 >
                   <TrashIcon className='h-4 w-4' />
@@ -331,7 +349,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
                   {!isReadOnly && (
                     <button
                       onClick={handleSave}
-                      disabled={loading}
+                      disabled={loading || loadingDetail}
                       className='inline-flex items-center justify-center gap-2 min-w-[80px] sm:min-w-[120px] md:min-w-[160px] px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-[var(--jarvis-primary-hover)] hover:bg-[var(--jarvis-primary-hover)] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[var(--jarvis-primary)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors'
                     >
                       {loading && <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-white' />}

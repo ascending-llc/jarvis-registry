@@ -3,12 +3,24 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, test, vi } from 'vitest';
 import SERVICES from '@/services';
 import type { AgentItem } from '@/services/agent/type';
+import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
 
 import AgentCard from './AgentCard';
 
+const mocks = vi.hoisted(() => ({
+  showToast: vi.fn(),
+  handleAgentUpdate: vi.fn(),
+  refreshAgentData: vi.fn(),
+}));
+
 vi.mock('@/services', () => ({ default: { AGENT: { refreshAgent: vi.fn(), toggleAgentState: vi.fn() } } }));
-vi.mock('@/contexts/GlobalContext', () => ({ useGlobal: () => ({ showToast: vi.fn() }) }));
-vi.mock('@/contexts/ServerContext', () => ({ useServer: () => ({ handleAgentUpdate: vi.fn() }) }));
+vi.mock('@/contexts/GlobalContext', () => ({ useGlobal: () => ({ showToast: mocks.showToast }) }));
+vi.mock('@/contexts/ServerContext', () => ({
+  useServer: () => ({
+    handleAgentUpdate: mocks.handleAgentUpdate,
+    refreshAgentData: mocks.refreshAgentData,
+  }),
+}));
 vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
 vi.mock('./AgentConnectionModal', () => ({ default: () => null }));
 
@@ -60,4 +72,19 @@ test('tags do not grant a provider badge or change native agent actions', () => 
   rerender(<AgentCard agent={{ ...agent, federation: { id: null, providerType: 'azure_ai_foundry' } }} />);
   expect(screen.getByRole('img', { name: 'Azure AI Foundry' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Edit agent' })).toBeNull();
+});
+
+test.each(['toggle', 'refresh'])('a concurrent %s reloads agents and leaves local state alone', async action => {
+  const write = action === 'toggle' ? SERVICES.AGENT.toggleAgentState : SERVICES.AGENT.refreshAgent;
+  vi.mocked(write).mockRejectedValueOnce({ httpStatus: 409, detail: { error: CONCURRENT_MODIFICATION_ERROR } });
+  render(<AgentCard agent={agent} />);
+
+  fireEvent.click(
+    action === 'toggle' ? screen.getByRole('checkbox') : screen.getByRole('button', { name: 'Refresh agent skills' }),
+  );
+
+  await waitFor(() => expect(mocks.refreshAgentData).toHaveBeenCalledTimes(1));
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(mocks.handleAgentUpdate).not.toHaveBeenCalled();
+  expect(mocks.showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
 });

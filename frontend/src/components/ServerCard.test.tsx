@@ -4,12 +4,14 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type { ServerInfo } from '@/contexts/ServerContext';
 import { ServerConnection } from '@/services/mcp/type';
+import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
 
 import ServerCard from './ServerCard';
 
 const mocks = vi.hoisted(() => ({
   toggleServerStatus: vi.fn(),
   refreshServer: vi.fn(),
+  refreshServerData: vi.fn(),
   showToast: vi.fn(),
   handleServerUpdate: vi.fn(),
 }));
@@ -25,7 +27,7 @@ vi.mock('@/contexts/GlobalContext', () => ({
 vi.mock('@/contexts/ServerContext', () => ({
   useServer: () => ({
     cancelPolling: vi.fn(),
-    refreshServerData: vi.fn(),
+    refreshServerData: mocks.refreshServerData,
     handleServerUpdate: mocks.handleServerUpdate,
   }),
 }));
@@ -85,6 +87,22 @@ describe('ServerCard federation ownership', () => {
     expect(screen.queryByRole('img', { name: 'AWS AgentCore' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Edit server' })).toBeNull();
   });
+});
+
+test.each(['toggle', 'refresh'])('a concurrent %s reloads servers and leaves local state alone', async action => {
+  const write = action === 'toggle' ? mocks.toggleServerStatus : mocks.refreshServer;
+  write.mockRejectedValueOnce({ httpStatus: 409, detail: { error: CONCURRENT_MODIFICATION_ERROR } });
+  render(<ServerCard server={server} />);
+
+  fireEvent.click(
+    action === 'toggle' ? screen.getByRole('checkbox') : screen.getByRole('button', { name: 'Refresh health status' }),
+  );
+
+  await waitFor(() => expect(mocks.refreshServerData).toHaveBeenCalledTimes(1));
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(mocks.handleServerUpdate).not.toHaveBeenCalled();
+  expect(mocks.showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
+  expect(screen.queryByTestId('auth-modal')).toBeNull();
 });
 
 describe('ServerCard oauth_required handling', () => {

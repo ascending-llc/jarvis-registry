@@ -3,6 +3,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { SyncStatus } from '@/services/federation/type';
+import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
 
 import { GITHUB_SYNC_NEEDS_AUTHORIZATION_MESSAGE, useExternalProviderSync } from './useExternalProviderSync';
 
@@ -97,9 +98,30 @@ describe('useExternalProviderSync', () => {
     expect(mocks.getFederationSyncJob).toHaveBeenCalledWith('source-1', 'job-9', expect.any(Object));
   });
 
-  test('does not toast "started" when the start request fails', async () => {
-    mocks.syncSkillSyncSource.mockRejectedValue({ detail: 'Skill sync source already has an active sync' });
-    const { result } = renderSyncHook();
+  test('reloads after a sync conflict without starting a job or retrying the write', async () => {
+    mocks.syncSkillSyncSource.mockRejectedValueOnce({
+      httpStatus: 409,
+      detail: { error: CONCURRENT_MODIFICATION_ERROR },
+    });
+    const { result, onSettled } = renderSyncHook();
+
+    await act(async () => {
+      expect(await result.current.startSync()).toBe(false);
+    });
+
+    expect(mocks.syncSkillSyncSource).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith('conflict');
+    expect(mocks.showToast).toHaveBeenCalledExactlyOnceWith(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+    expect(mocks.getSkillSyncJobAsFederation).not.toHaveBeenCalled();
+    expect(result.current.isPolling).toBe(false);
+  });
+
+  test('keeps the original error for an already active sync', async () => {
+    mocks.syncSkillSyncSource.mockRejectedValue({
+      httpStatus: 409,
+      detail: { error: 'conflict', message: 'Skill sync source already has an active sync' },
+    });
+    const { result, onSettled } = renderSyncHook();
 
     await act(async () => {
       await result.current.startSync();
@@ -107,6 +129,7 @@ describe('useExternalProviderSync', () => {
 
     expect(mocks.showToast).toHaveBeenCalledTimes(1);
     expect(mocks.showToast).toHaveBeenCalledWith('Skill sync source already has an active sync', 'error');
+    expect(onSettled).not.toHaveBeenCalled();
     expect(result.current.isPolling).toBe(false);
     expect(result.current.syncView.kind).not.toBe('starting');
   });

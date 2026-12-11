@@ -18,6 +18,7 @@ import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
 import type { Agent, AgentItem } from '@/services/agent/type';
 import UTILS from '@/utils';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 
 /**
  * Props for the AgentCard component.
@@ -68,7 +69,7 @@ const parseSkillExample = (example: string): ParsedSkillExample => {
 const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
   const navigate = useNavigate();
   const { showToast } = useGlobal();
-  const { handleAgentUpdate } = useServer();
+  const { handleAgentUpdate, refreshAgentData } = useServer();
   const [loading, setLoading] = useState(false);
   const [loadingRefresh, setLoadingRefresh] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
@@ -103,6 +104,11 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
       handleAgentUpdate(id, { enabled });
       showToast(`Agent ${enabled ? 'enabled' : 'disabled'} successfully!`, 'success');
     } catch (error: any) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await refreshAgentData();
+        return;
+      }
       const errorMessage =
         error.detail?.message || (typeof error.detail === 'string' ? error.detail : 'Failed to toggle agent');
       showToast(errorMessage.split('\n')[0], 'error');
@@ -125,6 +131,11 @@ const AgentCard: React.FC<AgentCardProps> = ({ agent }) => {
       }
       showToast('Agent skills refreshed successfully', 'success');
     } catch (error: any) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await refreshAgentData();
+        return;
+      }
       const errorMessage = error?.detail?.message || 'Failed to refresh agent skills';
       showToast(errorMessage.split('\n')[0], 'error');
     } finally {
