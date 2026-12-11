@@ -50,8 +50,11 @@ Expansion is performed by the caller, with known input values and the template's
 gateway forwards the resulting URI to the registered server. For example, `test://search{?q}` with
 `q="release notes"` becomes `test://search?q=release%20notes`, while `test://files/{+path}` with
 `path="docs/guide.md"` becomes `test://files/docs/guide.md`. Ask for missing required inputs rather than
-guessing, and never send unresolved template expressions. Use concrete URIs and resource-link URIs
-verbatim, paired with their source server's `server_id`.
+guessing, and never send unresolved template expressions. Discovery returns downstream URIs paired with their source server's `server_id`.
+
+Resource links in tool and prompt results use `jarvis://server/{server_id}/resource?uri=...`.
+Pass the whole link unchanged to the client's native `resources/read` on the Jarvis connection,
+or call `read_resource(server_id=server_id, resource_uri=link.uri)` with the ID named in the link.
 
 For an ambiguous request such as “Do something with Slack,” inspect discovery results and ask which operation the user intends before executing one.
 
