@@ -10,7 +10,7 @@ import ShareModal from '@/components/ShareModal';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
-import type { GetServersDetailResponse, Server } from '@/services/server/type';
+import type { GetServersDetailResponse, OauthConfig, Server } from '@/services/server/type';
 import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 import MainConfigForm from './MainConfigForm';
@@ -20,7 +20,7 @@ import type { AuthenticationConfig as AuthConfigType, ServerConfig } from './typ
 const DEFAULT_AUTH_CONFIG: AuthConfigType = { type: 'auto', source: 'admin', authorizationType: 'bearer' };
 
 const AUTH_ERROR_KEYS = ['key', 'customHeader', 'authorizationUrl', 'tokenUrl'] as const;
-const STATIC_OAUTH_FIELDS = ['clientId', 'clientSecret', 'authorizationUrl', 'tokenUrl', 'scope'] as const;
+const OAUTH_CLIENT_FIELDS = ['clientId', 'clientSecret', 'scope'] as const;
 
 const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   if (result.apiKey) {
@@ -49,7 +49,7 @@ const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
 const processDataByAuthType = (
   data: ServerConfig,
   originalData: ServerConfig | null,
-  keepStoredOAuth: boolean,
+  keepStoredOAuthEndpoints: boolean,
 ): Record<string, unknown> => {
   const baseData: Partial<Server> = {
     title: data.title,
@@ -82,7 +82,14 @@ const processDataByAuthType = (
         requiresOauth: false,
       };
     case 'oauth':
-      if (keepStoredOAuth) return baseData;
+      if (keepStoredOAuthEndpoints) {
+        const oauth: Partial<OauthConfig> = {};
+        for (const field of OAUTH_CLIENT_FIELDS) {
+          const value = data.authConfig[field] ?? '';
+          if (value !== (originalData?.authConfig[field] ?? '')) oauth[field] = value;
+        }
+        return Object.keys(oauth).length ? { ...baseData, oauth } : baseData;
+      }
       return {
         ...baseData,
         oauth: data.authConfig.useDynamicRegistration
@@ -194,7 +201,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     }
   };
 
-  const validate = (keepStoredOAuth: boolean) => {
+  const validate = (keepStoredOAuthEndpoints: boolean) => {
     const newErrors: Record<string, string> = {};
 
     if (!formData.title.trim()) {
@@ -245,7 +252,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       if (auth.authorizationType === 'custom' && !auth.customHeader?.trim()) {
         newErrors.customHeader = 'Custom Header Name is required';
       }
-    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration && !keepStoredOAuth) {
+    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration && !keepStoredOAuthEndpoints) {
       if (!auth.authorizationUrl?.trim()) newErrors.authorizationUrl = 'Authorization URL is required';
       if (!auth.tokenUrl?.trim()) newErrors.tokenUrl = 'Token URL is required';
     }
@@ -302,20 +309,21 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
 
   const handleSave = async () => {
     const auth = formData.authConfig;
-    const storedOAuth = serverDetail?.oauth;
-    // A title-only retry can keep stored OAuth endpoints that are resolved by discovery.
-    const keepStoredOAuth =
+    // A conflict reload restores stored endpoints, which can be empty when discovery supplies them.
+    const keepStoredOAuthEndpoints =
       loadedAfterConflict &&
-      !!storedOAuth &&
+      originalData?.authConfig.type === 'oauth' &&
+      !originalData.authConfig.useDynamicRegistration &&
       auth.type === 'oauth' &&
       !auth.useDynamicRegistration &&
-      formData.url === serverDetail.url &&
-      formData.type === serverDetail.type &&
-      STATIC_OAUTH_FIELDS.every(field => (auth[field] ?? '') === (storedOAuth[field] ?? ''));
-    if (!validate(keepStoredOAuth)) return;
+      formData.url === originalData.url &&
+      formData.type === originalData.type &&
+      (auth.authorizationUrl ?? '') === (originalData.authConfig.authorizationUrl ?? '') &&
+      (auth.tokenUrl ?? '') === (originalData.authConfig.tokenUrl ?? '');
+    if (!validate(keepStoredOAuthEndpoints)) return;
 
     setLoading(true);
-    const data: any = processDataByAuthType(formData, originalData, keepStoredOAuth);
+    const data: any = processDataByAuthType(formData, originalData, keepStoredOAuthEndpoints);
     try {
       if (isEditMode) {
         const result = await SERVICES.SERVER.updateServer(id, data);

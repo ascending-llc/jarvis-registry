@@ -235,6 +235,37 @@ test.each([
   );
 });
 
+test('a 409 reload preserves a cleared Registry title until the user enters a replacement', async () => {
+  const config = { title: 'Registry title', description: 'Original description', type: 'jsonrpc', url: native.url };
+  api.getAgentDetail
+    .mockResolvedValueOnce({ ...native, config })
+    .mockResolvedValueOnce({ ...native, config: { ...config, title: '', description: 'Updated elsewhere' } });
+  api.updateAgent.mockRejectedValueOnce(concurrentError).mockResolvedValueOnce(undefined);
+  renderPage('?id=native');
+
+  const edit = { target: { value: 'My description' } };
+  fireEvent.change(await screen.findByDisplayValue(config.description), edit);
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+  const description = await screen.findByDisplayValue('Updated elsewhere');
+  const title = screen.getByRole<HTMLInputElement>('textbox', { name: /Title/ });
+  expect(title.value).toBe('');
+  fireEvent.change(description, edit);
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+  expect(screen.getByText('Title is required')).toBeTruthy();
+  expect(api.updateAgent).toHaveBeenCalledOnce();
+
+  fireEvent.change(title, { target: { value: 'New title' } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+  });
+  expect(api.updateAgent).toHaveBeenNthCalledWith(
+    2,
+    native.id,
+    expect.objectContaining({ title: 'New title', description: 'My description' }),
+  );
+});
+
 test.each([
   'Re-discover',
   'Delete agent',

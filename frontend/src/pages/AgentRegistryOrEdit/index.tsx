@@ -81,7 +81,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
       const result = await SERVICES.AGENT.getAgentDetail(id);
       if (requestId !== detailRequestRef.current) return;
       const data: AgentConfig = {
-        title: result.config?.title || result.name,
+        title: result.config?.title ?? result.name,
         description: result.config?.description ?? result.description,
         type: result.config?.type || '',
         path: result.path,

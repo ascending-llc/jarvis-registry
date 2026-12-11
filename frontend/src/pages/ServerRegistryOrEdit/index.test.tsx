@@ -346,14 +346,16 @@ test('editing only the title of a static OAuth server saves the discovered endpo
   );
 });
 
-async function reloadAfterStaticOAuthConflict() {
+async function reloadAfterStaticOAuthConflict(
+  edit: () => void = () => fireEvent.change(screen.getByDisplayValue(native.title), { target: { value: 'My title' } }),
+) {
   const server = { ...native, requiresOauth: true, oauth: storedStaticOAuth };
   api.getServerDetail.mockResolvedValueOnce(server).mockResolvedValueOnce({ ...server, title: 'Renamed elsewhere' });
   api.updateServer.mockRejectedValueOnce(concurrentError).mockResolvedValueOnce(server);
   getDiscover.mockResolvedValue({ metadata: discoveredMetadata });
   renderPage('?id=native');
   await screen.findByDisplayValue(discoveredMetadata.authorizationEndpoint);
-  fireEvent.change(screen.getByDisplayValue(native.title), { target: { value: 'My title' } });
+  edit();
   fireEvent.click(screen.getByRole('button', { name: 'Update' }));
 
   await screen.findByDisplayValue('Renamed elsewhere');
@@ -381,20 +383,42 @@ test('a title can be reapplied after a static OAuth conflict without resending a
 });
 
 test.each([
-  ['scope', storedStaticOAuth.scope, 'weather:write'],
-  ['server URL', native.url, 'https://other.example.com/mcp'],
-])('changing the %s after a static OAuth conflict requires a valid endpoint until reverted', async (_, original, changed) => {
+  ['scope', 'read write', 'weather:write'],
+  ['clientId', 'your-client-id-here', 'new-client'],
+  ['clientSecret', storedStaticOAuth.clientSecret, 'new-test-credential'],
+] as const)('reapplying %s after a static OAuth conflict sends only that OAuth field', async (field, placeholder, value) => {
+  const input = () => screen.getByPlaceholderText<HTMLInputElement>(placeholder);
+  const edit = () => fireEvent.change(input(), { target: { value } });
+  await reloadAfterStaticOAuthConflict(edit);
+
+  expect(api.updateServer.mock.calls[0][1].oauth[field]).toBe(value);
+  expect(input().value).toBe(field === 'clientSecret' ? '' : storedStaticOAuth[field]);
+  edit();
+  expect(api.updateServer).toHaveBeenCalledOnce();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  });
+  expect(api.updateServer).toHaveBeenCalledTimes(2);
+  const [id, payload] = api.updateServer.mock.calls[1];
+  expect(id).toBe(native.id);
+  expect(payload.oauth).toEqual({ [field]: value });
+  expect(payload).not.toHaveProperty('apiKey');
+  expect(payload).not.toHaveProperty('requiresOauth');
+});
+
+test('changing the server URL after a static OAuth conflict requires a valid endpoint until reverted', async () => {
   await reloadAfterStaticOAuthConflict();
   getDiscover.mockResolvedValue({ metadata: null });
+  const changed = 'https://other.example.com/mcp';
   await act(async () => {
-    fireEvent.change(screen.getByDisplayValue(original), { target: { value: changed } });
+    fireEvent.change(screen.getByDisplayValue(native.url), { target: { value: changed } });
   });
   fireEvent.click(screen.getByRole('button', { name: 'Update' }));
   expect(screen.getByText('Authorization URL is required')).toBeTruthy();
   expect(api.updateServer).toHaveBeenCalledOnce();
 
   await act(async () => {
-    fireEvent.change(screen.getByDisplayValue(changed), { target: { value: original } });
+    fireEvent.change(screen.getByDisplayValue(changed), { target: { value: native.url } });
   });
   fireEvent.change(screen.getByDisplayValue('Renamed elsewhere'), { target: { value: 'My title' } });
   await act(async () => {
