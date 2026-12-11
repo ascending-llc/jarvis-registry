@@ -13,7 +13,7 @@ This document describes the HTTP error responses returned by server, agent and O
 | `POST /api/v1/agents` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
 | `PATCH /api/v1/agents/{agent_id}` (when `url` changes) | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
 | `GET /api/v1/agents/.well-known/agent-cards` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
-| `POST /api/v1/agents/{agent_id}/sync-wellknown` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
+| `POST /api/v1/agents/{agent_id}/wellknown` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
 | `POST /api/v1/agents/{agent_id}/refresh` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
 
 For A2A agent routes, both the discovery base URL and every invocation URL advertised in the fetched agent card (`url` and `additionalInterfaces[].url`) are validated before the card is stored or returned.
