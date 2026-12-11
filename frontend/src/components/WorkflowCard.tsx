@@ -8,6 +8,7 @@ import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
 import type { WorkflowItem } from '@/services/workflow/type';
 import UTILS from '@/utils';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 
 export type { WorkflowItem as Workflow };
 
@@ -49,6 +50,11 @@ const WorkflowCard: React.FC<WorkflowCardProps> = ({ workflow, onEdit }) => {
       showToast(`Workflow ${enabled ? 'enabled' : 'disabled'} successfully!`, 'success');
       await refreshWorkflowData(true);
     } catch (error: any) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await refreshWorkflowData(true);
+        return;
+      }
       const errorMessage = error?.detail?.message || (typeof error?.detail === 'string' ? error.detail : '');
       showToast(errorMessage || 'Failed to toggle workflow', 'error');
     } finally {

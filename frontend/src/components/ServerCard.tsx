@@ -20,6 +20,7 @@ import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
 import { ServerConnection } from '@/services/mcp/type';
 import UTILS from '@/utils';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import ServerAuthorizationModal from './ServerAuthorizationModal';
 import ServerConfigModal from './ServerConfigModal';
 import ServerToolsModal from './ServerToolsModal';
@@ -114,6 +115,11 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
         showToast('Health status refreshed successfully', 'success');
       }
     } catch (error: any) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await refreshServerData();
+        return;
+      }
       if (isOAuthRequiredError(error)) {
         showToast?.(error.detail.message, 'info');
         onOpenAuthDialog();
@@ -124,7 +130,7 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
     } finally {
       setLoadingRefresh(false);
     }
-  }, [server.path, loadingRefresh, refreshServerData, showToast, handleServerUpdate]);
+  }, [server.id, loadingRefresh, refreshServerData, showToast, handleServerUpdate]);
 
   const handleToggleServer = async (id: string, enabled: boolean) => {
     try {
@@ -133,6 +139,11 @@ const ServerCard: React.FC<ServerCardProps> = ({ server }) => {
       handleServerUpdate(id, { enabled });
       showToast(`Server ${enabled ? 'enabled' : 'disabled'} successfully!`, 'success');
     } catch (error: any) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await refreshServerData();
+        return;
+      }
       if (isOAuthRequiredError(error)) {
         showToast(error.detail.message, 'info');
         onOpenAuthDialog();

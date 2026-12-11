@@ -10,6 +10,7 @@ import SERVICES from '@/services';
 import { confirmGithubAuthorizationRedirect } from '@/services/externalProvider/githubAuthorization';
 import { getSkillSyncJobAsFederation } from '@/services/externalProvider/sync';
 import type { FederationSyncJobStatus, SyncStatus } from '@/services/federation/type';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 
 export const GITHUB_SYNC_NEEDS_AUTHORIZATION_MESSAGE = 'GitHub authorization is required before syncing.';
@@ -23,8 +24,8 @@ interface UseExternalProviderSyncOptions {
   syncMessage?: string | null;
   /** The job to resume polling while the server reports pending/syncing. */
   serverJobId?: string | null;
-  /** Reload provider data after a job finishes or on a "Refresh Status" action. */
-  onSettled: () => void;
+  /** Reload provider data after a conflict, a terminal job or a "Refresh Status" action. */
+  onSettled: (reason?: 'conflict') => void;
   /** Opens an in-app prompt before redirecting a GitHub sync to OAuth. */
   onGithubAuthorizationRequired?: () => void;
 }
@@ -98,11 +99,13 @@ export const useExternalProviderSync = ({
     isGithub ? getSkillSyncJobAsFederation : undefined,
   );
 
-  // A different provider invalidates any sync request still in flight for the previous one.
+  // Leaving a provider invalidates any sync request still in flight for it.
   useEffect(() => {
-    requestGenerationRef.current += 1;
     requestPendingRef.current = false;
     setIsStarting(false);
+    return () => {
+      requestGenerationRef.current += 1;
+    };
   }, [providerId]);
 
   const serverSyncInProgress = _isSyncInProgress(serverStatus);
@@ -151,6 +154,11 @@ export const useExternalProviderSync = ({
         return true;
       } catch (error: unknown) {
         if (requestGeneration !== requestGenerationRef.current) return false;
+        if (isGithub && isConcurrentModificationError(error)) {
+          showToast?.(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+          onSettledRef.current('conflict');
+          return false;
+        }
         showToast?.(getErrorMessage(error, 'Failed to start sync'), 'error');
         return false;
       } finally {
