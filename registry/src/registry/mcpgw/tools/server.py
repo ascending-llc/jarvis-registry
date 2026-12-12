@@ -562,12 +562,18 @@ async def execute_server_operation[R: RenderedResult](
     except UrlElicitationRequiredException as exc:
         # 7a. Registry re-auth is a handled outcome; modern clients may pause for browser login.
         metrics_ctx.set_error_type("url_elicitation")
-        retry_target = "request" if entry_point == McpEntryPoint.NATIVE else "tool call"
-        template = (
-            f"Calling the '{exc.server_name}' MCP server requires the user to authorize (or re-authorize) it in a "
-            f"browser. Show the user this {{}} so they can open it and authorize, then retry the same {retry_target} "
-            "once they confirm they are done."
-        )
+        if entry_point == McpEntryPoint.NATIVE:
+            # A native error may reach a person directly (prompts are user-controlled): no model-directed wording.
+            llm_message = (
+                f"The '{exc.server_name}' MCP server needs to be authorized (or re-authorized). "
+                f"Authorize it in a browser, then retry the request: {exc.auth_url}"
+            )
+        else:
+            llm_message = (
+                f"Calling the '{exc.server_name}' MCP server requires the user to authorize (or re-authorize) it in "
+                f"a browser. Show the user this URL `{exc.auth_url}` so they can open it and authorize, then retry "
+                "the same tool call once they confirm they are done."
+            )
         human_message = (
             f"The tokens for the '{exc.server_name}' MCP server managed by Jarvis Registry have expired. "
             "Please follow the URL to perform re-authorization in a browser window and come back again."
@@ -575,7 +581,7 @@ async def execute_server_operation[R: RenderedResult](
         result = await _build_url_elicitation_result(
             ctx,
             exc.auth_url,
-            template,
+            llm_message,
             human_message,
             input_key=UrlElicitationInputKey.AUTHORIZATION,
         )
@@ -585,12 +591,17 @@ async def execute_server_operation[R: RenderedResult](
     except ConsentRequiredException as exc:
         # 7b. Registry consent uses its own input key so a retry can distinguish it from re-auth.
         metrics_ctx.set_error_type("consent_required")
-        retry_target = "request" if entry_point == McpEntryPoint.NATIVE else "tool call"
-        template = (
-            f"Calling the '{exc.server_name}' MCP server requires the user's explicit consent in a browser. "
-            f"Show the user this {{}} so they can open it and approve, then retry the same {retry_target} once they "
-            "confirm they are done."
-        )
+        if entry_point == McpEntryPoint.NATIVE:
+            llm_message = (
+                f"Calling the '{exc.server_name}' MCP server requires explicit consent. "
+                f"Approve it in a browser, then retry the request: {exc.auth_url}"
+            )
+        else:
+            llm_message = (
+                f"Calling the '{exc.server_name}' MCP server requires the user's explicit consent in a browser. "
+                f"Show the user this URL `{exc.auth_url}` so they can open it and approve, then retry the same tool "
+                "call once they confirm they are done."
+            )
         human_message = (
             "Jarvis Registry needs your explicit consent before this application can call the "
             f"'{exc.server_name}' MCP server on your behalf. Please follow the URL to review and approve."
@@ -598,7 +609,7 @@ async def execute_server_operation[R: RenderedResult](
         result = await _build_url_elicitation_result(
             ctx,
             exc.auth_url,
-            template,
+            llm_message,
             human_message,
             input_key=UrlElicitationInputKey.CONSENT,
             elicitation_id=exc.elicitation_id,

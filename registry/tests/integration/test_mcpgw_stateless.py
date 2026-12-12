@@ -585,6 +585,8 @@ def test_modern_no_url_capability_gets_fallback(auth_headers, _modern_gate_on):
     assert result.get("resultType") != "input_required"
     assert result["isError"] is True
     assert "/consent/server?nonce=" in result["content"][0]["text"]
+    # The tool path keeps its model-directed wording; only native requests use neutral text.
+    assert "Show the user this URL `" in result["content"][0]["text"]
 
 
 def test_modern_retry_accept_without_consent_returns_url_text(auth_headers, _modern_gate_on):
@@ -980,6 +982,11 @@ async def test_native_read_access_errors(
             with pytest.raises(MCPError) as caught:
                 await client.read_resource(f"jarvis://server/{SERVER_ID}/resource?uri=test%3A%2F%2Fdoc")
             assert caught.value.code == code
+            if gate in ("consent", "fallback"):
+                # Native errors may be shown to a person: neutral wording with a bare URL.
+                assert "Approve it in a browser, then retry the request: http" in caught.value.message
+                assert "Show the user" not in caught.value.message
+                assert "`" not in caught.value.message
             if gate == "fallback":
                 assert "/consent/server?nonce=" in caught.value.message
         assert downstream.count("resources/read") == 0
@@ -1074,11 +1081,10 @@ async def test_native_read_oauth_reauth_and_retry(
                 with pytest.raises(MCPError) as caught:
                     await client.session.read_resource(gateway_uri, allow_input_required=True)
                 assert caught.value.code == (-32042 if url_capable else -32603)
+                assert caught.value.message.endswith(f"Authorize it in a browser, then retry the request: {login_url}")
+                assert "Show the user" not in caught.value.message
                 if url_capable:
                     assert caught.value.data["elicitations"][0]["url"] == login_url
-                else:
-                    assert login_url in caught.value.message
-                    assert "retry the same request" in caught.value.message
             assert downstream.count("resources/read") == 0
 
             has_token = True
@@ -1227,6 +1233,7 @@ async def test_native_prompt_consent_retry_rewrites_link_and_reads_natively(
                     await client.session.get_prompt("github__code_review", {"pr": "42"}, allow_input_required=True)
                 assert caught.value.code == -32042
                 assert "/consent/server?nonce=" in caught.value.data["elicitations"][0]["url"]
+                assert "Approve it in a browser, then retry the request: http" in caught.value.message
             assert downstream.count("prompts/get") == 0
 
             # 3. Grant consent and retry: roles preserved, ResourceLink rewritten, _meta filtered+merged.

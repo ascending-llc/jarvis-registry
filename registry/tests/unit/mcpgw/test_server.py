@@ -499,7 +499,7 @@ def test_negotiated_protocol_version_mirrors_sdk_negotiation(requested, expected
 
 
 _ELICITATION_URL = "https://registry.example.com/consent/server?nonce=abc"
-_ELICITATION_TEMPLATE = "Show the user this {} so they can open it."
+_ELICITATION_MESSAGE = f"Show the user this URL `{_ELICITATION_URL}` so they can open it."
 _KEY = UrlElicitationInputKey.CONSENT
 
 
@@ -509,10 +509,10 @@ async def test_build_url_elicitation_result_message_matches_fallback_text():
 
     with pytest.raises(utils.UrlElicitationRequiredError) as exc_info:
         await utils._build_url_elicitation_result(
-            capable_ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
+            capable_ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY, elicitation_id="eid"
         )
     fallback = await utils._build_url_elicitation_result(
-        fallback_ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
+        fallback_ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY, elicitation_id="eid"
     )
 
     assert str(exc_info.value) == fallback.content[0].text
@@ -527,7 +527,7 @@ async def test_build_url_elicitation_result_logs_why_url_mode_was_not_used(caplo
     )
 
     with caplog.at_level("INFO", logger=utils.logger.name):
-        await utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY)
+        await utils._build_url_elicitation_result(ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY)
 
     message = caplog.records[-1].getMessage()
     assert "'codex-mcp-client'" in message
@@ -542,7 +542,7 @@ async def test_build_url_elicitation_result_logs_missing_client_params(caplog):
 
     with caplog.at_level("INFO", logger=utils.logger.name):
         result = await utils._build_url_elicitation_result(
-            ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
+            ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY, elicitation_id="eid"
         )
 
     assert result.is_error is True
@@ -555,7 +555,7 @@ async def test_build_url_elicitation_result_modern_first_round_returns_input_req
     ctx = _modern_ctx(url_capability=True)
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "please authorize", input_key=_KEY, elicitation_id="eid"
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "please authorize", input_key=_KEY, elicitation_id="eid"
     )
 
     assert isinstance(result, InputRequiredResult)
@@ -579,7 +579,7 @@ async def test_build_url_elicitation_result_modern_retry_declined_returns_text(a
     )
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY
     )
 
     assert isinstance(result, CallToolResult)
@@ -598,7 +598,7 @@ async def test_build_url_elicitation_result_modern_retry_accepted_returns_url_te
     )
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY
     )
 
     assert isinstance(result, CallToolResult)
@@ -617,7 +617,7 @@ async def test_build_url_elicitation_result_modern_retry_unknown_key_reprompts()
     )
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "please authorize", input_key=_KEY, elicitation_id="eid"
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "please authorize", input_key=_KEY, elicitation_id="eid"
     )
 
     assert isinstance(result, InputRequiredResult)
@@ -642,7 +642,7 @@ async def test_build_url_elicitation_result_modern_retry_prompts_for_next_check(
     )
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "please authorize", input_key=failing
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "please authorize", input_key=failing
     )
 
     assert isinstance(result, InputRequiredResult)
@@ -661,7 +661,7 @@ async def test_build_url_elicitation_result_modern_retry_same_check_returns_text
     )
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=key
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=key
     )
 
     assert isinstance(result, CallToolResult)
@@ -674,7 +674,7 @@ async def test_build_url_elicitation_result_legacy_capable_raises():
 
     with pytest.raises(utils.UrlElicitationRequiredError):
         await utils._build_url_elicitation_result(
-            ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
+            ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY, elicitation_id="eid"
         )
 
 
@@ -683,7 +683,7 @@ async def test_build_url_elicitation_result_incapable_returns_fallback(protocol_
     ctx = _make_ctx(protocol_version=protocol_version, client_capabilities=None, client_params=None)
 
     result = await utils._build_url_elicitation_result(
-        ctx, _ELICITATION_URL, _ELICITATION_TEMPLATE, "human", input_key=_KEY, elicitation_id="eid"
+        ctx, _ELICITATION_URL, _ELICITATION_MESSAGE, "human", input_key=_KEY, elicitation_id="eid"
     )
 
     assert isinstance(result, CallToolResult)

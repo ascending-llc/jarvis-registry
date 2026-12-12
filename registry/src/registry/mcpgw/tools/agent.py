@@ -272,10 +272,10 @@ async def execute_agent_impl(
         )
         auth_url = f"{settings.registry_client_url}/consent/agent?nonce={nonce}"
         agent_name = agent.config.title if agent.config else agent.card.name
-        template = (
+        llm_message = (
             f"Calling the '{agent_name}' A2A agent requires the user's explicit consent in a browser. "
-            "Show the user this {} so they can open it and approve, then retry the same request once they "
-            "confirm they are done."
+            f"Show the user this URL `{auth_url}` so they can open it and approve, then retry the same request once "
+            "they confirm they are done."
         )
         human_message = (
             f"Jarvis Registry needs your explicit consent before this application can call the '{agent_name}' "
@@ -284,7 +284,7 @@ async def execute_agent_impl(
         return await _build_url_elicitation_result(
             ctx,
             auth_url,
-            template,
+            llm_message,
             human_message,
             input_key=UrlElicitationInputKey.CONSENT,
             elicitation_id=elicitation_id,

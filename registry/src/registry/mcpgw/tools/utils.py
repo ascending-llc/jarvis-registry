@@ -175,7 +175,7 @@ def _declined_authorization_result() -> CallToolResult:
 async def _build_url_elicitation_result(
     ctx: Context[McpAppContext],
     auth_url: str,
-    llm_template: str,
+    llm_message: str,
     human_message: str,
     *,
     input_key: UrlElicitationInputKey,
@@ -189,6 +189,10 @@ async def _build_url_elicitation_result(
     client's answer is never trusted and no ``request_state`` is sealed. Unsupported clients get a
     plain-text ``CallToolResult`` fallback.
 
+    ``llm_message`` is the complete text, URL included, used as the ``-32042`` error message and as the
+    fallback text; ``human_message`` is the elicitation's own message, shown next to the URL by clients that
+    support URL elicitation.
+
     ``input_key`` names the failing check. A modern retry suppresses the prompt only when it answers that
     same key, so a chain of different checks (consent, then downstream OAuth) prompts once per check, while
     a check that still fails after its own prompt returns text. The SDK client sends only the latest round's
@@ -196,7 +200,6 @@ async def _build_url_elicitation_result(
     """
     if elicitation_id is None:
         elicitation_id = parse_elicitation_id(auth_url)
-    llm_message = llm_template.format(f"URL `{auth_url}`")
     modern = ctx.protocol_version in MODERN_PROTOCOL_VERSIONS
 
     # 1. Modern retry of the same check: the client answered this check's InputRequiredResult and the check
