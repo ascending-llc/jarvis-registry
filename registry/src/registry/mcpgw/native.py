@@ -137,7 +137,7 @@ async def _get_prompt(
     try:
         prompt_map = await load_prompt_name_map(context, user_context)
     except (RuntimeError, PyMongoError) as exc:
-        logger.error("prompts/get: failed to load prompt catalog: %s", type(exc).__name__)
+        logger.exception("prompts/get: failed to load prompt catalog for user_id=%s", user_context["user_id"])
         raise MCPError(code=INTERNAL_ERROR, message=_SERVICE_UNAVAILABLE_MESSAGE) from exc
 
     entry = prompt_map.get(params.name)

@@ -230,6 +230,11 @@ async def test_get_prompt_backend_error_returns_internal_error_without_logging_a
     assert caught.value.code == -32603
     assert "temporarily unavailable" in caught.value.message
     assert all(secret_arg not in record.getMessage() for record in caplog.records)
+    assert secret_arg not in caplog.text
+    failure_logs = [r for r in caplog.records if "failed to load prompt catalog" in r.getMessage()]
+    assert len(failure_logs) == 1
+    assert failure_logs[0].exc_info is not None
+    assert failure_logs[0].exc_info[1] is exc
 
 
 async def test_get_prompt_unknown_name_returns_invalid_params_without_pipeline(
