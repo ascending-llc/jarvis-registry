@@ -2110,3 +2110,140 @@ class TestRetrieveFromServerCapture:
 
         assert result["status"] == "failed"
         assert server.errorMessage == f"Authentication error: User ID required for OAuth server {server.serverName}"
+
+
+class TestListPromptCatalog:
+    async def test_empty_or_invalid_server_ids_skips_database(self) -> None:
+        service = ServerServiceV1(Mock(), Mock(), Mock(), Mock())
+        with patch.object(ExtendedMCPServer, "find") as find:
+            assert await service.list_prompt_catalog([]) == []
+            assert await service.list_prompt_catalog(["not-an-object-id"]) == []
+        find.assert_not_called()
+
+    async def test_filters_projects_and_keeps_only_network_transports(self) -> None:
+        from registry.services.server_service import _PromptCatalogProjection
+
+        service = ServerServiceV1(Mock(), Mock(), Mock(), Mock())
+        id_missing = PydanticObjectId()
+        id_empty = PydanticObjectId()
+        id_http = PydanticObjectId()
+        id_sse = PydanticObjectId()
+        id_stdio = PydanticObjectId()
+        id_unknown = PydanticObjectId()
+
+        projected_docs = [
+            _PromptCatalogProjection(
+                _id=id_missing,
+                serverName="Missing Type",
+                normalizedServerName="missing",
+                config={"prompts": [{"name": "p1"}]},
+            ),
+            _PromptCatalogProjection(
+                _id=id_empty,
+                serverName="Empty Type",
+                normalizedServerName="empty",
+                config={"type": "", "prompts": [{"name": "p2"}]},
+            ),
+            _PromptCatalogProjection(
+                _id=id_http,
+                serverName="Http Alias",
+                normalizedServerName="http-alias",
+                config={"type": "http", "prompts": [{"name": "p3"}]},
+            ),
+            _PromptCatalogProjection(
+                _id=id_sse,
+                serverName="SSE Server",
+                normalizedServerName="sse-srv",
+                config={"type": "sse", "prompts": [{"name": "p4"}]},
+            ),
+            _PromptCatalogProjection(
+                _id=id_stdio,
+                serverName="Stdio Server",
+                normalizedServerName="stdio-srv",
+                config={"type": "stdio", "prompts": [{"name": "p5"}]},
+            ),
+            _PromptCatalogProjection(
+                _id=id_unknown,
+                serverName="Unknown Server",
+                normalizedServerName="unknown-srv",
+                config={"type": "websocket", "prompts": [{"name": "p6"}]},
+            ),
+        ]
+
+        query_mock = Mock()
+        projection_query = Mock()
+        projection_query.to_list = AsyncMock(return_value=projected_docs)
+        query_mock.project.return_value = projection_query
+
+        requested = [str(id_missing), str(id_empty), str(id_http), str(id_sse), str(id_stdio), str(id_unknown)]
+        with patch.object(ExtendedMCPServer, "find", return_value=query_mock) as find:
+            result = await service.list_prompt_catalog(requested)
+
+        find.assert_called_once_with(
+            {
+                "_id": {"$in": [id_missing, id_empty, id_http, id_sse, id_stdio, id_unknown]},
+                "config.enabled": True,
+                "config.prompts.0": {"$exists": True},
+            }
+        )
+        query_mock.project.assert_called_once_with(_PromptCatalogProjection)
+        assert _PromptCatalogProjection.Settings.projection == {
+            "_id": 1,
+            "serverName": 1,
+            "normalizedServerName": 1,
+            "config.type": 1,
+            "config.prompts": 1,
+        }
+        assert [item.server_id for item in result] == [str(id_missing), str(id_empty), str(id_http), str(id_sse)]
+        assert [item.normalized_server_name for item in result] == ["missing", "empty", "http-alias", "sse-srv"]
+
+    async def test_skips_documents_without_valid_server_names(self, caplog: pytest.LogCaptureFixture) -> None:
+        from registry.services.server_service import _PromptCatalogProjection
+
+        service = ServerServiceV1(Mock(), Mock(), Mock(), Mock())
+        id_valid = PydanticObjectId()
+        id_no_normalized = PydanticObjectId()
+        id_no_name = PydanticObjectId()
+        id_non_str = PydanticObjectId()
+        projected_docs = [
+            _PromptCatalogProjection(
+                _id=id_no_normalized, serverName="No Normalized", config={"prompts": [{"name": "p"}]}
+            ),
+            _PromptCatalogProjection(
+                _id=id_no_name, normalizedServerName="no-name", config={"prompts": [{"name": "p"}]}
+            ),
+            _PromptCatalogProjection(
+                _id=id_non_str, serverName="Bad", normalizedServerName=123, config={"prompts": [{"name": "p"}]}
+            ),
+            _PromptCatalogProjection(
+                _id=id_valid, serverName="Valid", normalizedServerName="valid", config={"prompts": [{"name": "p"}]}
+            ),
+        ]
+        query_mock = Mock()
+        projection_query = Mock()
+        projection_query.to_list = AsyncMock(return_value=projected_docs)
+        query_mock.project.return_value = projection_query
+
+        requested = [str(id_no_normalized), str(id_no_name), str(id_non_str), str(id_valid)]
+        with patch.object(ExtendedMCPServer, "find", return_value=query_mock), caplog.at_level("WARNING"):
+            result = await service.list_prompt_catalog(requested)
+
+        assert [item.server_id for item in result] == [str(id_valid)]
+        skipped = [r.getMessage() for r in caplog.records if "Skipping server in prompt catalog" in r.getMessage()]
+        assert len(skipped) == 3
+        assert all(any(str(sid) in msg for msg in skipped) for sid in (id_no_normalized, id_no_name, id_non_str))
+
+    async def test_database_errors_propagate(self) -> None:
+        from pymongo.errors import PyMongoError
+
+        service = ServerServiceV1(Mock(), Mock(), Mock(), Mock())
+        query_mock = Mock()
+        projection_query = Mock()
+        projection_query.to_list = AsyncMock(side_effect=PyMongoError("db down"))
+        query_mock.project.return_value = projection_query
+
+        with (
+            patch.object(ExtendedMCPServer, "find", return_value=query_mock),
+            pytest.raises(PyMongoError, match="db down"),
+        ):
+            await service.list_prompt_catalog([str(PydanticObjectId())])

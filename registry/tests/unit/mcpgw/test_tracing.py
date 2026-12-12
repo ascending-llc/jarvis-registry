@@ -18,10 +18,12 @@ from mcp.types import (
     ElicitRequest,
     ElicitRequestURLParams,
     EmbeddedResource,
+    GetPromptResult,
     Icon,
     ImageContent,
     Implementation,
     InputRequiredResult,
+    PromptMessage,
     ReadResourceResult,
     ResourceLink,
     TextContent,
@@ -277,8 +279,10 @@ def test_trace_projection_covers_current_protocol_models() -> None:
         FilePart: {"metadata"},
         FileWithBytes: {"bytes"},
         FileWithUri: set(),
+        GetPromptResult: {"meta", "result_type"},
         ImageContent: {"data", "meta"},
         InputRequiredResult: {"meta", "input_requests", "request_state"},
+        PromptMessage: set(),
         ReadResourceResult: {"ttl_ms", "cache_scope", "meta", "result_type"},
         ResourceLink: {"icons", "meta"},
         TextContent: {"meta"},
@@ -826,3 +830,46 @@ async def test_native_resource_trace_records_projected_contents() -> None:
     span.set_attribute.assert_any_call("registry.operation.outcome", "success")
     output = dict(c.args for c in span.set_attribute.call_args_list)["langfuse.observation.output"]
     assert json.loads(output)["contents"] == [{"uri": "test://doc", "text": "example"}, {"uri": "test://binary"}]
+
+
+async def test_native_prompt_trace_records_projected_messages() -> None:
+    from registry.constants import McpEntryPoint
+    from registry.core.mcp_downstream import PromptGet
+
+    result = GetPromptResult(
+        description="Greeting prompt",
+        messages=[
+            PromptMessage(role="user", content=TextContent(type="text", text="Hello Ada")),
+            PromptMessage(role="assistant", content=TextContent(type="text", text="Hi!")),
+        ],
+    )
+
+    @trace_server_operation
+    async def execute(ctx, operation, server_id, *, entry_point):
+        return result
+
+    span = MagicMock()
+    with patch("registry.mcpgw.tracing._TRACER") as tracer:
+        tracer.start_as_current_span.return_value = nullcontext(span)
+        assert (
+            await execute(
+                _make_ctx(),
+                PromptGet("greet", {"name": "Ada"}),
+                "server",
+                entry_point=McpEntryPoint.NATIVE,
+            )
+            is result
+        )
+    call = tracer.start_as_current_span.call_args
+    assert call.args == ("mcp.prompt.get",)
+    assert call.kwargs["attributes"]["registry.mcp.entry_point"] == "native"
+    span.set_attribute.assert_any_call("registry.operation.success", True)
+    span.set_attribute.assert_any_call("registry.operation.outcome", "success")
+    output = dict(c.args for c in span.set_attribute.call_args_list)["langfuse.observation.output"]
+    assert json.loads(output) == {
+        "description": "Greeting prompt",
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": "Hello Ada"}},
+            {"role": "assistant", "content": {"type": "text", "text": "Hi!"}},
+        ],
+    }

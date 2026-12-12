@@ -56,6 +56,16 @@ Resource links in tool and prompt results use `jarvis://server/{server_id}/resou
 Pass the whole link unchanged to the client's native `resources/read` on the Jarvis connection,
 or call `read_resource(server_id=server_id, resource_uri=link.uri)` with the ID named in the link.
 
+### Native MCP prompts
+
+Downstream prompts are also exposed through native MCP `prompts/list` and `prompts/get` under names of the form
+`{server}__{prompt}`. In Claude Code, each listed prompt appears as a `/mcp__<jarvis-server>__{server}__{prompt}`
+slash command.
+
+- The prompt list is loaded from stored server catalogs and refreshes when the client reconnects.
+- Clients that do not surface native MCP prompts (such as Codex, Claude Desktop, and the VS Code extension)
+  continue to use `discover_servers` (`type_list=["prompt"]`) and the `get_prompt` tool.
+
 For an ambiguous request such as “Do something with Slack,” inspect discovery results and ask which operation the user intends before executing one.
 
 ## Delegate a task or combine retrieval with delegation
