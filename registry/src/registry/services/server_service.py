@@ -89,8 +89,9 @@ class _PromptCatalogProjection(BaseModel):
     """Beanie projection loading only the fields needed to list prompts (omitting toolFunctions)."""
 
     id: PydanticObjectId = Field(alias="_id")
-    serverName: str
-    normalizedServerName: str
+    # Loose types so one malformed document is skipped by list_prompt_catalog rather than failing the whole query.
+    serverName: Any = None
+    normalizedServerName: Any = None
     config: dict[str, Any] = Field(default_factory=dict)
 
     class Settings:
@@ -101,6 +102,10 @@ class _PromptCatalogProjection(BaseModel):
             "config.type": 1,
             "config.prompts": 1,
         }
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 def _extract_config_field(server: ExtendedMCPServer, field: str, default: Any = None) -> Any:
@@ -489,6 +494,12 @@ class ServerServiceV1:
 
         catalog: list[PromptCatalogServer] = []
         for doc in docs:
+            if not _is_nonempty_str(doc.serverName) or not _is_nonempty_str(doc.normalizedServerName):
+                logger.warning(
+                    "Skipping server in prompt catalog: missing serverName or normalizedServerName (server_id=%s)",
+                    doc.id,
+                )
+                continue
             if network_transport(doc.config) is None:
                 continue
             prompts = doc.config.get("prompts")

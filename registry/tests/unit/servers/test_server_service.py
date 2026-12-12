@@ -2197,6 +2197,42 @@ class TestListPromptCatalog:
         assert [item.server_id for item in result] == [str(id_missing), str(id_empty), str(id_http), str(id_sse)]
         assert [item.normalized_server_name for item in result] == ["missing", "empty", "http-alias", "sse-srv"]
 
+    async def test_skips_documents_without_valid_server_names(self, caplog: pytest.LogCaptureFixture) -> None:
+        from registry.services.server_service import _PromptCatalogProjection
+
+        service = ServerServiceV1(Mock(), Mock(), Mock(), Mock())
+        id_valid = PydanticObjectId()
+        id_no_normalized = PydanticObjectId()
+        id_no_name = PydanticObjectId()
+        id_non_str = PydanticObjectId()
+        projected_docs = [
+            _PromptCatalogProjection(
+                _id=id_no_normalized, serverName="No Normalized", config={"prompts": [{"name": "p"}]}
+            ),
+            _PromptCatalogProjection(
+                _id=id_no_name, normalizedServerName="no-name", config={"prompts": [{"name": "p"}]}
+            ),
+            _PromptCatalogProjection(
+                _id=id_non_str, serverName="Bad", normalizedServerName=123, config={"prompts": [{"name": "p"}]}
+            ),
+            _PromptCatalogProjection(
+                _id=id_valid, serverName="Valid", normalizedServerName="valid", config={"prompts": [{"name": "p"}]}
+            ),
+        ]
+        query_mock = Mock()
+        projection_query = Mock()
+        projection_query.to_list = AsyncMock(return_value=projected_docs)
+        query_mock.project.return_value = projection_query
+
+        requested = [str(id_no_normalized), str(id_no_name), str(id_non_str), str(id_valid)]
+        with patch.object(ExtendedMCPServer, "find", return_value=query_mock), caplog.at_level("WARNING"):
+            result = await service.list_prompt_catalog(requested)
+
+        assert [item.server_id for item in result] == [str(id_valid)]
+        skipped = [r.getMessage() for r in caplog.records if "Skipping server in prompt catalog" in r.getMessage()]
+        assert len(skipped) == 3
+        assert all(any(str(sid) in msg for msg in skipped) for sid in (id_no_normalized, id_no_name, id_non_str))
+
     async def test_database_errors_propagate(self) -> None:
         from pymongo.errors import PyMongoError
 
