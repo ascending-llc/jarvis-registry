@@ -16,6 +16,7 @@ from registry_pkgs.core.exceptions import McpGatewayException
 
 from ..core.config import settings
 from .core.types import McpAppContext
+from .native import register_native_handlers
 from .tools import agent, search, server
 
 if TYPE_CHECKING:
@@ -105,6 +106,7 @@ def create_gateway_mcp_app(*, container_provider: Callable[[], RegistryContainer
     """Create the MCPServer app and register its tools."""
     mcp = create_mcp_app(container_provider=container_provider)
     register_tools(mcp)
+    register_native_handlers(mcp)
     return mcp
 
 

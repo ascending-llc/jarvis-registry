@@ -13,10 +13,13 @@ from mcp.types import (
     ElicitationCapability,
     ElicitRequestURLParams,
     ElicitResult,
+    EmbeddedResource,
     Implementation,
     InitializeRequestParams,
     InputRequiredResult,
+    ResourceLink,
     TextContent,
+    TextResourceContents,
     UrlElicitationCapability,
 )
 from opentelemetry import trace
@@ -27,6 +30,7 @@ from registry.core.config import settings
 from registry.core.mcp_config import MCPTransport
 from registry.core.mcp_downstream import DownstreamOperation, PromptGet, ResourceRead, ToolCall
 from registry.mcpgw.core.client_info_store import ClientInfoStore
+from registry.mcpgw.core.gateway_uri import build_gateway_resource_uri
 from registry.mcpgw.tools import server, utils
 from registry.mcpgw.tools.server import execute_tool_impl
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
@@ -1925,7 +1929,14 @@ def test_prompt_renderer_without_description_preserves_multimedia(kind: str) -> 
             type="text",
             text=f"Prompt '{name}' from {srv.serverName}: {int(block is not None)} messages.\n{server._PROMPT_ROLE_CONVENTION}",
         )
-        expected = [header] if block is None else [header, TextContent(type="text", text="[message 1: user]"), block]
+        expected_block = (
+            block.model_copy(update={"uri": build_gateway_resource_uri(str(srv.id), block.uri)})
+            if isinstance(block, ResourceLink)
+            else block
+        )
+        expected = (
+            [header] if block is None else [header, TextContent(type="text", text="[message 1: user]"), expected_block]
+        )
         result = server._render_prompt_result(native, srv, prompt_name=name)
         assert result == CallToolResult(content=expected, _meta=get_meta_field(True, str(srv.id), srv.path))
         assert result.structured_content is None
@@ -1992,16 +2003,52 @@ def test_renderers_drop_reserved_downstream_meta(kind: str) -> None:
     ],
     ids=["mixed", "only-reserved", "none"],
 )
-async def test_execute_tool_drops_reserved_downstream_meta(monkeypatch, meta, expected) -> None:
+@pytest.mark.parametrize("has_link", [False, True])
+async def test_execute_tool_drops_reserved_downstream_meta(monkeypatch, meta, expected, has_link) -> None:
     server_id = str(PydanticObjectId())
     ctx = _make_ctx(accessible_server_ids=[server_id])
     ctx.request_context.lifespan_context.server_service.get_server_by_id.return_value = _make_server(server_id)
     ctx.request_context.lifespan_context.consent_store.has_server_consent.return_value = True
     monkeypatch.setattr(server, "build_authenticated_headers", AsyncMock(return_value={}))
-    downstream = CallToolResult(content=[TextContent(type="text", text="ok")], _meta=meta)
+    blocks = [
+        TextContent(type="text", text="ok"),
+        EmbeddedResource(type="resource", resource=TextResourceContents(uri="demo://embedded", text="body")),
+    ]
+    if has_link:
+        blocks.append(ResourceLink(type="resource_link", name="doc", uri="demo://file/0002?x=1#y"))
+    downstream = CallToolResult(content=blocks, _meta=meta, structured_content={"uri": "demo://file"}, is_error=True)
     monkeypatch.setattr(server, "call_downstream", AsyncMock(return_value=downstream))
 
     result = await execute_tool_impl(ctx, "tavily_search", {}, server_id)
 
-    assert result.content == downstream.content
+    expected_blocks = blocks.copy()
+    if has_link:
+        expected_blocks[-1] = blocks[-1].model_copy(
+            update={"uri": build_gateway_resource_uri(server_id, blocks[-1].uri)}
+        )
+    assert result.content == expected_blocks
+    assert result.structured_content == downstream.structured_content
+    assert result.is_error
     assert result.meta == expected
+
+
+@pytest.mark.parametrize("kind", ["wrapped", "plain", "malformed", "mismatch"])
+async def test_read_resource_routes_gateway_uri(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    server_id = str(PydanticObjectId())
+    embedded_id = str(PydanticObjectId()) if kind == "mismatch" else server_id
+    uri = build_gateway_resource_uri(embedded_id, "test://doc")
+    if kind == "plain":
+        uri = "test://doc"
+    elif kind == "malformed":
+        uri += "#"
+    pipeline = AsyncMock()
+    monkeypatch.setattr(server, "execute_server_operation", pipeline)
+    metrics = server.ResourceAccessMetricsContext()
+    monkeypatch.setattr(server, "ResourceAccessMetricsContext", lambda: metrics)
+    result = await server.read_resource_impl(_make_ctx(), server_id, uri)
+    if kind == "mismatch":
+        assert result.is_error and all(value in result.content[0].text for value in [server_id, embedded_id])
+        assert metrics.error_type == "server_id_mismatch"
+        pipeline.assert_not_awaited()
+    else:
+        assert pipeline.await_args.args[1:] == (ResourceRead(uri if kind == "malformed" else "test://doc"), server_id)

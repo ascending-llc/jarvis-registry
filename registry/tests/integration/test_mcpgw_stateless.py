@@ -912,3 +912,176 @@ async def test_resource_and_prompt_public_tools_reach_sdk_downstream(
         else:
             assert all(m["uri"] == arguments["resource_uri"] for m in sent)
         container.server_service.get_server_by_id.assert_awaited_with(SERVER_ID)
+
+
+@pytest.mark.parametrize("modern", [False, True])
+async def test_returned_link_native_read_and_consent_retry(
+    modern: bool,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.types import ResourceLink
+
+    from registry.mcpgw.tools.types import get_meta_field
+
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", modern)
+    uri = "test://doc/42"
+    link = ResourceLink(type="resource_link", uri=uri, name="doc")
+    outgoing = []
+    async with sdk_endpoint(result=CallToolResult(content=[link])) as downstream:
+        container = _container_stub(FakeServer(), has_consent=True, downstream_transport=downstream)
+
+        async def consent(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
+            assert downstream.count("resources/read") == 0
+            container.consent_store.has_server_consent.return_value = True
+            return ElicitResult(action="accept")
+
+        async with _sdk_client(container, auth_headers, callback=consent, mode="auto", outgoing=outgoing) as client:
+            assert client.protocol_version == (_MODERN_VERSION if modern else "2025-11-25")
+            tool = await client.call_tool(
+                "execute_tool", {"server_id": SERVER_ID, "tool_name": "search", "arguments": {}}
+            )
+            returned = tool.content[0]
+            assert isinstance(returned, ResourceLink)
+            assert returned.uri == f"jarvis://server/{SERVER_ID}/resource?uri=test%3A%2F%2Fdoc%2F42"
+            container.consent_store.has_server_consent.return_value = not modern
+            read = await client.read_resource(returned.uri)
+            assert [(item.uri, item.text) for item in read.contents] == [(uri, "42")]
+            assert get_meta_field(True, SERVER_ID, "/github").items() <= read.meta.items()
+            requests = [req["params"] for req in outgoing if req["method"] == "resources/read"]
+            assert len(requests) == (2 if modern else 1)
+            if modern:
+                assert requests[1]["inputResponses"][UrlElicitationInputKey.CONSENT]["action"] == "accept"
+        assert [r["params"]["uri"] for r in downstream.messages if r["method"] == "resources/read"] == [uri]
+
+
+@pytest.mark.parametrize(
+    "gate,code", [("stale", -32602), ("denied", -32602), ("consent", -32042), ("fallback", -32603)]
+)
+async def test_native_read_access_errors(
+    gate: str, code: int, auth_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp.shared.exceptions import MCPError
+
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", False)
+    async with sdk_endpoint() as downstream:
+        container = _container_stub(FakeServer(), has_consent=False, downstream_transport=downstream)
+        if gate == "stale":
+            container.server_service.get_server_by_id.return_value = None
+        elif gate == "denied":
+            container.acl_service.get_accessible_resource_ids.return_value = set()
+
+        async def consent(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
+            return ElicitResult(action="accept")
+
+        async with _sdk_client(
+            container, auth_headers, mode="auto", callback=consent if gate == "consent" else None
+        ) as client:
+            with pytest.raises(MCPError) as caught:
+                await client.read_resource(f"jarvis://server/{SERVER_ID}/resource?uri=test%3A%2F%2Fdoc")
+            assert caught.value.code == code
+            if gate == "fallback":
+                assert "/consent/server?nonce=" in caught.value.message
+        assert downstream.count("resources/read") == 0
+
+
+@pytest.mark.parametrize("scenario", ["protocol_error", "legacy_input", "modern_input"])
+async def test_native_read_downstream_protocol_outcomes(
+    scenario: str, auth_headers: dict[str, str], _modern_gate_on: None
+) -> None:
+    from mcp.server.context import ServerRequestContext
+    from mcp.server.mcpserver import MCPServer
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import InputRequiredResult, ReadResourceRequestParams
+
+    server = MCPServer("resource-provider")
+
+    async def read(ctx: ServerRequestContext, params: ReadResourceRequestParams) -> InputRequiredResult:
+        if scenario == "protocol_error":
+            raise MCPError(-32081, "Document is archived", {"revision": 2})
+        if scenario == "legacy_input":
+            raise MCPError(-32042, "Authorization required")
+        return InputRequiredResult(request_state="pending")
+
+    server._lowlevel_server.add_request_handler("resources/read", ReadResourceRequestParams, read)
+    async with sdk_endpoint(server_override=server) as downstream:
+        container = _container_stub(FakeServer(), has_consent=True, downstream_transport=downstream)
+        async with _sdk_client(container, auth_headers) as client:
+            with pytest.raises(MCPError) as caught:
+                await client.read_resource(f"jarvis://server/{SERVER_ID}/resource?uri=test%3A%2F%2Fdoc")
+            if scenario == "protocol_error":
+                assert (caught.value.code, caught.value.message, caught.value.data) == (
+                    -32081,
+                    "Document is archived",
+                    {"revision": 2},
+                )
+            else:
+                assert caught.value.code == -32603
+                assert "interactive input" in caught.value.message
+        assert downstream.count("resources/read") == 1
+
+
+@pytest.mark.parametrize("modern", [False, True])
+@pytest.mark.parametrize("url_capable", [True, False])
+async def test_native_read_oauth_reauth_and_retry(
+    modern: bool,
+    url_capable: bool,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import urlencode
+
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import InputRequiredResult
+
+    from registry.utils.mcp_headers import build_authenticated_headers
+    from registry_pkgs.oauth.flow_state_manager import FlowStateManager
+
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", modern)
+    monkeypatch.setattr(server_tools, "build_authenticated_headers", build_authenticated_headers)
+    state = FlowStateManager.encode_state(flow_id="test-flow", state_metadata={"client_name": "test"})
+    login_url = f"https://login.example/authorize?{urlencode({'state': state})}"
+    has_token = False
+
+    async def tokens(**kwargs: Any) -> tuple[str | None, str | None, None]:
+        return ("test-token", None, None) if has_token else (None, login_url, None)
+
+    async def callback(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
+        pytest.fail("Expected wire-level response before retry")
+
+    async with sdk_endpoint() as downstream:
+        container = _container_stub(FakeServer(), has_consent=True, downstream_transport=downstream)
+        target = _server_doc()
+        target.mcp_auth_mode = server_tools.McpAuthMode.OAUTH
+        target.config["requiresOAuth"] = True
+        container.server_service.get_server_by_id.return_value = target
+        container.oauth_service.get_valid_access_token = AsyncMock(side_effect=tokens)
+        gateway_uri = f"jarvis://server/{SERVER_ID}/resource?uri=test%3A%2F%2Fdoc%2F42"
+
+        async with _sdk_client(
+            container, auth_headers, callback=callback if url_capable else None, mode="auto"
+        ) as client:
+            retry: dict[str, Any] = {}
+            if modern and url_capable:
+                paused = await client.session.read_resource(gateway_uri, allow_input_required=True)
+                assert isinstance(paused, InputRequiredResult)
+                assert login_url == paused.input_requests[UrlElicitationInputKey.AUTHORIZATION].params.url
+                retry = {
+                    "input_responses": {UrlElicitationInputKey.AUTHORIZATION: ElicitResult(action="accept")},
+                    "request_state": paused.request_state,
+                }
+            else:
+                with pytest.raises(MCPError) as caught:
+                    await client.session.read_resource(gateway_uri, allow_input_required=True)
+                assert caught.value.code == (-32042 if url_capable else -32603)
+                if url_capable:
+                    assert caught.value.data["elicitations"][0]["url"] == login_url
+                else:
+                    assert login_url in caught.value.message
+                    assert "retry the same request" in caught.value.message
+            assert downstream.count("resources/read") == 0
+
+            has_token = True
+            read = await client.session.read_resource(gateway_uri, **retry)
+            assert [(item.uri, item.text) for item in read.contents] == [("test://doc/42", "42")]
+        assert downstream.count("resources/read") == 1

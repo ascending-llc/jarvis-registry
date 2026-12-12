@@ -19,6 +19,7 @@ from mcp.types import (
     EmbeddedResource,
     ImageContent,
     InputRequiredResult,
+    ReadResourceResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
@@ -29,7 +30,7 @@ from pydantic import AnyUrl, BaseModel
 
 from registry_pkgs.telemetry.span_attributes import TRACE_APP, clean_span_attributes, set_span_attributes
 
-from ..constants import ExecutionOutcome
+from ..constants import ExecutionOutcome, McpEntryPoint
 from ..core.mcp_downstream import DownstreamOperation, PromptGet, ResourceRead, ToolCall
 from .core.types import McpAppContext
 from .tools.utils import get_client_params
@@ -65,6 +66,7 @@ _TRACE_MODEL_FIELDS: dict[type[BaseModel], tuple[str, ...]] = {
     FileWithUri: ("name", "mime_type", "uri"),
     ImageContent: ("type", "mime_type", "annotations"),
     InputRequiredResult: ("result_type",),
+    ReadResourceResult: ("contents",),
     ResourceLink: ("type", "name", "title", "uri", "description", "mime_type", "size", "annotations"),
     TextContent: ("type", "text", "annotations"),
     TextPart: ("kind", "text"),
@@ -238,13 +240,13 @@ def _set_serialized_attribute(
             logger.warning("Failed to record trace attribute error event for %s", key, exc_info=True)
 
 
-def _record_result(span: Span, result: CallToolResult | InputRequiredResult) -> ExecutionOutcome:
+def _record_result(span: Span, result: CallToolResult | ReadResourceResult | InputRequiredResult) -> ExecutionOutcome:
     _set_serialized_attribute(span, "langfuse.observation.output", result)
     # A URL elicitation delivered as an input_required tool result is neither a success nor an error: the
     # call is paused awaiting the client's retry. Record it as not successful without an ERROR span status.
     if isinstance(result, InputRequiredResult):
         return ExecutionOutcome.INPUT_REQUIRED
-    success = result.is_error is not True
+    success = isinstance(result, ReadResourceResult) or result.is_error is not True
     if success:
         return ExecutionOutcome.SUCCESS
     try:
@@ -314,19 +316,18 @@ def _build_server_trace_input(operation: DownstreamOperation, server_id: str) ->
     return {"server_id": server_id, "prompt_name": operation.name, "arguments": operation.arguments}
 
 
-def trace_server_operation[**P](
+def trace_server_operation[R: CallToolResult | ReadResourceResult | InputRequiredResult, **P](
     func: Callable[
         Concatenate[Context[McpAppContext], DownstreamOperation, str, P],
-        Awaitable[CallToolResult | InputRequiredResult],
+        Awaitable[R],
     ],
 ) -> Callable[
     Concatenate[Context[McpAppContext], DownstreamOperation, str, P],
-    Awaitable[CallToolResult | InputRequiredResult],
+    Awaitable[R],
 ]:
     """Trace the shared pipeline without changing its arguments, return values or exceptions.
 
-    Rendering happens inside the decorated function, so _record_result sees only gateway
-    CallToolResult / InputRequiredResult objects, never native resource or prompt results.
+    Rendering happens inside the span for both tool and native results.
     """
 
     @wraps(func)
@@ -336,7 +337,7 @@ def trace_server_operation[**P](
         server_id: str,
         *args: P.args,
         **kwargs: P.kwargs,
-    ) -> CallToolResult | InputRequiredResult:
+    ) -> R:
         # 1. Select stable span settings from the operation type, preserving the tool contract.
         span_name, trace_name, operation_type = _SERVER_OPERATIONS[type(operation)]
         attributes = {
@@ -348,6 +349,7 @@ def trace_server_operation[**P](
                 operation_type=operation_type,
             ),
             "mcp.server.id": server_id,
+            "registry.mcp.entry_point": kwargs.get("entry_point", McpEntryPoint.TOOL),
         }
         # 2. Add operation identifiers; keep resource URIs and prompt arguments in serialized input.
         if isinstance(operation, ToolCall):
