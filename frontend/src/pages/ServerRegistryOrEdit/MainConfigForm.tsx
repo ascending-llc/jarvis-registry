@@ -1,18 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { HiBolt, HiCheckCircle } from 'react-icons/hi2';
 import FormFields from '@/components/FormFields';
 import { useGlobal } from '@/contexts/GlobalContext';
 import SERVICES from '@/services';
-import Request from '@/services/request';
 import type { GetServersDetailResponse } from '@/services/server/type';
+import { getErrorMessage } from '@/utils/getErrorMessage';
 import AuthenticationConfig from './AuthenticationConfig';
 import type { ServerConfig } from './types';
-
-const TEST_URL_CANCEL_KEY = 'testServerUrl';
 
 interface MainConfigFormProps {
   formData: ServerConfig;
   serverDetail: GetServersDetailResponse | null;
+  autoFillOAuthOnLoad: boolean;
   isEditMode?: boolean;
   updateField: (field: keyof ServerConfig, value: any) => void;
   errors?: Record<string, string | undefined>;
@@ -22,56 +21,45 @@ interface MainConfigFormProps {
 const MainConfigForm: React.FC<MainConfigFormProps> = ({
   formData,
   serverDetail,
+  autoFillOAuthOnLoad,
   isEditMode,
   updateField,
   errors,
   isReadOnly,
 }) => {
   const { showToast } = useGlobal();
-  const [testingUrl, setTestingUrl] = useState(false);
-  const [urlTestPassed, setUrlTestPassed] = useState(false);
+  const urlTest = useRef<AbortController | null>(null);
+  const [urlTestStatus, setUrlTestStatus] = useState<'idle' | 'testing' | 'passed'>('idle');
+
+  useEffect(() => {
+    setUrlTestStatus('idle');
+    return () => urlTest.current?.abort();
+  }, [formData.url, formData.type]);
 
   const handleUpdateField = (field: keyof ServerConfig, value: any) => {
     updateField(field, value);
   };
 
   const handleTestUrl = async () => {
-    // 如果正在请求中，取消请求
-    if (testingUrl) {
-      const cancel = Request.cancels[TEST_URL_CANCEL_KEY];
-      if (cancel) {
-        cancel();
-        delete Request.cancels[TEST_URL_CANCEL_KEY];
-      }
-      setTestingUrl(false);
-      setUrlTestPassed(false);
+    if (urlTestStatus === 'testing') {
+      urlTest.current?.abort();
+      setUrlTestStatus('idle');
       return;
     }
 
-    setTestingUrl(true);
-    setUrlTestPassed(false);
+    const controller = new AbortController();
+    urlTest.current = controller;
+    const { signal } = controller;
+    setUrlTestStatus('testing');
     try {
-      const result = await SERVICES.SERVER.testServerUrl({ url: formData.url, transport: formData.type }, {
-        cancelTokenKey: TEST_URL_CANCEL_KEY,
-      } as any);
-      // 请求被取消时不提示
-      if ((result as any)?.Code === -200) return;
-      if (result?.success) {
-        setUrlTestPassed(true);
-        showToast(result.message, 'success');
-      } else {
-        showToast(result.message, 'error');
-      }
-    } catch (error: any) {
-      const errorMessage =
-        typeof error?.detail === 'string'
-          ? error.detail
-          : typeof error?.detail?.message === 'string'
-            ? error.detail.message
-            : error?.message || 'Unknown error';
-      showToast(errorMessage, 'error');
-    } finally {
-      setTestingUrl(false);
+      const result = await SERVICES.SERVER.testServerUrl({ url: formData.url, transport: formData.type }, { signal });
+      if (signal.aborted) return;
+      setUrlTestStatus(result.success ? 'passed' : 'idle');
+      showToast(result.message, result.success ? 'success' : 'error');
+    } catch (error: unknown) {
+      if (signal.aborted) return;
+      setUrlTestStatus('idle');
+      showToast(getErrorMessage(error, 'Unknown error'), 'error');
     }
   };
 
@@ -141,10 +129,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
             disabled={isReadOnly}
             placeholder='https://server.example.com:81'
             value={formData.url || ''}
-            onChange={e => {
-              setUrlTestPassed(false);
-              handleUpdateField('url', e.target.value);
-            }}
+            onChange={e => handleUpdateField('url', e.target.value)}
             helperText='Internal URL where your MCP server is running'
             suffix={
               serverDetail?.federation ? undefined : (
@@ -153,11 +138,11 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
                   onClick={handleTestUrl}
                   disabled={isReadOnly || !formData.url}
                   className='btn-input-suffix'
-                  title={testingUrl ? 'Cancel test' : 'Test URL'}
+                  title={urlTestStatus === 'testing' ? 'Cancel test' : 'Test URL'}
                 >
-                  {testingUrl ? (
+                  {urlTestStatus === 'testing' ? (
                     <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-[color:var(--jarvis-border)]' />
-                  ) : urlTestPassed ? (
+                  ) : urlTestStatus === 'passed' ? (
                     <HiCheckCircle className='h-5 w-5 text-[var(--jarvis-success-text)]' aria-hidden='true' />
                   ) : (
                     <HiBolt className='h-5 w-5' aria-hidden='true' />
@@ -215,6 +200,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
         isEditMode={isEditMode}
         isReadOnly={isReadOnly}
         hasOauth={!!serverDetail?.oauth}
+        autoFillOnLoad={autoFillOAuthOnLoad}
       />
 
       {/* Section Metadata */}

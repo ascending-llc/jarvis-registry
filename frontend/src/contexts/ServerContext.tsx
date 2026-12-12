@@ -187,9 +187,16 @@ interface ServerProviderProps {
   children: ReactNode;
 }
 
+function startListRequest(latest: React.MutableRefObject<number>): () => boolean {
+  const id = ++latest.current;
+  return () => latest.current === id;
+}
+
 export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
   const [servers, setServers] = useState<ServerInfo[]>([]);
+  const serverRequestRef = useRef(0);
   const [agents, setAgents] = useState<AgentItem[]>([]);
+  const agentRequestRef = useRef(0);
   const [skills, setSkillsState] = useState<SkillMetadata[]>([]);
   const skillRequestRef = useRef(0);
   const skillRefreshRef = useRef<{ requestId: number; promise: Promise<boolean> } | null>(null);
@@ -197,11 +204,14 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
   const skillScanRevisionRef = useRef(0);
   const skillScanUpdatesRef = useRef(new Map<string, SkillScanUpdate>());
   const [models, setModels] = useState<ModelSourceListItem[]>([]);
+  const modelListRequestRef = useRef(0);
   const [modelSelection, setModelSelectionState] = useState<ModelGatewaySelection>(EMPTY_MODEL_SELECTION);
   const modelSelectionRequestRef = useRef(0);
   const [federations, setFederations] = useState<Federation[]>([]);
   const [skillSyncSources, setSkillSyncSources] = useState<SkillSyncSource[]>([]);
+  const federationRequestRef = useRef(0);
   const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
+  const workflowRequestRef = useRef(0);
   const [viewMode, setViewMode] = useState<'servers' | 'agents' | 'workflow' | 'external'>('servers');
   const [activeFilter, setActiveFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
@@ -380,22 +390,23 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
   };
 
   const refreshServerData = useCallback(async (notLoading?: boolean): Promise<ServerInfo[]> => {
+    const isCurrent = startListRequest(serverRequestRef);
     try {
       if (!notLoading) setServerLoading(true);
       setServerError(null);
       const result = await SERVICES.SERVER.getServers();
       const transformedServers: ServerInfo[] = constructServerData(result?.servers || []);
-      setServers(transformedServers);
+      if (isCurrent()) setServers(transformedServers);
       return transformedServers;
     } catch (error: any) {
       const msg =
         error?.detail?.message ||
         (typeof error?.detail === 'string' ? error.detail : null) ||
         'Failed to fetch servers';
-      setServerError(msg);
+      if (isCurrent()) setServerError(msg);
       return [];
     } finally {
-      setServerLoading(false);
+      if (isCurrent()) setServerLoading(false);
     }
   }, []);
 
@@ -403,10 +414,12 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
     setAgents(prevAgents => prevAgents.map(agent => (agent.id === id ? { ...agent, ...updates } : agent)));
   };
   const refreshAgentData = useCallback(async (notLoading?: boolean) => {
+    const isCurrent = startListRequest(agentRequestRef);
     try {
       if (!notLoading) setAgentLoading(true);
       setAgentError(null);
       const result = await SERVICES.AGENT.getAgentsList({});
+      if (!isCurrent()) return;
       const agentsList = result?.agents || [];
 
       const transformedAgents: AgentItem[] = agentsList.map((agentInfo: any) => ({
@@ -437,9 +450,9 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
     } catch (error: any) {
       const msg =
         error?.detail?.message || (typeof error?.detail === 'string' ? error.detail : null) || 'Failed to fetch agents';
-      setAgentError(msg);
+      if (isCurrent()) setAgentError(msg);
     } finally {
-      setAgentLoading(false);
+      if (isCurrent()) setAgentLoading(false);
     }
   }, []);
 
@@ -516,6 +529,7 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
   }, []);
 
   const refreshModelData = useCallback(async (notLoading?: boolean) => {
+    const isCurrent = startListRequest(modelListRequestRef);
     const selectionRequestId = ++modelSelectionRequestRef.current;
     if (!notLoading) setModelLoading(true);
     setModelError(null);
@@ -525,6 +539,7 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
         SERVICES.MODEL.getAllModelSources(),
         SERVICES.MODEL.getGatewaySelection(),
       ]);
+      if (!isCurrent()) return;
       if (modelsResult.status === 'fulfilled') setModels(modelsResult.value);
       else setModelError(getErrorMessage(modelsResult.reason, 'Failed to fetch models'));
 
@@ -533,7 +548,7 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
         else setModelSelectionError(getErrorMessage(selectionResult.reason, 'Failed to fetch default model status'));
       }
     } finally {
-      setModelLoading(false);
+      if (isCurrent()) setModelLoading(false);
     }
   }, []);
 
@@ -546,10 +561,12 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
   };
 
   const refreshWorkflowData = useCallback(async (notLoading?: boolean) => {
+    const isCurrent = startListRequest(workflowRequestRef);
     try {
       if (!notLoading) setWorkflowLoading(true);
       setWorkflowError(null);
       const result = await SERVICES.WORKFLOW.getWorkflowsList({});
+      if (!isCurrent()) return;
       const workflowsList = result?.workflows || [];
       const transformedWorkflows: WorkflowItem[] = workflowsList.map((w: any) => ({
         // API-provided fields (camelCase, per Workflow type in services/workflow/type.ts)
@@ -574,13 +591,14 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
         error?.detail?.message ||
         (typeof error?.detail === 'string' ? error.detail : null) ||
         'Failed to fetch workflows';
-      setWorkflowError(msg);
+      if (isCurrent()) setWorkflowError(msg);
     } finally {
-      setWorkflowLoading(false);
+      if (isCurrent()) setWorkflowLoading(false);
     }
   }, []);
 
   const refreshFederationData = useCallback(async (notLoading?: boolean) => {
+    const isCurrent = startListRequest(federationRequestRef);
     try {
       if (!notLoading) setFederationsLoading(true);
       setFederationsError(null);
@@ -588,15 +606,16 @@ export const ServerProvider: React.FC<ServerProviderProps> = ({ children }) => {
         SERVICES.FEDERATION.getFederations(),
         SERVICES.SKILL_SYNC_SOURCE.getSkillSyncSources(),
       ]);
+      if (!isCurrent()) return;
 
       const results = collectExternalProviderResults(federationResult, skillSyncSourceResult);
       if (results.federations) setFederations(results.federations);
       if (results.skillSyncSources) setSkillSyncSources(results.skillSyncSources);
       if (results.error) setFederationsError(results.error);
     } catch {
-      setFederationsError('Failed to fetch external providers');
+      if (isCurrent()) setFederationsError('Failed to fetch external providers');
     } finally {
-      setFederationsLoading(false);
+      if (isCurrent()) setFederationsLoading(false);
     }
   }, []);
 

@@ -3,6 +3,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { GetServerToolsResponse, Tool } from '@/services/server/type';
+import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
 
 import { toServerTools, useServerToolsModal } from './useServerToolsModal';
 
@@ -234,6 +235,24 @@ describe('useServerToolsModal', () => {
     expect(mocks.updateServerTools).toHaveBeenCalledWith('server-1', { disabledTools: ['legacy_tool'] });
   });
 
+  test('a save conflict reloads the stored tool selections and discards the draft', async () => {
+    const { result } = await renderLoaded();
+    act(() => result.current.toggleTool('search'));
+    mocks.updateServerTools.mockRejectedValueOnce({
+      httpStatus: 409,
+      detail: { error: CONCURRENT_MODIFICATION_ERROR },
+    });
+    mocks.getServerTools.mockResolvedValueOnce(makeResponse({ disabledTools: ['search'] }));
+
+    await act(() => result.current.handleSave());
+
+    expect(mocks.getServerTools.mock.calls).toEqual([['server-1'], ['server-1']]);
+    expect([...result.current.disabledTools]).toEqual(['search']);
+    expect(result.current.hasChanges).toBe(false);
+    expect(mocks.updateServerTools).toHaveBeenCalledOnce();
+    expect(mocks.showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
+  });
+
   test('a failed save keeps the edited state open and shows the server error', async () => {
     mocks.updateServerTools.mockRejectedValueOnce({ detail: 'Unknown tool names: nope' });
     const { result, onClose } = await renderLoaded();
@@ -368,7 +387,7 @@ describe('useServerToolsModal', () => {
     expect(mocks.showToast).toHaveBeenCalledWith('Tool settings updated successfully', 'success');
   });
 
-  test('a save response that arrives after switching servers is discarded', async () => {
+  test.each(['success', 'conflict'])('a late save (%s) cannot change the newly opened server', async outcome => {
     const save = deferred<GetServerToolsResponse>();
     mocks.updateServerTools.mockReturnValueOnce(save.promise);
     const { result, rerender } = await renderLoaded();
@@ -382,7 +401,12 @@ describe('useServerToolsModal', () => {
     );
     rerender({ isOpen: true, serverId: 'server-2', canManageTools: true });
     await waitFor(() => expect(result.current.loaded).toBe(true));
-    await act(async () => save.resolve(makeResponse({ disabledTools: ['fetch', 'search'] })));
+    await act(async () => {
+      if (outcome === 'conflict') save.reject({ httpStatus: 409, detail: { error: CONCURRENT_MODIFICATION_ERROR } });
+      else save.resolve(makeResponse({ disabledTools: ['fetch', 'search'] }));
+    });
+
+    expect(mocks.getServerTools.mock.calls).toEqual([['server-1'], ['server-2']]);
 
     expect(result.current.tools.map(tool => tool.mcpToolName)).toEqual(['other']);
     expect(result.current.disabledTools.size).toBe(0);

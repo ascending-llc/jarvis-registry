@@ -1,6 +1,6 @@
 import { TrashIcon } from '@heroicons/react/24/outline';
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { HiOutlineShare } from 'react-icons/hi2';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
@@ -11,6 +11,7 @@ import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import SERVICES from '@/services';
 import type { GetServersDetailResponse, Server } from '@/services/server/type';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 import MainConfigForm from './MainConfigForm';
 import McpPlaygroundModal from './McpPlaygroundModal';
@@ -124,7 +125,9 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
   const [playgroundOpen, setPlaygroundOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(!!id);
+  const detailRequestRef = useRef(0);
   const [serverDetail, setServerDetail] = useState<GetServersDetailResponse | null>(null);
+  const [detailVersion, setDetailVersion] = useState(0);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ServerConfig>(INIT_DATA);
   const [originalData, setOriginalData] = useState<ServerConfig | null>(null);
@@ -155,8 +158,11 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
 
   const getDetail = async () => {
     if (!id) return;
+    const requestId = ++detailRequestRef.current;
+    setLoadingDetail(true);
     try {
       const result = await SERVICES.SERVER.getServerDetail(id);
+      if (requestId !== detailRequestRef.current) return;
       const data: ServerConfig = {
         title: result.title,
         description: result.description,
@@ -169,13 +175,16 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
         tags: result.tags || [],
       };
       setServerDetail(result);
+      setDetailVersion(v => v + 1);
       setFormData(data);
+      setErrors({});
       setOriginalData(data);
     } catch (error: unknown) {
+      if (requestId !== detailRequestRef.current) return;
       setServerDetail(null);
       setDetailError(getErrorMessage(error, ''));
     } finally {
-      setLoadingDetail(false);
+      if (requestId === detailRequestRef.current) setLoadingDetail(false);
     }
   };
 
@@ -230,11 +239,9 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       if (auth.authorizationType === 'custom' && !auth.customHeader?.trim()) {
         newErrors.customHeader = 'Custom Header Name is required';
       }
-    } else if (auth.type === 'oauth') {
-      if (!auth.useDynamicRegistration) {
-        if (!auth.authorizationUrl?.trim()) newErrors.authorizationUrl = 'Authorization URL is required';
-        if (!auth.tokenUrl?.trim()) newErrors.tokenUrl = 'Token URL is required';
-      }
+    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration) {
+      if (!auth.authorizationUrl?.trim()) newErrors.authorizationUrl = 'Authorization URL is required';
+      if (!auth.tokenUrl?.trim()) newErrors.tokenUrl = 'Token URL is required';
     }
 
     setErrors(newErrors);
@@ -278,6 +285,11 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       navigate('/', { replace: true });
       refreshServerData(true);
     } catch (error: unknown) {
+      if (isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await Promise.all([getDetail(), refreshServerData(true)]);
+        return;
+      }
       showToast(getErrorMessage(error, 'Failed to delete server'), 'error');
     }
   };
@@ -306,6 +318,11 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       }
       goBack();
     } catch (error: unknown) {
+      if (isEditMode && isConcurrentModificationError(error)) {
+        showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+        await getDetail();
+        return;
+      }
       showToast(getErrorMessage(error, 'Failed to save server'), 'error');
     } finally {
       setLoading(false);
@@ -365,8 +382,10 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
               </div>
             ) : (
               <MainConfigForm
+                key={detailVersion}
                 formData={formData}
                 serverDetail={serverDetail}
+                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly}
                 updateField={updateField}
                 errors={errors}
                 isEditMode={isEditMode}
@@ -381,7 +400,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                 <button
                   aria-label='Delete MCP server'
                   onClick={handleDelete}
-                  disabled={loading}
+                  disabled={loading || loadingDetail}
                   className='inline-flex items-center rounded-md border border-transparent bg-[var(--jarvis-danger-soft)] px-4 py-2 text-sm font-medium text-[var(--jarvis-danger-text)] shadow-sm hover:bg-[var(--jarvis-danger)]/20 focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-danger)] focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50'
                 >
                   <TrashIcon className='h-4 w-4' />
@@ -419,7 +438,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
               {!isReadOnly && (
                 <button
                   onClick={handleSave}
-                  disabled={loading}
+                  disabled={loading || loadingDetail}
                   className='inline-flex min-w-[80px] items-center justify-center gap-2 rounded-md border border-transparent bg-[var(--jarvis-primary)] px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-[var(--jarvis-primary-hover)] focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-primary)] focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-[120px] md:min-w-[160px]'
                 >
                   {loading && <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-white'></div>}

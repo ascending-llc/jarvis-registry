@@ -14,6 +14,7 @@ import type { RequestErrorPayload, ValidationIssue } from '@/services/request';
 import type { SkillScanResponse } from '@/services/skill/scanTypes';
 import type { SkillMetadata } from '@/services/skill/type';
 import type { SkillScanFilter } from '@/types/layout';
+import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 
 import { SKILL_MARKDOWN_PATH } from './constants';
 import DeleteSkillDialog from './DeleteSkillDialog';
@@ -217,7 +218,6 @@ const SkillsPage: React.FC = () => {
   };
 
   useEffect(() => {
-    detailRequestRef.current += 1;
     setShareTarget(null);
     setScanSettingsOpen(false);
     setDeleteTarget(null);
@@ -227,30 +227,23 @@ const SkillsPage: React.FC = () => {
       skipNextDetailLoadRef.current = null;
       setDetailLoading(false);
       setDetailError(null);
-      return;
+    } else {
+      setSelectedPath(SKILL_MARKDOWN_PATH);
+      if (skillId) {
+        void loadSkillDetail(skillId);
+      } else {
+        const nextDraft = isCreate ? createEmptyDraft(user?.username ?? 'You') : null;
+        setSnapshot(nextDraft && cloneDraft(nextDraft));
+        setDraft(nextDraft);
+        setDetailLoading(false);
+        setDetailError(null);
+        if (isCreate) setEditorMode('edit');
+      }
     }
 
-    setSelectedPath(SKILL_MARKDOWN_PATH);
-
-    if (skillId) {
-      void loadSkillDetail(skillId);
-      return;
-    }
-
-    if (isCreate) {
-      const emptyDraft = createEmptyDraft(user?.username ?? 'You');
-      setSnapshot(cloneDraft(emptyDraft));
-      setDraft(emptyDraft);
-      setDetailLoading(false);
-      setDetailError(null);
-      setEditorMode('edit');
-      return;
-    }
-
-    setDraft(null);
-    setSnapshot(null);
-    setDetailLoading(false);
-    setDetailError(null);
+    return () => {
+      detailRequestRef.current += 1;
+    };
   }, [isCreate, loadSkillDetail, skillId, user?.username]);
 
   const matchedSkills = useMemo(
@@ -367,7 +360,18 @@ const SkillsPage: React.FC = () => {
     });
   };
 
-  const handleMutationError = (error: unknown, fallback: string) => {
+  const reloadListAfterConflict = () => {
+    showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
+    return refreshSkillData(true, { afterWrite: true });
+  };
+
+  const handleMutationError = async (error: unknown, requestId: number, fallback: string) => {
+    const isCurrent = requestId === detailRequestRef.current;
+    if (isConcurrentModificationError(error)) {
+      await Promise.all([reloadListAfterConflict(), isCurrent && skillId && loadSkillDetail(skillId, true)]);
+      return;
+    }
+    if (!isCurrent) return;
     const requestError = getRequestError(error);
     if (requestError.httpStatus === 403) {
       makeDraftReadOnly();
@@ -407,6 +411,11 @@ const SkillsPage: React.FC = () => {
             const toggleResult = await SERVICES.SKILL.toggleSkillState(created.id, { enabled: false });
             finalDetail = { ...created, enabled: toggleResult.enabled };
           } catch (error) {
+            if (isConcurrentModificationError(error)) {
+              if (saveRequestId === detailRequestRef.current) navigateToSkill(created.id, true);
+              await reloadListAfterConflict();
+              return;
+            }
             toggleWarning = `Skill was created, but its status could not be changed: ${getRequestErrorMessage(
               error,
               'status update failed',
@@ -437,8 +446,7 @@ const SkillsPage: React.FC = () => {
       void scanState.refresh(updated.version);
       showToast('Skill saved. View scan updates in Security.', 'success');
     } catch (error) {
-      if (saveRequestId === detailRequestRef.current)
-        handleMutationError(error, 'Failed to save skill. Your draft has been preserved.');
+      await handleMutationError(error, saveRequestId, 'Failed to save skill. Your draft has been preserved.');
     } finally {
       setSaving(false);
     }
@@ -469,7 +477,7 @@ const SkillsPage: React.FC = () => {
       });
       void refreshSkillData(true);
     } catch (error) {
-      if (toggleRequestId === detailRequestRef.current) handleMutationError(error, 'Failed to update skill status.');
+      await handleMutationError(error, toggleRequestId, 'Failed to update skill status.');
     } finally {
       setToggling(false);
     }
@@ -487,6 +495,11 @@ const SkillsPage: React.FC = () => {
       showToast('Skill deleted successfully.', 'success');
       await refreshSkillData(true);
     } catch (error) {
+      if (isConcurrentModificationError(error)) {
+        setDeleteTarget(null);
+        await reloadListAfterConflict();
+        return;
+      }
       const requestError = getRequestError(error);
       if (requestError.httpStatus === 403) {
         setSkills(current =>
