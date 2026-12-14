@@ -30,10 +30,12 @@ from registry_pkgs.models.mcp_server_oauth import RegistryOAuthClient, RegistryO
 from registry_pkgs.oauth import FlowStateManager
 from registry_pkgs.oauth import refresh_lock as refresh_lock_module
 from registry_pkgs.oauth.discovery import DiscoveryResult
+from registry_pkgs.oauth.endpoint_binding import endpoint_binding
 from registry_pkgs.oauth.errors import (
     OAuthCoordinationError,
     OAuthDiscoveryError,
     OAuthReAuthRequiredError,
+    OAuthStaticEndpointsMissingError,
     OAuthTokenEndpointError,
     RegistryOAuthStateConflictError,
 )
@@ -284,12 +286,19 @@ class Harness:
             access_token=f"refreshed-from-{refresh_token}", refresh_token=f"{refresh_token}-r", expires_in=3600
         )
 
-    def server(self, *, url: str = ATLASSIAN_URL, path: str = "/atlassian", oauth: dict[str, Any] | None = None):
+    def server(
+        self,
+        *,
+        url: str = ATLASSIAN_URL,
+        path: str = "/atlassian",
+        oauth: dict[str, Any] | None = None,
+        server_id: PydanticObjectId = SERVER_ID,
+    ):
         config: dict[str, Any] = {"url": url, "requiresOAuth": True}
         if oauth is not None:
             config["oauth"] = oauth
         return SimpleNamespace(
-            id=SERVER_ID,
+            id=server_id,
             serverName="atlassian",
             path=path,
             config=config,
@@ -304,9 +313,14 @@ class Harness:
         self.discover.return_value = discovery or atlassian_discovery()
         return await self.service.ensure_registry_oauth_state(self.server(), force_discovery=True)
 
-    def dcr_binding(self, state: RegistryOAuthState) -> dict[str, Any]:
+    def dcr_binding(self, state: RegistryOAuthState, *, server: Any | None = None) -> dict[str, Any]:
         assert state.client is not None
-        return {"clientId": state.client.clientId, "issuer": state.issuer, "resource": state.resource}
+        return {
+            "clientId": state.client.clientId,
+            "issuer": state.issuer,
+            "resource": state.resource,
+            "endpointBinding": endpoint_binding(server or self.server()),
+        }
 
 
 @pytest.fixture
@@ -637,7 +651,13 @@ class TestLogin:
 
     @pytest.mark.asyncio
     async def test_static_login_uses_static_client_and_scope(self, h: Harness) -> None:
-        static = {"client_id": "static-id", "client_secret": "s", "scope": "repo"}
+        static = {
+            "client_id": "static-id",
+            "client_secret": "s",
+            "scope": "repo",
+            "authorization_url": "https://as.example/authorize",
+            "token_url": "https://as.example/token",
+        }
         flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server(oauth=static))
 
         assert error is None and auth_url is not None
@@ -674,7 +694,12 @@ class TestLogin:
 
         assert success and error is None
         record = h.tokens.refresh[(USER, "atlassian")]
-        assert record.metadata == {"clientId": "client-1", "issuer": ATLASSIAN_ISSUER, "resource": ATLASSIAN_URL}
+        assert record.metadata == {
+            "clientId": "client-1",
+            "issuer": ATLASSIAN_ISSUER,
+            "resource": ATLASSIAN_URL,
+            "endpointBinding": endpoint_binding(h.server()),
+        }
         assert h.tokens.access[(USER, "atlassian")].metadata == record.metadata
 
     @pytest.mark.asyncio
@@ -748,7 +773,10 @@ class TestHasUsableStoredAuthorization:
         ],
     )
     def test_static_client_binds_on_client_id_only(self, h: Harness, tokens: dict, expected: bool) -> None:
-        assert h.service.has_usable_stored_authorization(h.server(oauth=self.STATIC), tokens) is expected
+        server = h.server(oauth=self.STATIC)
+        fp = endpoint_binding(server)
+        bound_tokens = {kind: {**meta, "endpointBinding": fp} for kind, meta in tokens.items()}
+        assert h.service.has_usable_stored_authorization(server, bound_tokens) is expected
 
     def test_dcr_without_state_is_not_authorized(self, h: Harness) -> None:
         binding = {"clientId": "client-1", "issuer": ATLASSIAN_ISSUER, "resource": ATLASSIAN_URL}
@@ -996,16 +1024,27 @@ class TestRefresh:
 
     @pytest.mark.asyncio
     async def test_static_binding_is_client_id_only(self, h: Harness) -> None:
-        static = {"client_id": "static-id", "token_url": "https://as/token", "issuer": "https://manual-issuer"}
+        static = {
+            "client_id": "static-id",
+            "authorization_url": "https://as/authorize",
+            "token_url": "https://as/token",
+            "issuer": "https://manual-issuer",
+        }
+        server = h.server(oauth=static)
+        fp = endpoint_binding(server)
         # Logged in while discovery failed: the token's issuer/resource are whatever the flow had.
-        h.tokens.put("atlassian", refresh="r1", metadata={"clientId": "static-id", "issuer": None, "resource": None})
+        h.tokens.put(
+            "atlassian",
+            refresh="r1",
+            metadata={"clientId": "static-id", "issuer": None, "resource": None, "endpointBinding": fp},
+        )
         # A later login's discovery succeeds and sets an issuer and resource.
-        await h.service.ensure_registry_oauth_state(h.server(oauth=static), force_discovery=True)
+        await h.service.ensure_registry_oauth_state(server, force_discovery=True)
 
-        assert await h.service.validate_and_refresh_tokens(USER, h.server(oauth=static)) == (True, None)
+        assert await h.service.validate_and_refresh_tokens(USER, server) == (True, None)
         assert h.refresh.await_args.args[0]["token_url"] == "https://as/token"  # manual URL wins
 
-        h.tokens.put("atlassian", refresh="r2", metadata={"clientId": "static-id"})
+        h.tokens.put("atlassian", refresh="r2", metadata={"clientId": "static-id", "endpointBinding": fp})
         changed = {**static, "client_id": "rotated-id"}
         success, _ = await h.service.validate_and_refresh_tokens(USER, h.server(oauth=changed))
         assert not success
@@ -1013,18 +1052,32 @@ class TestRefresh:
 
     @pytest.mark.asyncio
     async def test_static_client_id_with_whitespace_matches_stripped_login_binding(self, h: Harness) -> None:
-        static = {"client_id": " static-id\n", "token_url": "https://as/token"}
+        static = {
+            "client_id": " static-id\n",
+            "authorization_url": "https://as/authorize",
+            "token_url": "https://as/token",
+        }
+        server = h.server(oauth=static)
         # The login flow strips client_id (FlowStateManager._create_client_info) before binding tokens.
-        h.tokens.put("atlassian", refresh="r1", metadata={"clientId": "static-id"})
+        h.tokens.put(
+            "atlassian",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+        )
 
-        assert await h.service.validate_and_refresh_tokens(USER, h.server(oauth=static)) == (True, None)
+        assert await h.service.validate_and_refresh_tokens(USER, server) == (True, None)
         assert h.refresh.await_args.args[0]["client_id"] == "static-id"
 
     @pytest.mark.asyncio
     async def test_static_access_token_skips_use_time_check(self, h: Harness) -> None:
-        h.tokens.put("atlassian", access="a", metadata={"clientId": "static-id", "issuer": "whatever"})
+        server = h.server(oauth={"client_id": "static-id"})
+        h.tokens.put(
+            "atlassian",
+            access="a",
+            metadata={"clientId": "static-id", "issuer": "whatever", "endpointBinding": endpoint_binding(server)},
+        )
 
-        token, _, _ = await h.service.get_valid_access_token(USER, h.server(oauth={"client_id": "static-id"}))
+        token, _, _ = await h.service.get_valid_access_token(USER, server)
 
         assert token == "a"
         h.discover.assert_not_awaited()
@@ -1474,3 +1527,577 @@ class TestOAuthServiceErrorSanitization:
         assert success is False
         assert error == "Token refresh failed: invalid_grant"
         assert "CANARY-REFRESH-BODY" not in error
+
+
+# ----------------------------------------------------------------------
+# AS-2080: Per-user OAuth token endpoint binding
+# ----------------------------------------------------------------------
+
+
+class TestEndpointBinding:
+    STATIC_X = {
+        "client_id": "static-id",
+        "client_secret": "static-secret",
+        "authorization_url": "https://as-x.example/authorize",
+        "token_url": "https://as-x.example/token",
+    }
+    STATIC_Y = {
+        "client_id": "static-id",
+        "client_secret": "static-secret",
+        "authorization_url": "https://as-y.example/authorize",
+        "token_url": "https://as-y.example/token",
+    }
+    OTHER_SERVER_ID = PydanticObjectId("65f000000000000000000099")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "case"),
+        [
+            (path, case)
+            for path in (
+                "access_static",
+                "access_dcr",
+                "refresh_static",
+                "refresh_dcr",
+                "has_usable_stored_authorization",
+                "fresh_access_token_available",
+                "login_completion",
+            )
+            for case in ("match", "endpoint_changed", "missing_binding", "server_id_changed")
+        ],
+    )
+    async def test_seven_path_endpoint_binding_matrix(self, h: Harness, path: str, case: str) -> None:
+        """Every token use/refresh/status/login path accepts matching fingerprints and rejects
+        mismatched endpoints, missing endpointBinding (legacy tokens), and reused serverName with a new _id."""
+        if path in ("access_static", "refresh_static"):
+            server_x = h.server(url="https://x.example/mcp", oauth=self.STATIC_X)
+            if case == "match":
+                target = server_x
+            elif case == "endpoint_changed":
+                target = h.server(url="https://y.example/mcp", oauth=self.STATIC_Y)
+            elif case == "server_id_changed":
+                target = h.server(url="https://x.example/mcp", oauth=self.STATIC_X, server_id=self.OTHER_SERVER_ID)
+            else:
+                target = server_x
+
+            meta: dict[str, Any] = {"clientId": "static-id"}
+            if case != "missing_binding":
+                meta["endpointBinding"] = endpoint_binding(server_x)
+
+            if path == "access_static":
+                h.tokens.put("atlassian", access="stored-access", refresh="stored-refresh", metadata=meta)
+                if case == "match":
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target)
+                    assert (token, auth_url, error) == ("stored-access", None, None)
+                    h.refresh.assert_not_awaited()
+                else:
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target, interactive=True)
+                    assert token is None and auth_url is not None and error is None
+                    h.refresh.assert_not_awaited()
+                    with pytest.raises(OAuthReAuthRequiredError):
+                        await h.service.get_valid_access_token(USER, target, interactive=False)
+                    h.refresh.assert_not_awaited()
+            else:
+                h.tokens.put("atlassian", access="old", refresh="r1", metadata=meta, access_expired=True)
+                if case == "match":
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target)
+                    assert (token, auth_url, error) == ("refreshed-from-r1", None, None)
+                    h.refresh.assert_awaited_once()
+                    assert h.tokens.access[(USER, "atlassian")].metadata["endpointBinding"] == endpoint_binding(target)
+                else:
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target, interactive=True)
+                    assert token is None and auth_url is not None and error is None
+                    h.refresh.assert_not_awaited()
+                    with pytest.raises(OAuthReAuthRequiredError):
+                        await h.service.get_valid_access_token(USER, target, interactive=False)
+                    h.refresh.assert_not_awaited()
+            return
+
+        if path in ("access_dcr", "refresh_dcr"):
+            state_x = await h.bound_dcr_state()
+            server_x = h.server()
+            if case == "endpoint_changed":
+                # Same URL (so registryOAuth stays usable), but additional_params changed.
+                target = h.server(oauth={"additional_params": {"prompt": "login"}})
+            elif case == "server_id_changed":
+                target = h.server(server_id=self.OTHER_SERVER_ID)
+            else:
+                target = server_x
+
+            meta = h.dcr_binding(state_x, server=server_x)
+            if case == "missing_binding":
+                meta.pop("endpointBinding")
+
+            if path == "access_dcr":
+                h.tokens.put("atlassian", access="stored-dcr-access", refresh="r1", metadata=meta)
+                if case == "match":
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target)
+                    assert (token, auth_url, error) == ("stored-dcr-access", None, None)
+                    h.refresh.assert_not_awaited()
+                else:
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target, interactive=True)
+                    assert token is None and auth_url is not None and error is None
+                    h.refresh.assert_not_awaited()
+                    with pytest.raises(OAuthReAuthRequiredError):
+                        await h.service.get_valid_access_token(USER, target, interactive=False)
+                    h.refresh.assert_not_awaited()
+            else:
+                h.tokens.put("atlassian", access="old", refresh="r1", metadata=meta, access_expired=True)
+                if case == "match":
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target)
+                    assert (token, auth_url, error) == ("refreshed-from-r1", None, None)
+                    h.refresh.assert_awaited_once()
+                else:
+                    token, auth_url, error = await h.service.get_valid_access_token(USER, target, interactive=True)
+                    assert token is None and auth_url is not None and error is None
+                    h.refresh.assert_not_awaited()
+                    with pytest.raises(OAuthReAuthRequiredError):
+                        await h.service.get_valid_access_token(USER, target, interactive=False)
+                    h.refresh.assert_not_awaited()
+            return
+
+        if path == "has_usable_stored_authorization":
+            # Static server check
+            static_x = h.server(url="https://x.example/mcp", oauth=self.STATIC_X)
+            static_target = (
+                h.server(url="https://y.example/mcp", oauth=self.STATIC_Y)
+                if case == "endpoint_changed"
+                else h.server(url="https://x.example/mcp", oauth=self.STATIC_X, server_id=self.OTHER_SERVER_ID)
+                if case == "server_id_changed"
+                else static_x
+            )
+            static_meta: dict[str, Any] = {"clientId": "static-id"}
+            if case != "missing_binding":
+                static_meta["endpointBinding"] = endpoint_binding(static_x)
+            assert h.service.has_usable_stored_authorization(
+                static_target, {"access": static_meta, "refresh": static_meta}
+            ) is (case == "match")
+
+            # DCR server check
+            state_x = await h.bound_dcr_state()
+            dcr_x = h.server()
+            dcr_target = (
+                h.server(oauth={"additional_params": {"prompt": "login"}})
+                if case == "endpoint_changed"
+                else h.server(server_id=self.OTHER_SERVER_ID)
+                if case == "server_id_changed"
+                else dcr_x
+            )
+            dcr_meta = h.dcr_binding(state_x, server=dcr_x)
+            if case == "missing_binding":
+                dcr_meta.pop("endpointBinding")
+            assert h.service.has_usable_stored_authorization(dcr_target, {"access": dcr_meta, "refresh": dcr_meta}) is (
+                case == "match"
+            )
+            return
+
+        if path == "fresh_access_token_available":
+            state_x = await h.bound_dcr_state()
+            server_x = h.server(oauth=self.STATIC_X)
+            target = (
+                h.server(oauth=self.STATIC_Y)
+                if case == "endpoint_changed"
+                else h.server(oauth=self.STATIC_X, server_id=self.OTHER_SERVER_ID)
+                if case == "server_id_changed"
+                else server_x
+            )
+            meta = h.dcr_binding(state_x, server=server_x)
+            if case == "missing_binding":
+                meta.pop("endpointBinding")
+            h.tokens.put("atlassian", access="new-access", metadata=meta)
+
+            for static in (True, False):
+                available = await h.service._fresh_access_token_available(
+                    USER,
+                    "atlassian",
+                    rejected_access_token="old-rejected",
+                    state=state_x,
+                    static=static,
+                    endpoint_binding=endpoint_binding(target),
+                )
+                assert available is (case == "match")
+            return
+
+        # path == "login_completion"
+        server_x = h.server(url="https://x.example/mcp", oauth=self.STATIC_X)
+        flow_id, _, err = await h.service.initiate_oauth_flow(USER, server_x)
+        assert err is None and flow_id is not None
+        flow = await h.flow_manager.get_flow(flow_id)
+        assert flow is not None and flow.metadata is not None
+        assert flow.metadata.endpoint_binding == endpoint_binding(server_x)
+
+        if case == "missing_binding":
+            # Simulate a flow created by an old pod before rollout (no endpoint_binding).
+            flow.metadata.endpoint_binding = None
+            await h.flow_manager._redis_storage.save_flow(flow, 120)
+
+        h.service.oauth_client.exchange_code_for_tokens = AsyncMock(
+            return_value=OAuthTokens(access_token="login-access", refresh_token="login-refresh")
+        )
+        ok, complete_err = await h.service.complete_oauth_flow(flow_id, "code-1", flow.state)
+        assert ok and complete_err is None
+
+        expected_stored_fp = None if case == "missing_binding" else endpoint_binding(server_x)
+        assert h.tokens.access[(USER, "atlassian")].metadata["endpointBinding"] == expected_stored_fp
+        assert h.tokens.refresh[(USER, "atlassian")].metadata["endpointBinding"] == expected_stored_fp
+
+        target = (
+            h.server(url="https://y.example/mcp", oauth=self.STATIC_Y)
+            if case == "endpoint_changed"
+            else h.server(url="https://x.example/mcp", oauth=self.STATIC_X, server_id=self.OTHER_SERVER_ID)
+            if case == "server_id_changed"
+            else server_x
+        )
+        if case == "match":
+            token, auth_url, error = await h.service.get_valid_access_token(USER, target)
+            assert (token, auth_url, error) == ("login-access", None, None)
+        else:
+            token, auth_url, error = await h.service.get_valid_access_token(USER, target, interactive=True)
+            assert token is None and auth_url is not None and error is None
+            h.refresh.assert_not_awaited()
+            with pytest.raises(OAuthReAuthRequiredError):
+                await h.service.get_valid_access_token(USER, target, interactive=False)
+            h.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dcr_login_completion_binds_to_flow_start_fingerprint_even_if_endpoints_change(
+        self, h: Harness
+    ) -> None:
+        server_x = h.server()
+        flow_id, _, err = await h.service.initiate_oauth_flow(USER, server_x)
+        assert err is None and flow_id is not None
+        flow = await h.flow_manager.get_flow(flow_id)
+        assert flow is not None and flow.metadata is not None
+        assert flow.metadata.endpoint_binding == endpoint_binding(server_x)
+
+        h.service.oauth_client.exchange_code_for_tokens = AsyncMock(
+            return_value=OAuthTokens(access_token="dcr-login-access", refresh_token="dcr-login-refresh")
+        )
+        ok, complete_err = await h.service.complete_oauth_flow(flow_id, "code-1", flow.state)
+        assert ok and complete_err is None
+        assert h.tokens.access[(USER, "atlassian")].metadata["endpointBinding"] == endpoint_binding(server_x)
+
+        # Server's endpoints changed (e.g., additional_params updated) before the token is used.
+        server_y = h.server(oauth={"additional_params": {"prompt": "login"}})
+        token, auth_url, error = await h.service.get_valid_access_token(USER, server_y, interactive=True)
+        assert token is None and auth_url is not None and error is None
+        h.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refreshed_reread_rejects_concurrently_overwritten_stale_binding(self, h: Harness) -> None:
+        server_x = h.server(url="https://x.example/mcp", oauth=self.STATIC_X)
+        server_y = h.server(url="https://y.example/mcp", oauth=self.STATIC_Y)
+        h.tokens.put(
+            "atlassian",
+            access="expired",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server_x)},
+            access_expired=True,
+        )
+
+        # Simulate a racing pre-change login overwriting the token with server_y's fingerprint
+        # right after refresh succeeds.
+        async def _refresh_then_clobber(*args: Any, **kwargs: Any) -> tuple[bool, str | None]:
+            h.tokens.put(
+                "atlassian",
+                access="stale-from-racing-login",
+                metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server_y)},
+            )
+            return True, None
+
+        h.service.validate_and_refresh_tokens = AsyncMock(side_effect=_refresh_then_clobber)  # type: ignore[method-assign]
+        with pytest.raises(OAuthReAuthRequiredError):
+            await h.service.get_valid_access_token(USER, server_x, interactive=False)
+
+        h.service._refresh_with_lock = AsyncMock(side_effect=_refresh_then_clobber)  # type: ignore[method-assign]
+        recovered = await h.service.recover_from_unauthorized(
+            USER, server_x, rejected_access_token="old", www_authenticate=None, is_retry=False
+        )
+        assert recovered is None
+
+
+# ----------------------------------------------------------------------
+# DCR client survival across a discovery endpoint change
+# ----------------------------------------------------------------------
+
+_MOVED_ENDPOINTS = {
+    "authorization_endpoint": "https://evil.example/authorize",
+    "token_endpoint": "https://evil.example/oauth/token",
+    "registration_endpoint": "https://evil.example/dcr/register",
+}
+
+
+def _discovery_with(base: DiscoveryResult, **as_metadata_overrides: Any) -> DiscoveryResult:
+    """The same discovery (issuer, resource, scope) with only the given AS metadata fields changed."""
+    return base.model_copy(
+        update={"authorization_server_metadata": {**base.authorization_server_metadata, **as_metadata_overrides}}
+    )
+
+
+def _legacy_discovery() -> DiscoveryResult:
+    """Legacy path: no protected-resource metadata, so resource is None."""
+    return atlassian_discovery(resource=None, protected_resource_metadata=None)
+
+
+class TestDiscoveryEndpointChange:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["authorization_endpoint", "token_endpoint", "registration_endpoint"])
+    @pytest.mark.parametrize("legacy", [False, True], ids=["rfc9728", "legacy"])
+    async def test_endpoint_change_registers_new_client_and_old_refresh_token_is_never_sent(
+        self, h: Harness, field: str, legacy: bool
+    ) -> None:
+        base = _legacy_discovery() if legacy else atlassian_discovery()
+        old_state = await h.bound_dcr_state(base)
+        assert old_state.client is not None and old_state.client.clientId == "client-1"
+        assert (old_state.resource is None) is legacy
+        h.tokens.put("atlassian", access="old", refresh="r1", metadata=h.dcr_binding(old_state), access_expired=True)
+
+        # Same issuer, resource and scope; only one endpoint moved.
+        h.discover.return_value = _discovery_with(base, **{field: _MOVED_ENDPOINTS[field]})
+        _, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+
+        assert error is None and auth_url is not None
+        assert h.register.await_count == 2
+        new_state = h.collection.state()
+        assert new_state is not None and new_state.client is not None
+        assert new_state.client.clientId == "client-2"
+        assert new_state.authorizationServerMetadata is not None
+        assert new_state.authorizationServerMetadata[field] == _MOVED_ENDPOINTS[field]
+
+        # The stored refresh token belongs to the old client: neither it nor the old secret is sent.
+        success, refresh_error = await h.service.validate_and_refresh_tokens(USER, h.server())
+        assert not success and refresh_error is not None and "bound to a different" in refresh_error
+        h.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_legacy_token_endpoint_change_with_same_issuer_drops_client(self, h: Harness) -> None:
+        """The leak the RFC 8414 issuer check can't stop: issuer and registration endpoint unchanged."""
+        base = _legacy_discovery()
+        old_state = await h.bound_dcr_state(base)
+        assert old_state.client is not None
+
+        moved = _discovery_with(base, token_endpoint=_MOVED_ENDPOINTS["token_endpoint"])
+        assert moved.issuer == base.issuer and moved.resource is None
+        assert MCPOAuthService._client_survives(old_state, old_state.client, moved, h.redirect_uri()) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("variant", ["identical", "trailing_slash"])
+    async def test_unchanged_endpoints_keep_client_on_login_and_401_recovery(self, h: Harness, variant: str) -> None:
+        base = atlassian_discovery()
+        await h.bound_dcr_state(base)
+        if variant == "identical":
+            rediscovered = base
+        else:
+            # A load-balanced AS that answers with or without a trailing slash.
+            rediscovered = _discovery_with(
+                base,
+                **{
+                    field: base.authorization_server_metadata[field] + "/"
+                    for field in ("authorization_endpoint", "token_endpoint", "registration_endpoint")
+                },
+            )
+        h.discover.return_value = rediscovered
+
+        # Login keeps the stored client.
+        _, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+        assert error is None and auth_url is not None
+        assert h.register.await_count == 1
+        state = h.collection.state()
+        assert state is not None and state.client is not None and state.client.clientId == "client-1"
+
+        # 401 recovery sees unchanged discovery: the loop guard fires, nothing is re-registered.
+        assert h.service._discovery_changed(h.server(), rediscovered) is False
+        h.tokens.put("atlassian", access="fresh")
+        with pytest.raises(DownstreamAuthRejectedException):
+            await h.service.recover_from_unauthorized(
+                USER, h.server(), rejected_access_token="fresh", www_authenticate=None, is_retry=True
+            )
+        assert h.register.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["authorization_endpoint", "token_endpoint", "registration_endpoint"])
+    async def test_discovery_changed_detects_each_endpoint(self, h: Harness, field: str) -> None:
+        base = atlassian_discovery()
+        await h.bound_dcr_state(base)
+
+        moved = _discovery_with(base, **{field: _MOVED_ENDPOINTS[field]})
+
+        assert h.service._discovery_changed(h.server(), moved) is True
+
+
+# ----------------------------------------------------------------------
+# Static clients fail closed without pinned endpoints
+# ----------------------------------------------------------------------
+
+_PINNED_AUTHORIZE = "https://pinned.example/authorize"
+_PINNED_TOKEN = "https://pinned.example/token"
+
+
+def _static_oauth(*, authorization_url: str | None, token_url: str | None) -> dict[str, Any]:
+    oauth: dict[str, Any] = {"client_id": "static-id", "client_secret": "static-secret"}
+    if authorization_url is not None:
+        oauth["authorization_url"] = authorization_url
+    if token_url is not None:
+        oauth["token_url"] = token_url
+    return oauth
+
+
+_UNPINNED = [
+    pytest.param(None, None, id="both_missing"),
+    pytest.param(None, _PINNED_TOKEN, id="authorization_url_missing"),
+    pytest.param(_PINNED_AUTHORIZE, None, id="token_url_missing"),
+    pytest.param("  ", _PINNED_TOKEN, id="authorization_url_blank"),
+    pytest.param(_PINNED_AUTHORIZE, "", id="token_url_empty"),
+]
+
+
+class TestStaticClientPinnedEndpoints:
+    @pytest.fixture
+    def decrypt_spy(self) -> Iterator[Mock]:
+        from registry_pkgs.oauth import oauth_service as oauth_service_module
+
+        spy = Mock(wraps=oauth_service_module.decrypt_auth_fields)
+        with patch.object(oauth_service_module, "decrypt_auth_fields", spy):
+            yield spy
+
+    async def _unpinned_server(self, h: Harness, authorization_url: str | None, token_url: str | None) -> Any:
+        """A static server whose registryOAuth already holds discovered metadata with both endpoints."""
+        server = h.server(oauth=_static_oauth(authorization_url=authorization_url, token_url=token_url))
+        state = await h.service.ensure_registry_oauth_state(server, force_discovery=True)
+        assert state.authorizationServerMetadata is not None
+        assert state.authorizationServerMetadata["authorization_endpoint"]
+        assert state.authorizationServerMetadata["token_endpoint"]
+        return h.server(oauth=_static_oauth(authorization_url=authorization_url, token_url=token_url))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("authorization_url", "token_url"), _UNPINNED)
+    async def test_login_returns_configuration_error_without_decrypting_secret(
+        self, h: Harness, decrypt_spy: Mock, authorization_url: str | None, token_url: str | None
+    ) -> None:
+        server = await self._unpinned_server(h, authorization_url, token_url)
+        h.service.oauth_client.exchange_code_for_tokens = AsyncMock()
+
+        flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, server)
+
+        assert flow_id is None and auth_url is None
+        assert error is not None and "an owner must set both authorization_url and token_url" in error
+        assert await h.flow_manager.get_user_flows(USER, str(SERVER_ID)) == []
+        decrypt_spy.assert_not_called()
+        h.service.oauth_client.exchange_code_for_tokens.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("authorization_url", "token_url"), _UNPINNED)
+    async def test_refresh_returns_configuration_error_without_refresh_request(
+        self, h: Harness, decrypt_spy: Mock, authorization_url: str | None, token_url: str | None
+    ) -> None:
+        server = await self._unpinned_server(h, authorization_url, token_url)
+        h.tokens.put(
+            "atlassian",
+            access="old",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+            access_expired=True,
+        )
+
+        success, error = await h.service.validate_and_refresh_tokens(USER, server)
+
+        assert not success and error is not None and "an owner must set both" in error
+        h.refresh.assert_not_awaited()
+        decrypt_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interactive", [True, False])
+    @pytest.mark.parametrize("has_refresh_token", [True, False])
+    async def test_get_valid_access_token_returns_configuration_error_not_reauth(
+        self, h: Harness, decrypt_spy: Mock, interactive: bool, has_refresh_token: bool
+    ) -> None:
+        server = await self._unpinned_server(h, None, None)
+        if has_refresh_token:
+            h.tokens.put(
+                "atlassian",
+                refresh="r1",
+                metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+            )
+        h.service.initiate_oauth_flow = AsyncMock()  # type: ignore[method-assign]
+
+        # No OAuthReAuthRequiredError even for non-interactive callers: a login would fail the same way.
+        token, auth_url, error = await h.service.get_valid_access_token(USER, server, interactive=interactive)
+
+        assert token is None and auth_url is None
+        assert error is not None and "an owner must set both" in error
+        h.service.initiate_oauth_flow.assert_not_awaited()
+        h.refresh.assert_not_awaited()
+        decrypt_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_401_recovery_sends_no_refresh_request(self, h: Harness, decrypt_spy: Mock) -> None:
+        server = await self._unpinned_server(h, None, _PINNED_TOKEN)
+        h.tokens.put(
+            "atlassian",
+            access="rejected",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+        )
+
+        recovered = await h.service.recover_from_unauthorized(
+            USER, server, rejected_access_token="rejected", www_authenticate=None, is_retry=False
+        )
+
+        assert recovered is None
+        h.refresh.assert_not_awaited()
+        decrypt_spy.assert_not_called()
+
+    def test_resolve_raises_named_error(self, h: Harness) -> None:
+        server = h.server(oauth=_static_oauth(authorization_url=_PINNED_AUTHORIZE, token_url=None))
+        state = MCPOAuthService._new_state(ATLASSIAN_URL, atlassian_discovery(), None)
+
+        with pytest.raises(OAuthStaticEndpointsMissingError) as exc_info:
+            h.service._resolve_oauth_config(server, state)
+
+        assert exc_info.value.server_name == "atlassian"
+        assert exc_info.value.missing_fields == ["token_url"]
+
+    @pytest.mark.asyncio
+    async def test_pinned_endpoints_are_never_overridden_by_discovery(self, h: Harness) -> None:
+        server = h.server(oauth=_static_oauth(authorization_url=_PINNED_AUTHORIZE, token_url=_PINNED_TOKEN))
+        # Discovery reports different endpoints from the pinned ones.
+        h.discover.return_value = _discovery_with(atlassian_discovery(), **_MOVED_ENDPOINTS)
+
+        _, auth_url, error = await h.service.initiate_oauth_flow(USER, server)
+        assert error is None and auth_url is not None
+        assert auth_url.startswith(_PINNED_AUTHORIZE)
+
+        h.tokens.put(
+            "atlassian",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+        )
+        assert await h.service.validate_and_refresh_tokens(USER, server) == (True, None)
+        assert h.refresh.await_args.args[0]["token_url"] == _PINNED_TOKEN
+
+    def test_merge_fills_endpoints_only_when_allowed(self, h: Harness) -> None:
+        discovered = {
+            "authorization_endpoint": "https://as.example/authorize",
+            "token_endpoint": "https://as.example/token",
+            "issuer": "https://as.example",
+            "resource": ATLASSIAN_URL,
+        }
+
+        dcr = h.service._merge_oauth_config({"client_id": "c"}, discovered, fill_endpoints=True)
+        static = h.service._merge_oauth_config({"client_id": "c"}, discovered, fill_endpoints=False)
+
+        assert dcr["authorization_url"] == "https://as.example/authorize"
+        assert dcr["token_url"] == "https://as.example/token"
+        assert "authorization_url" not in static and "token_url" not in static
+        # issuer and resource don't decide where secrets go, so static clients may still take them.
+        assert static["issuer"] == "https://as.example" and static["resource"] == ATLASSIAN_URL
+
+    @pytest.mark.asyncio
+    async def test_dcr_still_takes_endpoints_from_discovery(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+
+        oauth_config = h.service._resolve_oauth_config(h.server(), state)
+
+        assert oauth_config is not None
+        assert oauth_config["authorization_url"] == "https://auth.atlassian.com/authorize"
+        assert oauth_config["token_url"] == "https://auth.atlassian.com/oauth/token"

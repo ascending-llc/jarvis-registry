@@ -69,6 +69,8 @@ class SkillSyncOAuthService:
             oauth_config=oauth_config,
             flow_id=flow_id,
             redirect_uri=redirect_uri,
+            # GitHub skill-sync tokens are not MCP server tokens, so they carry no endpoint binding.
+            endpoint_binding=None,
         )
         params = urlencode(
             {

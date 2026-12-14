@@ -214,4 +214,5 @@ exclude-signatures = [
     {signature = '25e0ec0fd48ec745a70afbc78575539f027cf9b02ffd5e367155efc9f6d2b0ce', reason = 'MongoDB keyfile container path is not a credential'},
     {signature = '7098018cc88cbfa12862d0f7f4f6eefe8528776b93a6d3f014211a80b341c77a', reason = 'synthetic URL userinfo fixture in egress rejection unit test is not a credential'},
     {signature = '8cee9024b966dad8992b259710eeb330be38153bce76ab909497b1598d81ab43', reason = 'MCP session timeout keyword argument and constant name are code, not a credential'},
+    {signature = '7ead52a6be7384f1dee56f55187de814776eaeb936cf8f022d14e63f99ec68a2', reason = 'pinned SHA-256 endpoint fingerprint fixture in unit test is not a credential'},
 ]
