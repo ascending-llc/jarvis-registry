@@ -3,24 +3,28 @@ from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from beanie import PydanticObjectId
 from bson import ObjectId
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from redis.asyncio import Redis
 
 from registry.api.v1.mcp.oauth_router import _client_branding_from_meta, router
 from registry.core.config import settings
 from registry.deps import get_container, get_redis_client
+from registry.schemas.acl_schema import ResourcePermissions
 from registry.services.oauth.mcp_service import MCPService
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
+from registry_pkgs.models import ResourceType
 from registry_pkgs.oauth.errors import OAuthCoordinationError
 from registry_pkgs.oauth.refresh_lock import REFRESH_IN_PROGRESS_MESSAGE
 from registry_pkgs.oauth.schemas import OAuthFlowStatus, OAuthFlowStatusResponse
 from registry_pkgs.oauth.types import ClientBranding
 from tests.conftest import make_container_factory
 
-# Valid MongoDB ObjectId for testing (24 hex characters)
 TEST_SERVER_ID = "000000000000000000000001"
+TEST_USER_ID = "000000000000000000000002"
+TEST_FLOW_ID = f"{TEST_USER_ID}:{TEST_SERVER_ID}"
 
 # Create a mock MCP service
 mock_mcp_service = Mock(spec=MCPService)
@@ -33,7 +37,6 @@ mock_mcp_service.oauth_service = mock_oauth_service
 mock_connection_service = Mock()
 mock_mcp_service.connection_service = mock_connection_service
 
-mock_token_service = Mock()
 mock_oauth_state_store = Mock(spec=DownstreamOAuthStoreProtocol)
 mock_container = Mock()
 mock_container.reconnection_manager = Mock()
@@ -125,11 +128,11 @@ async def client():
         # Set up authenticated user context
         request.state.user = {
             "username": "test_user",
-            "user_id": "test_user",
+            "user_id": TEST_USER_ID,
             "id": "test_user_id",
-            "groups": ["registry-admin"],
-            "scopes": ["registry-admin"],
-            "is_admin": True,
+            "groups": ["jarvis-registry-read-only"],
+            "scopes": ["user-read"],
+            "is_admin": False,
         }
         request.state.is_authenticated = True
         response = await call_next(request)
@@ -145,11 +148,13 @@ async def client():
     mock_server_service = Mock()
     mock_server_service.get_server_by_id = AsyncMock(return_value=mock_server)
     mock_container.server_service = mock_server_service
+    mock_container.acl_service = Mock(check_user_permission=AsyncMock(return_value=ResourcePermissions(VIEW=True)))
     mock_container.token_service = AsyncMock()
     mock_container.token_service.delete_oauth_tokens = AsyncMock(return_value=True)
     mock_container.mcp_service = mock_mcp_service
     app.dependency_overrides[get_container] = make_container_factory(
         reconnection_manager=mock_container.reconnection_manager,
+        acl_service=mock_container.acl_service,
         server_service=mock_container.server_service,
         token_service=mock_container.token_service,
         mcp_service=mock_container.mcp_service,
@@ -159,24 +164,74 @@ async def client():
     yield TestClient(app)
 
 
+def _assert_server_view_checked() -> None:
+    mock_container.acl_service.check_user_permission.assert_awaited_once_with(
+        user_id=PydanticObjectId(TEST_USER_ID),
+        resource_type=ResourceType.MCPSERVER.value,
+        resource_id=PydanticObjectId(TEST_SERVER_ID),
+        required_permission="VIEW",
+    )
+
+
 class TestOAuthRouter:
     """Test cases for the OAuth router endpoints"""
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [("GET", "/mcp/{server_id}/oauth/initiate"), ("POST", "/mcp/oauth/refresh/{server_id}")],
+    )
+    @pytest.mark.parametrize(
+        ("server_id", "status_code", "detail"),
+        [
+            ("invalid-id", 404, "Server not found"),
+            (TEST_SERVER_ID, 403, "VIEW denied"),
+            (TEST_SERVER_ID, 503, "ACL unavailable"),
+        ],
+    )
+    def test_oauth_stops_on_server_access_error(
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        path: str,
+        server_id: str,
+        status_code: int,
+        detail: str,
+    ) -> None:
+        if status_code != 404:
+            mock_container.acl_service.check_user_permission.side_effect = HTTPException(status_code, detail)
+        oauth_service = AsyncMock()
+        monkeypatch.setattr(mock_mcp_service, "oauth_service", oauth_service)
+
+        response = client.request(method, path.format(server_id=server_id))
+
+        assert response.status_code == status_code
+        assert response.json() == {"detail": detail}
+        if status_code == 404:
+            mock_container.acl_service.check_user_permission.assert_not_called()
+        else:
+            _assert_server_view_checked()
+        mock_container.server_service.get_server_by_id.assert_not_called()
+        oauth_service.initiate_oauth_flow.assert_not_called()
+        oauth_service.validate_and_refresh_tokens.assert_not_called()
+        oauth_service.handle_reinitialize_auth.assert_not_called()
 
     def test_initiate_oauth_flow_success(self, client):
         """Test successful initiation of OAuth flow"""
         # Mock the MCP service to return a valid response
         mock_mcp_service.oauth_service.initiate_oauth_flow = make_async(
-            lambda *args, **kwargs: ("test_user-1234567890", "https://example.com/auth", None)
+            lambda *args, **kwargs: (TEST_FLOW_ID, "https://example.com/auth", None)
         )
 
         response = client.get(f"/mcp/{TEST_SERVER_ID}/oauth/initiate")
 
         assert response.status_code == 200
+        _assert_server_view_checked()
         response_data = response.json()
-        assert response_data["flowId"] == "test_user-1234567890"
+        assert response_data["flowId"] == TEST_FLOW_ID
         assert response_data["authorizationUrl"] == "https://example.com/auth"
         assert response_data["serverId"] == TEST_SERVER_ID
-        assert response_data["userId"] == "test_user"
+        assert response_data["userId"] == TEST_USER_ID
 
     def test_initiate_oauth_flow_failure(self, client):
         """Test initiation of OAuth flow with error"""
@@ -189,6 +244,7 @@ class TestOAuthRouter:
 
         assert response.status_code == 400
         assert "Failed to initiate OAuth flow" in response.json()["detail"]
+        _assert_server_view_checked()
 
     def test_get_oauth_tokens_success(self, client):
         """Test successful retrieval of OAuth tokens"""
@@ -202,10 +258,7 @@ class TestOAuthRouter:
         }
         mock_mcp_service.oauth_service.get_tokens_by_flow_id = make_async(lambda *args, **kwargs: mock_token)
 
-        # The flow_id should start with the user_id to pass the validation
-        flow_id = "test_user-1234567890"
-
-        response = client.get(f"/mcp/oauth/tokens/{flow_id}")
+        response = client.get(f"/mcp/oauth/tokens/{TEST_FLOW_ID}")
 
         assert response.status_code == 200
         response_data = response.json()
@@ -228,15 +281,13 @@ class TestOAuthRouter:
             completed=True,
             failed=False,
             server_id=TEST_SERVER_ID,
-            user_id="test_user",
+            user_id=TEST_USER_ID,
             created_at=100.0,
             completed_at=120.0,
         )
         mock_mcp_service.oauth_service.get_flow_status = make_async(lambda *args, **kwargs: mock_status)
 
-        flow_id = f"test_user:{TEST_SERVER_ID}"
-
-        response = client.get(f"/mcp/oauth/status/{flow_id}")
+        response = client.get(f"/mcp/oauth/status/{TEST_FLOW_ID}")
 
         assert response.status_code == 200
         assert response.json() == mock_status.model_dump(mode="json")
@@ -245,7 +296,7 @@ class TestOAuthRouter:
         mock_status = OAuthFlowStatusResponse(status="not_found", completed=False, failed=False)
         mock_mcp_service.oauth_service.get_flow_status = make_async(lambda *args, **kwargs: mock_status)
 
-        response = client.get(f"/mcp/oauth/status/test_user:{TEST_SERVER_ID}")
+        response = client.get(f"/mcp/oauth/status/{TEST_FLOW_ID}")
 
         assert response.status_code == 200
         assert response.json() == mock_status.model_dump(mode="json")
@@ -260,22 +311,22 @@ class TestOAuthRouter:
 
     def test_get_oauth_status_rejects_user_id_prefix_collision(self, client):
         """A user ID prefix without the flow separator must not grant ownership."""
-        response = client.get(f"/mcp/oauth/status/test_user_suffix:{TEST_SERVER_ID}")
+        response = client.get(f"/mcp/oauth/status/{TEST_USER_ID}_suffix:{TEST_SERVER_ID}")
 
         assert response.status_code == 403
 
-    def test_cancel_oauth_flow_success(self, client):
-        """Test successful cancellation of OAuth flow"""
-        # Mock successful cancellation
-        mock_mcp_service.oauth_service.cancel_oauth_flow = make_async(lambda *args, **kwargs: (True, None))
+    def test_cancel_own_oauth_flow_without_view(self, client: TestClient) -> None:
+        mock_container.acl_service.check_user_permission.side_effect = HTTPException(403, "VIEW denied")
+        mock_mcp_service.oauth_service.cancel_oauth_flow = AsyncMock(return_value=(True, None))
 
-        mock_mcp_service.connection_service.update_connection_state = AsyncMock(return_value=None)
         response = client.post(f"/mcp/oauth/cancel/{TEST_SERVER_ID}")
 
         assert response.status_code == 200
         assert response.json()["success"]
         assert response.json()["serverId"] == TEST_SERVER_ID
         assert "cancelled successfully" in response.json()["message"]
+        mock_container.acl_service.check_user_permission.assert_not_called()
+        mock_mcp_service.oauth_service.cancel_oauth_flow.assert_awaited_once_with(TEST_USER_ID, TEST_SERVER_ID)
 
     def test_cancel_oauth_flow_failure(self, client):
         """Test failed cancellation of OAuth flow"""
@@ -304,6 +355,7 @@ class TestOAuthRouter:
         assert response.json()["success"]
         assert response.json()["serverId"] == TEST_SERVER_ID
         assert "refreshed successfully" in response.json()["message"]
+        _assert_server_view_checked()
 
     def test_refresh_oauth_tokens_for_dcr_server(self, client, monkeypatch):
         """A DCR server (no config.oauth) refreshes through the real service instead of failing early."""
@@ -334,7 +386,8 @@ class TestOAuthRouter:
         response = client.post(f"/mcp/oauth/refresh/{TEST_SERVER_ID}")
 
         assert response.status_code == 200
-        refresh.assert_awaited_once_with("test_user", dcr_server)
+        _assert_server_view_checked()
+        refresh.assert_awaited_once_with(TEST_USER_ID, dcr_server)
 
     def test_refresh_oauth_tokens_failure(self, client):
         """Test failed refresh of OAuth tokens"""
@@ -347,6 +400,7 @@ class TestOAuthRouter:
 
         assert response.status_code == 400
         assert "Failed to refresh tokens" in response.json()["detail"]
+        _assert_server_view_checked()
 
     def test_refresh_oauth_tokens_coordination_error_is_retryable(self, client, monkeypatch):
         """A transient coordination failure (e.g. a double-clicked refresh) is a 503 with the retry message."""
@@ -360,6 +414,7 @@ class TestOAuthRouter:
 
         assert response.status_code == 503
         assert response.json()["detail"] == REFRESH_IN_PROGRESS_MESSAGE
+        _assert_server_view_checked()
 
     def test_oauth_callback_success(self, client):
         """Test successful OAuth callback"""
@@ -868,11 +923,8 @@ class TestOAuthRouter:
             },
         )
 
-    def test_delete_oauth_tokens_success(self, client):
-        """Test successful deletion of OAuth tokens"""
-
-        mock_mcp_service.connection_service.disconnect_user_connection = AsyncMock(return_value=True)
-        mock_token_service.delete_oauth_tokens = AsyncMock(return_value=True)
+    def test_delete_own_oauth_tokens_without_view(self, client: TestClient) -> None:
+        mock_container.acl_service.check_user_permission.side_effect = HTTPException(403, "VIEW denied")
 
         response = client.delete(f"/mcp/oauth/token/{TEST_SERVER_ID}")
 
@@ -880,17 +932,10 @@ class TestOAuthRouter:
         response_data = response.json()
         assert response_data["success"]
         assert response_data["serverId"] == TEST_SERVER_ID
-        assert response_data["userId"] == "test_user"
+        assert response_data["userId"] == TEST_USER_ID
         assert "oauth delete successfully" in response_data["message"]
-
-    def test_delete_oauth_tokens_deletes_by_server_name_through_token_service(self, client):
-        """Disconnect goes through TokenService.delete_oauth_tokens, which only touches registry:mcp:*."""
-        mock_mcp_service.connection_service.disconnect_user_connection = AsyncMock(return_value=True)
-        mock_container.token_service.delete_oauth_tokens = AsyncMock(return_value=True)
-
-        client.delete(f"/mcp/oauth/token/{TEST_SERVER_ID}")
-
-        mock_container.token_service.delete_oauth_tokens.assert_awaited_once_with("test_user", "test_server")
+        mock_container.acl_service.check_user_permission.assert_not_called()
+        mock_container.token_service.delete_oauth_tokens.assert_awaited_once_with(TEST_USER_ID, "test_server")
 
     def test_delete_oauth_tokens_failure(self, client):
         """Test failed deletion of OAuth tokens"""
@@ -904,7 +949,7 @@ class TestOAuthRouter:
         response_data = response.json()
         assert not response_data["success"]
         assert response_data["serverId"] == TEST_SERVER_ID
-        assert response_data["userId"] == "test_user"
+        assert response_data["userId"] == TEST_USER_ID
         assert "oauth delete failed" in response_data["message"]
 
 

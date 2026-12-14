@@ -389,10 +389,7 @@ async def get_server(
             required_permission="VIEW",
         )
 
-        server = await server_service.get_server_by_id(
-            server_id=server_id,
-            user_id=None,
-        )
+        server = await server_service.get_server_by_id(server_id)
         if not server:
             raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Server not found")
 

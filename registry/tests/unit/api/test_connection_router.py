@@ -1,393 +1,241 @@
-from unittest.mock import AsyncMock, Mock, patch
+from collections.abc import Iterator
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import pytest
-from bson import ObjectId
-from fastapi import Request
+from beanie import PydanticObjectId
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from registry.api.v1.mcp.connection_router import router
+from registry.api.v1.mcp import connection_router
+from registry.auth.dependencies import get_current_user
 from registry.deps import get_container
+from registry.schemas.acl_schema import ResourcePermissions
 from registry.schemas.enums import ConnectionState
+from registry.services.access_control_service import ACLService
 from registry.services.oauth.mcp_service import MCPService
+from registry.services.server_service import ServerServiceV1
+from registry_pkgs.models import ResourceType
 from registry_pkgs.oauth.errors import OAuthCoordinationError
+from registry_pkgs.oauth.oauth_service import MCPOAuthService
 from registry_pkgs.oauth.refresh_lock import REFRESH_IN_PROGRESS_MESSAGE
 from tests.conftest import make_container_factory
 
-# Valid MongoDB ObjectId for testing (24 hex characters)
-TEST_SERVER_ID = "000000000000000000000001"
+# The status map uses the canonical ObjectId even for uppercase input.
+TEST_SERVER_ID = "00000000000000000000000A"
+TEST_USER_ID = "000000000000000000000002"
 TEST_SERVER_NAME = "test_server"
-
-# Create a mock MCP service
-mock_mcp_service = Mock(spec=MCPService)
-
-# Create a mock OAuth service and attach it to MCP service
-mock_oauth_service = AsyncMock()
-mock_mcp_service.oauth_service = mock_oauth_service
-
-# Create a mock Connection service and attach it to MCP service
-mock_connection_service = AsyncMock()
-mock_mcp_service.connection_service = mock_connection_service
-
-# Mock injected server service
-mock_server_service = AsyncMock()
-
-mock_container = Mock()
-mock_container.server_service = mock_server_service
-mock_container.mcp_service = mock_mcp_service
-mock_container.status_resolver = Mock()
-
-# Mock connection status service functions
-mock_get_servers_connection_status = AsyncMock()
-mock_get_single_server_connection_status = AsyncMock()
-
-
-# Wrap all mock methods to make them async
-def make_async(func):
-    async def async_func(*args, **kwargs):
-        return func(*args, **kwargs)
-
-    return async_func
-
-
-# Make all mock methods async for oauth_service
-for attr in dir(mock_oauth_service):
-    if attr.startswith("mock_") or attr in ["handle_reinitialize_auth", "get_tokens"]:
-        continue
-
-    method = getattr(mock_oauth_service, attr, None)
-    if callable(method) and not attr.startswith("_"):
-        setattr(mock_oauth_service, attr, make_async(method))
-
-# Make all mock methods async for connection_service
-for attr in dir(mock_connection_service):
-    if attr.startswith("mock_") or attr in ["disconnect_user_connection", "create_user_connection"]:
-        continue
-
-    method = getattr(mock_connection_service, attr, None)
-    if callable(method) and not attr.startswith("_"):
-        setattr(mock_connection_service, attr, make_async(method))
-
-
-# Set up the TestClient with the necessary dependencies overridden
-@pytest.fixture
-async def client():
-    from fastapi import FastAPI
-
-    app = FastAPI()
-    app.include_router(router)
-
-    @app.middleware("http")
-    async def mock_authenticated_middleware(request: Request, call_next):
-        # Set up authenticated user context
-        request.state.user = {
-            "username": "test_user",
-            "user_id": "test_user",
-            "id": "test_user_id",
-            "groups": ["registry-admin"],
-            "scopes": ["registry-admin"],
-            "is_admin": True,
-        }
-        request.state.is_authenticated = True
-        response = await call_next(request)
-        return response
-
-    mock_container.mcp_service = mock_mcp_service
-    app.dependency_overrides[get_container] = make_container_factory(
-        server_service=mock_container.server_service,
-        mcp_service=mock_container.mcp_service,
-        status_resolver=mock_container.status_resolver,
-    )
-
-    with patch(
-        "registry.api.v1.mcp.connection_router.get_servers_connection_status", mock_get_servers_connection_status
-    ):
-        with patch(
-            "registry.api.v1.mcp.connection_router.get_single_server_connection_status",
-            mock_get_single_server_connection_status,
-        ):
-            yield TestClient(app)
+REINITIALIZE_URL = f"/mcp/{TEST_SERVER_ID}/reinitialize"
+STATUS_URL = f"/mcp/connection/status/{TEST_SERVER_ID}"
+SERVER_REQUESTS = [("POST", REINITIALIZE_URL), ("GET", STATUS_URL)]
+VIEW_ARGS = {
+    "user_id": PydanticObjectId(TEST_USER_ID),
+    "resource_type": ResourceType.MCPSERVER.value,
+    "resource_id": PydanticObjectId(TEST_SERVER_ID),
+    "required_permission": "VIEW",
+}
 
 
 class TestConnectionRouter:
-    """Test cases for the connection router endpoints"""
-
-    def test_reinitialize_server_success(self, client):
-        """Test successful reinitialization of server connection"""
-        # Mock server config
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-
-        # Mock injected server_service.get_server_by_id to return the mock server
-        mock_server_service.get_server_by_id.return_value = mock_server
-
-        # Mock connection service to successfully disconnect
-        mock_mcp_service.connection_service.disconnect_user_connection.return_value = True
-
-        # Mock OAuth service to return needs_connection=True and response data
-        mock_mcp_service.oauth_service.handle_reinitialize_auth.return_value = (True, {"status": "success"})
-
-        # Mock connection service to successfully create connection
-        mock_mcp_service.connection_service.create_user_connection.return_value = None
-
-        response = client.post(f"/mcp/{TEST_SERVER_ID}/reinitialize")
-
-        assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["status"] == "success"
-
-    def test_reinitialize_server_not_found(self, client):
-        """Test reinitialization with non-existent server"""
-        # Mock injected server_service.get_server_by_id to return None
-        mock_server_service.get_server_by_id.return_value = None
-
-        response = client.post(f"/mcp/{TEST_SERVER_ID}/reinitialize")
-
-        # Endpoint raises HTTPException 404
-        assert response.status_code == 404
-        assert "Server not found" in response.json()["detail"]
-
-    def test_reinitialize_server_disconnect_failure(self, client):
-        """Test reinitialization when disconnect fails but continues"""
-        # Mock server config
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-
-        # Mock injected server_service.get_server_by_id to return the mock server
-        mock_server_service.get_server_by_id.return_value = mock_server
-
-        # Mock connection service to fail disconnect
-        mock_mcp_service.connection_service.disconnect_user_connection.return_value = False
-
-        # Mock OAuth service to return needs_connection=True and response data
-        mock_mcp_service.oauth_service.handle_reinitialize_auth.return_value = (True, {"status": "success"})
-
-        # Mock connection service to successfully create connection
-        mock_mcp_service.connection_service.create_user_connection.return_value = None
-
-        response = client.post(f"/mcp/{TEST_SERVER_ID}/reinitialize")
-
-        # Should still succeed even if disconnect fails
-        assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["status"] == "success"
-
-    def test_reinitialize_server_oauth_failure(self, client):
-        """Test reinitialization when OAuth handling fails"""
-        # Mock server config
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-
-        # Mock injected server_service.get_server_by_id to return the mock server
-        mock_server_service.get_server_by_id.return_value = mock_server
-
-        # Mock connection service to successfully disconnect
-        mock_mcp_service.connection_service.disconnect_user_connection.return_value = True
-
-        # Mock OAuth service to raise an exception
-        mock_mcp_service.oauth_service.handle_reinitialize_auth.side_effect = Exception("OAuth error")
-
-        response = client.post(f"/mcp/{TEST_SERVER_ID}/reinitialize")
-
-        # Should return 500 internal server error
-        assert response.status_code == 500
-        assert "Internal server error" in response.json()["detail"]
-
-    def test_reinitialize_server_coordination_error_is_retryable(self, client, monkeypatch):
-        """A transient coordination failure during the auth refresh is a 503 with the retry message."""
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-        mock_server_service.get_server_by_id.return_value = mock_server
-        monkeypatch.setattr(
-            mock_mcp_service.oauth_service,
-            "handle_reinitialize_auth",
-            AsyncMock(side_effect=OAuthCoordinationError(REFRESH_IN_PROGRESS_MESSAGE)),
+    @pytest.fixture
+    def client(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+        self.acl = Mock(spec=ACLService)
+        self.acl.check_user_permission.return_value = ResourcePermissions(VIEW=True)
+        self.oauth = Mock(spec=MCPOAuthService)
+        self.servers = Mock(spec=ServerServiceV1)
+        self.server = Mock(
+            id=PydanticObjectId(TEST_SERVER_ID), serverName=TEST_SERVER_NAME, config={"oauth": {"provider": "github"}}
         )
+        self.servers.get_server_by_id.return_value = self.server
+        self.get_statuses = AsyncMock()
+        monkeypatch.setattr(connection_router, "get_servers_connection_status", self.get_statuses)
 
-        response = client.post(f"/mcp/{TEST_SERVER_ID}/reinitialize")
+        app = FastAPI()
+        app.include_router(connection_router.router)
+        app.dependency_overrides[get_current_user] = lambda: {"user_id": TEST_USER_ID}
+        app.dependency_overrides[get_container] = make_container_factory(
+            acl_service=self.acl,
+            server_service=self.servers,
+            mcp_service=MCPService(oauth_service=self.oauth),
+            status_resolver=Mock(),
+        )
+        with TestClient(app) as client:
+            yield client
+
+    def _assert_no_server_work(self) -> None:
+        self.servers.get_server_by_id.assert_not_called()
+        self.oauth.initiate_oauth_flow.assert_not_called()
+        self.oauth.validate_and_refresh_tokens.assert_not_called()
+        self.oauth.handle_reinitialize_auth.assert_not_called()
+        self.get_statuses.assert_not_called()
+
+    @pytest.mark.parametrize(("method", "url"), SERVER_REQUESTS)
+    def test_invalid_server_id_skips_acl(self, client: TestClient, method: str, url: str) -> None:
+        response = client.request(method, url.replace(TEST_SERVER_ID, "invalid-id"))
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Server not found"}
+        self.acl.check_user_permission.assert_not_called()
+        self._assert_no_server_work()
+
+    @pytest.mark.parametrize(("method", "url"), SERVER_REQUESTS)
+    @pytest.mark.parametrize(("status_code", "detail"), [(403, "VIEW denied"), (503, "ACL unavailable")])
+    def test_acl_error_stops_request(
+        self, client: TestClient, method: str, url: str, status_code: int, detail: str
+    ) -> None:
+        self.acl.check_user_permission.side_effect = HTTPException(status_code, detail)
+
+        response = client.request(method, url)
+
+        assert response.status_code == status_code
+        assert response.json() == {"detail": detail}
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+        self._assert_no_server_work()
+
+    @pytest.mark.parametrize(("method", "url"), SERVER_REQUESTS)
+    def test_server_not_found_after_view_granted(self, client: TestClient, method: str, url: str) -> None:
+        self.servers.get_server_by_id.return_value = None
+
+        response = client.request(method, url)
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Server not found"}
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+        self.servers.get_server_by_id.assert_awaited_once_with(TEST_SERVER_ID)
+        self.oauth.handle_reinitialize_auth.assert_not_awaited()
+        self.get_statuses.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("needs_connection", "payload"),
+        [(True, {"status": "success"}), (False, {"success": True, "oauth_required": True})],
+    )
+    def test_reinitialize_server_success(
+        self, client: TestClient, needs_connection: bool, payload: dict[str, bool | str]
+    ) -> None:
+        self.oauth.handle_reinitialize_auth.return_value = (needs_connection, payload)
+
+        response = client.post(REINITIALIZE_URL)
+
+        assert response.status_code == 200
+        assert response.json() == payload
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+        self.servers.get_server_by_id.assert_awaited_once_with(TEST_SERVER_ID)
+        self.oauth.handle_reinitialize_auth.assert_awaited_once_with(user_id=TEST_USER_ID, server=self.server)
+
+    def test_reinitialize_server_missing_config(self, client: TestClient) -> None:
+        self.server.config = None
+
+        response = client.post(REINITIALIZE_URL)
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": "Server config not found"}
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+        self.oauth.handle_reinitialize_auth.assert_not_awaited()
+
+    def test_reinitialize_server_oauth_failure(self, client: TestClient) -> None:
+        self.oauth.handle_reinitialize_auth.side_effect = RuntimeError("OAuth error")
+
+        response = client.post(REINITIALIZE_URL)
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Internal server error"}
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+
+    def test_reinitialize_server_coordination_error_is_retryable(self, client: TestClient) -> None:
+        self.oauth.handle_reinitialize_auth.side_effect = OAuthCoordinationError(REFRESH_IN_PROGRESS_MESSAGE)
+
+        response = client.post(REINITIALIZE_URL)
 
         assert response.status_code == 503
-        assert response.json()["detail"] == REFRESH_IN_PROGRESS_MESSAGE
+        assert response.json() == {"detail": REFRESH_IN_PROGRESS_MESSAGE}
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
 
-    def test_reinitialize_server_connection_failure(self, client):
-        """Test reinitialization when connection creation fails"""
-        # Mock server config
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-
-        # Mock injected server_service.get_server_by_id to return the mock server
-        mock_server_service.get_server_by_id.return_value = mock_server
-
-        # Mock connection service to successfully disconnect
-        mock_mcp_service.connection_service.disconnect_user_connection.return_value = True
-
-        # Mock OAuth service to return needs_connection=True and response data
-        mock_mcp_service.oauth_service.handle_reinitialize_auth.return_value = (True, {"status": "success"})
-
-        # Mock connection service to fail creating connection
-        mock_mcp_service.connection_service.create_user_connection.side_effect = Exception("Connection failed")
-
-        response = client.post(f"/mcp/{TEST_SERVER_ID}/reinitialize")
-
-        # Should return 500 internal server error
-        assert response.status_code == 500
-        assert "Internal server error" in response.json()["detail"]
-
-    def test_get_all_connection_status_success(self, client):
-        """Test successful retrieval of all connection statuses"""
-        # Mock injected server_service.list_servers to return a list of servers
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-
-        mock_server_service.list_servers.return_value = ([mock_server], 1)
-
-        # Mock get_servers_connection_status to return status as dict (not list)
-        mock_get_servers_connection_status.return_value = {
-            TEST_SERVER_ID: {
-                "connection_state": ConnectionState.CONNECTED,
-                "requires_oauth": True,
-            }
+    def test_get_server_connection_status_rechecks_view_on_each_poll(self, client: TestClient) -> None:
+        self.get_statuses.return_value = {
+            str(self.server.id): {"connection_state": ConnectionState.CONNECTED, "requires_oauth": True}
         }
 
+        response = client.get(STATUS_URL)
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "success": True,
+            "serverName": TEST_SERVER_NAME,
+            "serverId": TEST_SERVER_ID,
+            "connectionState": ConnectionState.CONNECTED,
+            "requiresOAuth": True,
+        }
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+        self.servers.get_server_by_id.assert_awaited_once_with(TEST_SERVER_ID)
+        self.get_statuses.assert_awaited_once_with(
+            user_id=TEST_USER_ID,
+            servers=[self.server],
+            mcp_service=ANY,
+            status_resolver=ANY,
+        )
+
+        self.acl.check_user_permission.side_effect = HTTPException(403, "VIEW revoked")
+        response = client.get(STATUS_URL)
+
+        assert response.status_code == 403
+        assert response.json() == {"detail": "VIEW revoked"}
+        assert self.acl.check_user_permission.await_args_list == [call(**VIEW_ARGS)] * 2
+        self.servers.get_server_by_id.assert_awaited_once_with(TEST_SERVER_ID)
+        self.get_statuses.assert_awaited_once()
+
+    def test_get_server_connection_status_failure(self, client: TestClient) -> None:
+        self.get_statuses.side_effect = RuntimeError("Status error")
+
+        response = client.get(STATUS_URL)
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": f"Failed to get connection status for {TEST_SERVER_ID}"}
+        self.acl.check_user_permission.assert_awaited_once_with(**VIEW_ARGS)
+
+    def test_get_all_connection_status_success(self, client: TestClient) -> None:
+        self.servers.list_servers.return_value = ([self.server], 1)
+        statuses = {TEST_SERVER_ID: {"connection_state": ConnectionState.CONNECTED, "requires_oauth": True}}
+        self.get_statuses.return_value = statuses
+
         response = client.get("/mcp/connection/status")
 
         assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["success"]
-        assert "connectionStatus" in response_data
-        assert isinstance(response_data["connectionStatus"], dict)
-        assert TEST_SERVER_ID in response_data["connectionStatus"]
-        assert response_data["connectionStatus"][TEST_SERVER_ID]["connection_state"] == ConnectionState.CONNECTED
-        # Connection status must only consider enabled servers (config.enabled), not the deprecated status field
-        assert mock_server_service.list_servers.call_args.kwargs.get("enabled_only") is True
+        assert response.json() == {"success": True, "connectionStatus": statuses}
+        assert self.servers.list_servers.await_args.kwargs["enabled_only"] is True
 
-    def test_get_all_connection_status_empty(self, client):
-        """Test retrieval of all connection statuses when no servers exist"""
-        # Mock injected server_service.list_servers to return empty list
-        mock_server_service.list_servers.return_value = ([], 0)
-
-        # Mock get_servers_connection_status to return empty dict (not list)
-        mock_get_servers_connection_status.return_value = {}
+    def test_get_all_connection_status_empty(self, client: TestClient) -> None:
+        self.servers.list_servers.return_value = ([], 0)
+        self.get_statuses.return_value = {}
 
         response = client.get("/mcp/connection/status")
 
         assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["success"]
-        assert "connectionStatus" in response_data
-        assert isinstance(response_data["connectionStatus"], dict)
-        assert len(response_data["connectionStatus"]) == 0
+        assert response.json() == {"success": True, "connectionStatus": {}}
 
-    def test_get_all_connection_status_failure(self, client):
-        """Test failure when retrieving all connection statuses"""
-        # Mock injected server_service.list_servers to raise an exception
-        mock_server_service.list_servers.side_effect = Exception("Database error")
+    def test_get_all_connection_status_failure(self, client: TestClient) -> None:
+        self.servers.list_servers.side_effect = RuntimeError("Database error")
 
         response = client.get("/mcp/connection/status")
 
         assert response.status_code == 500
-        assert "Failed to get connection status" in response.json()["detail"]
+        assert response.json() == {"detail": "Failed to get connection status"}
 
-    def test_get_server_connection_status_success(self, client):
-        """Test successful retrieval of single server connection status"""
-        # Mock server config
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
+    @pytest.mark.parametrize("has_tokens", [True, False])
+    def test_check_auth_values(self, client: TestClient, has_tokens: bool) -> None:
+        self.oauth.get_tokens.return_value = Mock() if has_tokens else None
 
-        # Mock injected server_service.get_server_by_id to return the mock server
-        mock_server_service.get_server_by_id.return_value = mock_server
+        response = client.get(f"/mcp/{TEST_SERVER_NAME}/auth-values")
 
-        # Mock get_single_server_connection_status to return status
-        mock_get_single_server_connection_status.return_value = {
-            "connection_state": ConnectionState.CONNECTED,
-            "requires_oauth": True,
+        assert response.status_code == 200
+        assert response.json() == {
+            "success": True,
+            "server_name": TEST_SERVER_NAME,
+            "auth_value_flags": {"oauth_tokens": has_tokens},
         }
 
-        response = client.get(f"/mcp/connection/status/{TEST_SERVER_ID}")
-
-        assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["success"]
-        assert response_data["serverName"] == TEST_SERVER_NAME
-        assert response_data["connectionState"] == ConnectionState.CONNECTED
-        assert response_data["requiresOAuth"]
-        assert response_data["serverId"] == TEST_SERVER_ID
-
-    def test_get_server_connection_status_not_found(self, client):
-        """Test retrieval of single server connection status when server not found"""
-        # Mock injected server_service.get_server_by_id to return None
-        mock_server_service.get_server_by_id.return_value = None
-
-        response = client.get(f"/mcp/connection/status/{TEST_SERVER_ID}")
-
-        assert response.status_code == 404
-        assert "Server not found" in response.json()["detail"]
-
-    def test_get_server_connection_status_failure(self, client):
-        """Test failure when retrieving single server connection status"""
-        # Mock get_server_config to return a server
-        mock_server = Mock()
-        mock_server.id = ObjectId(TEST_SERVER_ID)
-        mock_server.serverName = TEST_SERVER_NAME
-        mock_server.config = {"oauth": {"provider": "github"}}
-
-        # Mock injected server_service.get_server_by_id to return the mock server
-        mock_server_service.get_server_by_id.return_value = mock_server
-
-        mock_get_single_server_connection_status.side_effect = Exception("Status error")
-
-        response = client.get(f"/mcp/connection/status/{TEST_SERVER_ID}")
-
-        assert response.status_code == 500
-        assert f"Failed to get connection status for {TEST_SERVER_ID}" in response.json()["detail"]
-
-    def test_check_auth_values_with_tokens(self, client):
-        """Test checking auth values when OAuth tokens exist"""
-        mock_tokens = Mock()
-        mock_mcp_service.oauth_service.get_tokens.return_value = mock_tokens
-
-        response = client.get(f"/mcp/{TEST_SERVER_NAME}/auth-values")
-
-        assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["success"]
-        assert response_data["server_name"] == TEST_SERVER_NAME
-        assert response_data["auth_value_flags"]["oauth_tokens"]
-
-    def test_check_auth_values_without_tokens(self, client):
-        """Test checking auth values when no OAuth tokens exist"""
-        mock_mcp_service.oauth_service.get_tokens.return_value = None
-
-        response = client.get(f"/mcp/{TEST_SERVER_NAME}/auth-values")
-
-        assert response.status_code == 200
-        response_data = response.json()
-        assert response_data["success"]
-        assert response_data["server_name"] == TEST_SERVER_NAME
-        assert not response_data["auth_value_flags"]["oauth_tokens"]
-
-    def test_check_auth_values_failure(self, client):
-        """Test failure when checking auth values"""
-        mock_mcp_service.oauth_service.get_tokens.side_effect = Exception("Token error")
+    def test_check_auth_values_failure(self, client: TestClient) -> None:
+        self.oauth.get_tokens.side_effect = RuntimeError("Token error")
 
         response = client.get(f"/mcp/{TEST_SERVER_NAME}/auth-values")
 
         assert response.status_code == 500
-        assert f"Failed to check auth values for {TEST_SERVER_NAME}" in response.json()["detail"]
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+        assert response.json() == {"detail": f"Failed to check auth values for {TEST_SERVER_NAME}"}
