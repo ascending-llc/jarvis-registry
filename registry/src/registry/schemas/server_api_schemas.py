@@ -53,6 +53,43 @@ def _validate_oauth_value(oauth: dict[str, Any] | None) -> dict[str, Any] | None
     return oauth
 
 
+# Endpoints a static (pre-registered) OAuth client must pin, as (stored snake_case, API camelCase) names.
+STATIC_CLIENT_REQUIRED_OAUTH_ENDPOINTS: tuple[tuple[str, str], ...] = (
+    ("authorization_url", "authorizationUrl"),
+    ("token_url", "tokenUrl"),
+)
+
+
+def _oauth_field(oauth: dict[str, Any], snake_key: str) -> Any:
+    """Read an OAuth field given in either snake_case or camelCase."""
+    for key, value in oauth.items():
+        if isinstance(key, str) and to_snake_case(key) == snake_key:
+            return value
+    return None
+
+
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def validate_static_client_oauth_endpoints(oauth: dict[str, Any] | None) -> None:
+    """Reject an OAuth config with a static client ID but no pinned authorization/token endpoints.
+
+    A static client's credentials must only go to endpoints stored at registration time, never to
+    endpoints discovered at runtime. Keyed on the client ID alone: a public client (no secret) still
+    sends authorization codes to the token endpoint. Accepts snake_case or camelCase keys, so it can
+    check a request body or a stored (merged) config.
+
+    Raises:
+        ValueError: If the client ID is set and an endpoint is missing or empty.
+    """
+    if not isinstance(oauth, dict) or _is_blank(_oauth_field(oauth, "client_id")):
+        return
+    missing = [api for snake, api in STATIC_CLIENT_REQUIRED_OAUTH_ENDPOINTS if _is_blank(_oauth_field(oauth, snake))]
+    if missing:
+        raise ValueError(f"OAuth configs with a clientId must include {', '.join(missing)}")
+
+
 class ServerCreateRequest(APIBaseModel):
     """Request schema for creating a new server"""
 
@@ -105,6 +142,7 @@ class ServerCreateRequest(APIBaseModel):
     @field_validator("oauth")
     @classmethod
     def validate_oauth(cls, v):
+        validate_static_client_oauth_endpoints(v)
         return _validate_oauth_value(v)
 
 

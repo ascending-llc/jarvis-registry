@@ -68,6 +68,7 @@ from ..core.telemetry_decorators import track_tool_discovery
 from ..schemas.server_api_schemas import (
     ServerCreateRequest,
     ServerUpdateRequest,
+    validate_static_client_oauth_endpoints,
 )
 from ..utils.crypto_utils import encrypt_auth_fields
 from ..utils.mcp_headers import build_complete_headers_for_server
@@ -933,6 +934,11 @@ class ServerServiceV1:
 
         if changed and not can_change_endpoints:
             raise EndpointChangeForbiddenException(changed)
+
+        # Check the merged config so a partial oauth update cannot clear a stored endpoint, while a body
+        # that omits endpoints already stored still passes. Untouched oauth configs are not re-checked.
+        if data.oauth is not None:
+            validate_static_client_oauth_endpoints(updated_config.get("oauth"))
 
         if changed:
             missing_credentials: list[str] = []
