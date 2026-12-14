@@ -15,6 +15,7 @@ interface AuthenticationConfigProps {
   isEditMode?: boolean;
   isReadOnly?: boolean;
   canChangeEndpoints?: boolean;
+  onSecretChange?: (field: 'key' | 'clientSecret') => void;
   hasOauth?: boolean;
   autoFillOnLoad?: boolean;
 }
@@ -41,6 +42,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
   isEditMode = false,
   isReadOnly = false,
   canChangeEndpoints = true,
+  onSecretChange,
   hasOauth = false,
   autoFillOnLoad = false,
 }) => {
@@ -197,6 +199,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
                   placeholder={isEditMode && !isApiKeyDirty && config.key ? config.key : '...'}
                   onChange={e => {
                     setIsApiKeyDirty(true);
+                    onSecretChange?.('key');
                     updateConfig({ key: e.target.value });
                   }}
                   helperText={API_KEY_HINTS[headerFormat]}
@@ -289,6 +292,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
                         }
                         onChange={e => {
                           setIsClientSecretDirty(true);
+                          onSecretChange?.('clientSecret');
                           updateConfig({ clientSecret: e.target.value });
                         }}
                         helperText='Required for static clients. Never share this value.'

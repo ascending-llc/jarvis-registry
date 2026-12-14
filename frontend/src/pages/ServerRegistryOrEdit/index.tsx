@@ -45,7 +45,11 @@ const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   return { ...DEFAULT_AUTH_CONFIG };
 };
 
-const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | null): Record<string, unknown> => {
+const processDataByAuthType = (
+  data: ServerConfig,
+  originalData: ServerConfig | null,
+  dirtySecrets: { key: boolean; clientSecret: boolean },
+): Record<string, unknown> => {
   const baseData: Partial<Server> = {
     title: data.title,
     description: data.description,
@@ -66,7 +70,7 @@ const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | 
           authorizationType: data.authConfig.authorizationType,
           ...(data.authConfig.source !== 'user' &&
           data.authConfig.key &&
-          data.authConfig.key !== originalData?.authConfig?.key
+          (dirtySecrets.key || data.authConfig.key !== originalData?.authConfig?.key)
             ? { key: data.authConfig.key }
             : {}),
           ...(data.authConfig.authorizationType === 'custom' && data.authConfig.customHeader
@@ -83,7 +87,7 @@ const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | 
           ? null
           : {
               clientId: data.authConfig.clientId,
-              ...(data.authConfig.clientSecret !== originalData?.authConfig?.clientSecret
+              ...(dirtySecrets.clientSecret || data.authConfig.clientSecret !== originalData?.authConfig?.clientSecret
                 ? { clientSecret: data.authConfig.clientSecret }
                 : {}),
               authorizationUrl: data.authConfig.authorizationUrl,
@@ -131,6 +135,10 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
   const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ServerConfig>(INIT_DATA);
   const [originalData, setOriginalData] = useState<ServerConfig | null>(null);
+  const [dirtySecrets, setDirtySecrets] = useState<{ key: boolean; clientSecret: boolean }>({
+    key: false,
+    clientSecret: false,
+  });
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
@@ -178,6 +186,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       setServerDetail(result);
       setDetailVersion(v => v + 1);
       setFormData(data);
+      setDirtySecrets({ key: false, clientSecret: false });
       setErrors({});
       setOriginalData(data);
     } catch (error: unknown) {
@@ -279,6 +288,11 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     }
   };
 
+  const handleSecretChange = (field: 'key' | 'clientSecret') => {
+    setDirtySecrets(prev => (prev[field] ? prev : { ...prev, [field]: true }));
+    setErrors(prev => (prev[field] ? { ...prev, [field]: undefined } : prev));
+  };
+
   const handleDelete = async () => {
     if (!id) return;
     try {
@@ -300,7 +314,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     if (!validate()) return;
 
     setLoading(true);
-    const data: any = processDataByAuthType(formData, originalData);
+    const data: any = processDataByAuthType(formData, originalData, dirtySecrets);
     try {
       if (isEditMode) {
         const result = await SERVICES.SERVER.updateServer(id, data);
@@ -411,6 +425,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                 serverDetail={serverDetail}
                 autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly && canChangeEndpoints}
                 canChangeEndpoints={canChangeEndpoints}
+                onSecretChange={handleSecretChange}
                 updateField={updateField}
                 errors={errors}
                 isEditMode={isEditMode}

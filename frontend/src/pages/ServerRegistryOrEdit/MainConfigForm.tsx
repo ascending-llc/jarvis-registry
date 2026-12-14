@@ -13,6 +13,7 @@ interface MainConfigFormProps {
   serverDetail: GetServersDetailResponse | null;
   autoFillOAuthOnLoad: boolean;
   canChangeEndpoints?: boolean;
+  onSecretChange?: (field: 'key' | 'clientSecret') => void;
   isEditMode?: boolean;
   updateField: (field: keyof ServerConfig, value: any) => void;
   errors?: Record<string, string | undefined>;
@@ -24,6 +25,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
   serverDetail,
   autoFillOAuthOnLoad,
   canChangeEndpoints = true,
+  onSecretChange,
   isEditMode,
   updateField,
   errors,
@@ -215,6 +217,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
         isEditMode={isEditMode}
         isReadOnly={isReadOnly}
         canChangeEndpoints={canChangeEndpoints}
+        onSecretChange={onSecretChange}
         hasOauth={!!serverDetail?.oauth}
         autoFillOnLoad={autoFillOAuthOnLoad}
       />

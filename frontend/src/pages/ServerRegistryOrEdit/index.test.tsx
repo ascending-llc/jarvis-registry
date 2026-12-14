@@ -618,3 +618,45 @@ test('renders custom headers security warning', async () => {
     ),
   ).toBeTruthy();
 });
+
+test('re-entering an unchanged short secret (<=6 chars) submits it after credential_reentry_required', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    apiKey: { source: 'admin', authorizationType: 'bearer', key: 'abc123' },
+  });
+  api.updateServer
+    .mockRejectedValueOnce({
+      httpStatus: 400,
+      detail: {
+        error: 'credential_reentry_required',
+        message: "Re-enter stored credentials when changing a server's URL or OAuth endpoints",
+        fields: ['apiKey.key'],
+      },
+    })
+    .mockResolvedValueOnce({ ...native, url: 'https://new.example.com/mcp' });
+
+  renderPage('?id=native');
+  const urlInput = await screen.findByDisplayValue(native.url);
+  fireEvent.change(urlInput, { target: { value: 'https://new.example.com/mcp' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  expect(await screen.findByText("Re-enter this secret: the server's endpoint changed")).toBeTruthy();
+
+  // Re-enter the exact same <=6 char secret (which backend returns unmasked, equal to originalData).
+  const keyInput = screen.getByPlaceholderText('abc123');
+  fireEvent.change(keyInput, { target: { value: 'abc123' } });
+  expect(screen.queryByText("Re-enter this secret: the server's endpoint changed")).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  expect(api.updateServer).toHaveBeenLastCalledWith(
+    native.id,
+    expect.objectContaining({
+      url: 'https://new.example.com/mcp',
+      apiKey: expect.objectContaining({ key: 'abc123' }),
+    }),
+  );
+});
