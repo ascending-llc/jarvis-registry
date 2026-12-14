@@ -863,7 +863,16 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
     mock_acl_service.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True, EDIT=True))
     mock_server_service = MagicMock()
     mock_server_service.update_server = AsyncMock(
-        side_effect=EndpointChangeForbiddenException(["url", "oauth.token_url"])
+        side_effect=EndpointChangeForbiddenException(
+            [
+                "url",
+                "oauth.authorization_url",
+                "oauth.token_url",
+                "oauth.issuer",
+                "oauth.resource",
+                "oauth.additional_params",
+            ]
+        )
     )
 
     with patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client:
@@ -881,7 +890,14 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
     assert excinfo.value.detail == {
         "error": "insufficient_permissions",
         "message": "Only owners can change a server's URL or OAuth endpoints",
-        "fields": ["url", "oauth.token_url"],
+        "fields": [
+            "url",
+            "oauth.authorizationUrl",
+            "oauth.tokenUrl",
+            "oauth.issuer",
+            "oauth.resource",
+            "oauth.additionalParams",
+        ],
     }
     mock_server_service.schedule_vector_sync.assert_not_called()
 

@@ -56,7 +56,7 @@ Content-Type: application/json
   "detail": {
     "error": "insufficient_permissions",
     "message": "Only owners can change a server's URL or OAuth endpoints",
-    "fields": ["url", "oauth.token_url"]
+    "fields": ["url", "oauth.tokenUrl"]
   }
 }
 ```
