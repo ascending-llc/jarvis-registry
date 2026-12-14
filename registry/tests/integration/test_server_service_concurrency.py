@@ -233,7 +233,9 @@ async def test_patch_in_transaction(
         pytest.raises(PyMongoError) if race != "before-load" else nullcontext() as error,
     ):
         async with mongo.start_session() as session, await session.start_transaction():
-            await service.update_server(str(server.id), ServerUpdateRequest(path="/updated"), session=session)
+            await service.update_server(
+                str(server.id), ServerUpdateRequest(path="/updated"), session=session, can_change_endpoints=True
+            )
 
     if race != "before-load":
         assert error.value.has_error_label("TransientTransactionError")

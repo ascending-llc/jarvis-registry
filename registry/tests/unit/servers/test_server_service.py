@@ -1148,7 +1148,7 @@ class TestReindexGate:
         service.get_server_by_id = AsyncMock()
 
         with pytest.raises(EmbeddingReindexInProgressException):
-            await service.update_server(server_id="srv-gated", data=ServerUpdateRequest())
+            await service.update_server(server_id="srv-gated", data=ServerUpdateRequest(), can_change_endpoints=True)
         service.get_server_by_id.assert_not_called()
 
     async def test_delete_server_raises_before_lookup(self):
@@ -1190,7 +1190,7 @@ class TestReindexGate:
 
         # Gate off -> proceeds to the normal "not found" path instead of raising the gate error.
         with pytest.raises(ValueError, match="not found"):
-            await service.update_server(server_id="srv-gated", data=ServerUpdateRequest())
+            await service.update_server(server_id="srv-gated", data=ServerUpdateRequest(), can_change_endpoints=True)
 
 
 @pytest.mark.unit
@@ -1519,7 +1519,7 @@ class TestRegistryOAuthLifecycleOnUpdate:
             patch("registry.services.server_service.guarded_set", AsyncMock(side_effect=record_config)) as write,
             patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
         ):
-            await service.update_server(server_id=str(server.id), data=data)
+            await service.update_server(server_id=str(server.id), data=data, can_change_endpoints=True)
         write.assert_awaited_once_with(
             server,
             expected={"updatedAt": server.updatedAt},
@@ -1541,7 +1541,10 @@ class TestRegistryOAuthLifecycleOnUpdate:
             pytest.raises(ConcurrentModificationException),
         ):
             await service.update_server(
-                str(server.id), ServerUpdateRequest(url="https://mcp.example.com/v2"), session=session
+                str(server.id),
+                ServerUpdateRequest(url="https://mcp.example.com/v2"),
+                session=session,
+                can_change_endpoints=True,
             )
 
         guarded_write.assert_awaited_once_with(
@@ -1827,7 +1830,9 @@ async def test_update_server_persists_marker_in_same_write_and_resets_attempts(g
     collection = Mock(update_one=AsyncMock())
     saved = _record_marker(guarded_write)
     with patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)):
-        _server, plan = await service.update_server(server_id=str(server.id), data=ServerUpdateRequest(title="New"))
+        _server, plan = await service.update_server(
+            server_id=str(server.id), data=ServerUpdateRequest(title="New"), can_change_endpoints=True
+        )
 
     assert saved == [(plan.marker, 0)]
     assert plan.doc is server
@@ -2052,7 +2057,7 @@ class TestRetrieveFromServerCapture:
             patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
             pytest.raises(EgressDeniedError, match="blocked network address"),
         ):
-            await service.update_server(str(server.id), req, user_id="user-1")
+            await service.update_server(str(server.id), req, user_id="user-1", can_change_endpoints=True)
 
         guarded_write.assert_not_awaited()
 
@@ -2070,7 +2075,7 @@ class TestRetrieveFromServerCapture:
             patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
             patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
         ):
-            await service.update_server(str(server.id), req, user_id="user-1")
+            await service.update_server(str(server.id), req, user_id="user-1", can_change_endpoints=True)
 
         validate_url.assert_not_awaited()
 
@@ -2089,7 +2094,7 @@ class TestRetrieveFromServerCapture:
             patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
             patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
         ):
-            await service.update_server(str(server.id), req, user_id="user-1")
+            await service.update_server(str(server.id), req, user_id="user-1", can_change_endpoints=True)
 
         validate_url.assert_not_awaited()
 
@@ -2247,3 +2252,391 @@ class TestListPromptCatalog:
             pytest.raises(PyMongoError, match="db down"),
         ):
             await service.list_prompt_catalog([str(PydanticObjectId())])
+
+
+@pytest.mark.unit
+@pytest.mark.servers
+@pytest.mark.asyncio
+class TestUpdateServerEndpointProtection:
+    """Owner gate, credential re-entry, and registryOAuth unset on endpoint edits (AS-2079)."""
+
+    def _make_service(self) -> ServerServiceV1:
+        return ServerServiceV1(user_service=Mock(), token_service=Mock(), oauth_service=Mock(), mcp_server_repo=None)
+
+    def _make_server(self, config: dict) -> ExtendedMCPServer:
+        server = ExtendedMCPServer.model_construct(
+            id=PydanticObjectId(),
+            serverName="srv",
+            path="/srv",
+            tags=["old"],
+            numTools=0,
+            config=config,
+            registryOAuth=Mock(),
+            federationRefId=None,
+            federationMetadata=None,
+            updatedAt=datetime.now(UTC),
+            vectorContentHash="h1",
+            vectorSyncPendingAt=None,
+            vectorSyncAttempts=0,
+        )
+        return server
+
+    @pytest.mark.parametrize(
+        ("update_kwargs", "expected_field"),
+        [
+            ({"url": "https://evil.example/mcp"}, "url"),
+            ({"oauth": {"authorizationUrl": "https://evil.example/auth"}}, "oauth.authorization_url"),
+            ({"oauth": {"tokenUrl": "https://evil.example/token"}}, "oauth.token_url"),
+            ({"oauth": {"issuer": "https://evil.example"}}, "oauth.issuer"),
+            ({"oauth": {"resource": "https://evil.example/mcp"}}, "oauth.resource"),
+            ({"oauth": {"additionalParams": {"prompt": "login"}}}, "oauth.additional_params"),
+        ],
+    )
+    async def test_non_owner_cannot_change_endpoint_fields(
+        self, guarded_write: AsyncMock, update_kwargs: dict, expected_field: str
+    ) -> None:
+        from registry_pkgs.core.exceptions import EndpointChangeForbiddenException
+
+        service = self._make_service()
+        original_config = {
+            "url": "https://real.example/mcp",
+            "requiresOAuth": True,
+            "oauth": {
+                "authorization_url": "https://auth.example/authorize",
+                "token_url": "https://auth.example/token",
+                "issuer": "https://auth.example",
+                "resource": "https://real.example/mcp",
+                "additional_params": {"prompt": "consent"},
+                "client_secret": "enc-secret",
+            },
+        }
+        server = self._make_server(original_config)
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+            pytest.raises(EndpointChangeForbiddenException) as excinfo,
+        ):
+            await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(**update_kwargs),
+                can_change_endpoints=False,
+            )
+
+        assert excinfo.value.fields == [expected_field]
+        guarded_write.assert_not_awaited()
+        validate_url.assert_not_awaited()
+        collection.update_one.assert_not_awaited()
+        assert server.config == original_config
+
+    async def test_non_owner_frontend_shaped_noop_save_succeeds_and_preserves_secrets(
+        self, guarded_write: AsyncMock
+    ) -> None:
+        service = self._make_service()
+        initial_registry_oauth = Mock()
+        server = self._make_server(
+            {
+                "title": "Old",
+                "url": "https://real.example/mcp",
+                "requiresOAuth": True,
+                "oauth": {
+                    "client_id": "cid",
+                    "client_secret": "encrypted-secret",
+                    "authorization_url": "https://auth.example/authorize",
+                    "token_url": "https://auth.example/token",
+                    "scope": "read",
+                },
+            }
+        )
+        server.registryOAuth = initial_registry_oauth
+        collection = Mock(update_one=AsyncMock())
+        # Mirrors frontend processDataByAuthType: resends url + camelCase OAuth endpoints without clientSecret.
+        req = ServerUpdateRequest(
+            title="New Title",
+            tags=["new-tag"],
+            url="https://real.example/mcp",
+            requiresOauth=True,
+            apiKey=None,
+            oauth={
+                "clientId": "cid",
+                "authorizationUrl": "https://auth.example/authorize",
+                "tokenUrl": "https://auth.example/token",
+                "scope": "read",
+            },
+        )
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+            patch("registry.services.server_service.encrypt_auth_fields", side_effect=lambda c: c),
+        ):
+            updated_server, _ = await service.update_server(str(server.id), req, can_change_endpoints=False)
+
+        guarded_write.assert_awaited_once()
+        validate_url.assert_not_awaited()
+        collection.update_one.assert_not_awaited()
+        assert updated_server.config["title"] == "New Title"
+        assert updated_server.config["oauth"]["client_secret"] == "encrypted-secret"
+        assert updated_server.registryOAuth is initial_registry_oauth
+
+    async def test_owner_url_change_on_apikey_server_requires_key_reentry(self, guarded_write: AsyncMock) -> None:
+        from registry_pkgs.core.exceptions import CredentialReentryRequiredException
+
+        service = self._make_service()
+        server = self._make_server(
+            {
+                "url": "https://old.example/mcp",
+                "apiKey": {"source": "admin", "authorization_type": "bearer", "key": "encrypted-key"},
+            }
+        )
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+            pytest.raises(CredentialReentryRequiredException) as excinfo,
+        ):
+            await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(url="https://new.example/mcp"),
+                can_change_endpoints=True,
+            )
+
+        assert excinfo.value.fields == ["apiKey.key"]
+        guarded_write.assert_not_awaited()
+        validate_url.assert_not_awaited()
+
+    async def test_owner_token_url_change_on_static_oauth_requires_client_secret_reentry(
+        self, guarded_write: AsyncMock
+    ) -> None:
+        from registry_pkgs.core.exceptions import CredentialReentryRequiredException
+
+        service = self._make_service()
+        server = self._make_server(
+            {
+                "url": "https://real.example/mcp",
+                "requiresOAuth": True,
+                "oauth": {
+                    "client_id": "cid",
+                    "client_secret": "encrypted-client-secret",
+                    "authorization_url": "https://auth.example/authorize",
+                    "token_url": "https://auth.example/token",
+                },
+            }
+        )
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            pytest.raises(CredentialReentryRequiredException) as excinfo,
+        ):
+            await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(oauth={"tokenUrl": "https://new-auth.example/token"}),
+                can_change_endpoints=True,
+            )
+
+        assert excinfo.value.fields == ["oauth.clientSecret"]
+        guarded_write.assert_not_awaited()
+
+    async def test_owner_url_change_with_new_apikey_succeeds_and_encrypts_new_key(
+        self, guarded_write: AsyncMock
+    ) -> None:
+        from registry.utils.crypto_utils import decrypt_auth_fields
+
+        service = self._make_service()
+        server = self._make_server(
+            {
+                "url": "https://old.example/mcp",
+                "apiKey": {"source": "admin", "authorization_type": "bearer", "key": "old-key"},
+            }
+        )
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+        ):
+            updated_server, _ = await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(
+                    url="https://new.example/mcp",
+                    apiKey={"source": "admin", "authorizationType": "bearer", "key": "brand-new-secret"},
+                ),
+                can_change_endpoints=True,
+            )
+
+        validate_url.assert_awaited_once_with("https://new.example/mcp")
+        guarded_write.assert_awaited_once()
+        decrypted = decrypt_auth_fields(updated_server.config)
+        assert decrypted["apiKey"]["key"] == "brand-new-secret"
+
+    async def test_owner_url_change_removing_apikey_does_not_require_reentry(self, guarded_write: AsyncMock) -> None:
+        service = self._make_service()
+        server = self._make_server(
+            {
+                "url": "https://old.example/mcp",
+                "apiKey": {"source": "admin", "authorization_type": "bearer", "key": "old-key"},
+            }
+        )
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()),
+        ):
+            updated_server, _ = await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(url="https://new.example/mcp", apiKey=None),
+                can_change_endpoints=True,
+            )
+
+        guarded_write.assert_awaited_once()
+        assert "apiKey" not in updated_server.config
+
+    @pytest.mark.parametrize(
+        "update_kwargs",
+        [
+            {"url": "https://new.example/mcp"},
+            {"oauth": {"authorizationUrl": "https://new.example/authorize"}},
+            {"oauth": {"tokenUrl": "https://new.example/token"}},
+            {"oauth": {"issuer": "https://new.example"}},
+            {"oauth": {"resource": "https://new.example/mcp"}},
+            {"oauth": {"additionalParams": {"prompt": "login"}}},
+        ],
+    )
+    async def test_every_endpoint_field_change_unsets_registry_oauth(
+        self, guarded_write: AsyncMock, update_kwargs: dict
+    ) -> None:
+        service = self._make_service()
+        server = self._make_server(
+            {
+                "url": "https://real.example/mcp",
+                "requiresOAuth": True,
+                "oauth": {
+                    "client_id": "cid",
+                    "authorization_url": "https://auth.example/authorize",
+                    "token_url": "https://auth.example/token",
+                    "issuer": "https://auth.example",
+                    "resource": "https://real.example/mcp",
+                    "additional_params": {"prompt": "consent"},
+                },
+            }
+        )
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()),
+            patch("registry.services.server_service.encrypt_auth_fields", side_effect=lambda c: c),
+        ):
+            updated_server, _ = await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(**update_kwargs),
+                can_change_endpoints=True,
+            )
+
+        collection.update_one.assert_awaited_once_with(
+            {"_id": server.id}, {"$unset": {"registryOAuth": ""}}, session=None
+        )
+        assert updated_server.registryOAuth is None
+
+    async def test_non_owner_cannot_switch_auth_mode_touching_oauth_endpoints(self, guarded_write: AsyncMock) -> None:
+        from registry_pkgs.core.exceptions import EndpointChangeForbiddenException
+
+        service = self._make_service()
+
+        # apiKey -> static OAuth
+        apikey_server = self._make_server(
+            {
+                "url": "https://real.example/mcp",
+                "apiKey": {"source": "admin", "authorization_type": "bearer", "key": "enc-key"},
+            }
+        )
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=apikey_server)),
+            pytest.raises(EndpointChangeForbiddenException) as excinfo,
+        ):
+            await service.update_server(
+                str(apikey_server.id),
+                ServerUpdateRequest(
+                    apiKey=None,
+                    requiresOauth=True,
+                    oauth={
+                        "authorizationUrl": "https://auth.example/authorize",
+                        "tokenUrl": "https://auth.example/token",
+                    },
+                ),
+                can_change_endpoints=False,
+            )
+        assert excinfo.value.fields == ["oauth.authorization_url", "oauth.token_url"]
+
+        # static OAuth -> DCR (oauth=None removes stored OAuth endpoints)
+        static_oauth_server = self._make_server(
+            {
+                "url": "https://real.example/mcp",
+                "requiresOAuth": True,
+                "oauth": {
+                    "authorization_url": "https://auth.example/authorize",
+                    "token_url": "https://auth.example/token",
+                },
+            }
+        )
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=static_oauth_server)),
+            pytest.raises(EndpointChangeForbiddenException) as excinfo2,
+        ):
+            await service.update_server(
+                str(static_oauth_server.id),
+                ServerUpdateRequest(oauth=None, requiresOauth=True),
+                can_change_endpoints=False,
+            )
+        assert excinfo2.value.fields == ["oauth.authorization_url", "oauth.token_url"]
+        guarded_write.assert_not_awaited()
+
+    async def test_owner_token_url_change_with_new_client_secret_succeeds_and_encrypts_secret(
+        self, guarded_write: AsyncMock
+    ) -> None:
+        from registry.utils.crypto_utils import decrypt_auth_fields
+
+        service = self._make_service()
+        server = self._make_server(
+            {
+                "url": "https://real.example/mcp",
+                "requiresOAuth": True,
+                "oauth": {
+                    "client_id": "cid",
+                    "client_secret": "old-secret",
+                    "authorization_url": "https://auth.example/authorize",
+                    "token_url": "https://auth.example/token",
+                },
+            }
+        )
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()),
+        ):
+            updated_server, _ = await service.update_server(
+                str(server.id),
+                ServerUpdateRequest(
+                    oauth={
+                        "tokenUrl": "https://new-auth.example/token",
+                        "clientSecret": "brand-new-client-secret",
+                    }
+                ),
+                can_change_endpoints=True,
+            )
+
+        guarded_write.assert_awaited_once()
+        collection.update_one.assert_awaited_once_with(
+            {"_id": server.id}, {"$unset": {"registryOAuth": ""}}, session=None
+        )
+        decrypted = decrypt_auth_fields(updated_server.config)
+        assert decrypted["oauth"]["client_secret"] == "brand-new-client-secret"

@@ -785,8 +785,9 @@ async def test_update_server_route_schedules_vector_sync_after_commit(sample_use
 async def test_update_server_route_leaves_url_validation_to_the_service(sample_user_context):
     """The route doesn't resolve the URL itself: the service validates it only when it changes, after the ACL check."""
     events: list[str] = []
+    perms = ResourcePermissions(VIEW=True, EDIT=True, DELETE=False, SHARE=False)
     mock_acl_service = MagicMock()
-    mock_acl_service.check_user_permission = AsyncMock(side_effect=lambda **_: events.append("acl") or MagicMock())
+    mock_acl_service.check_user_permission = AsyncMock(side_effect=lambda **_: events.append("acl") or perms)
     mock_server_service = MagicMock()
     mock_server_service.update_server = AsyncMock(
         side_effect=lambda **_: events.append("service") or (_fake_mcp_server(enabled=True), MagicMock())
@@ -815,7 +816,103 @@ async def test_update_server_route_leaves_url_validation_to_the_service(sample_u
         data=data,
         user_id=sample_user_context["user_id"],
         session=mock_session,
+        can_change_endpoints=False,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("share", [True, False])
+async def test_update_server_route_passes_share_as_can_change_endpoints(sample_user_context, share: bool):
+    perms = ResourcePermissions(VIEW=True, EDIT=True, DELETE=share, SHARE=share)
+    mock_acl_service = MagicMock()
+    mock_acl_service.check_user_permission = AsyncMock(return_value=perms)
+    plan = MagicMock()
+    mock_server_service = MagicMock()
+    mock_server_service.update_server = AsyncMock(return_value=(_fake_mcp_server(enabled=True), plan))
+    server_id = str(PydanticObjectId())
+    data = ServerUpdateRequest(title="Renamed")
+
+    with (
+        patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client,
+        patch("registry.api.v1.server.server_routes.convert_to_detail", return_value="ok"),
+    ):
+        mock_session = _mock_mongo_transaction(mock_get_client)
+        result = await update_server(
+            server_id=server_id,
+            data=data,
+            user_context=sample_user_context,
+            acl_service=mock_acl_service,
+            server_service=mock_server_service,
+        )
+
+    assert result == "ok"
+    mock_server_service.update_server.assert_awaited_once_with(
+        server_id=server_id,
+        data=data,
+        user_id=sample_user_context["user_id"],
+        session=mock_session,
+        can_change_endpoints=share,
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_user_context):
+    from registry_pkgs.core.exceptions import EndpointChangeForbiddenException
+
+    mock_acl_service = MagicMock()
+    mock_acl_service.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True, EDIT=True))
+    mock_server_service = MagicMock()
+    mock_server_service.update_server = AsyncMock(
+        side_effect=EndpointChangeForbiddenException(["url", "oauth.token_url"])
+    )
+
+    with patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client:
+        _mock_mongo_transaction(mock_get_client)
+        with pytest.raises(HTTPException) as excinfo:
+            await update_server(
+                server_id=str(PydanticObjectId()),
+                data=ServerUpdateRequest(url="https://evil.example/mcp"),
+                user_context=sample_user_context,
+                acl_service=mock_acl_service,
+                server_service=mock_server_service,
+            )
+
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.detail == {
+        "error": "insufficient_permissions",
+        "message": "Only owners can change a server's URL or OAuth endpoints",
+        "fields": ["url", "oauth.token_url"],
+    }
+    mock_server_service.schedule_vector_sync.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_server_route_maps_credential_reentry_required_to_400(sample_user_context):
+    from registry_pkgs.core.exceptions import CredentialReentryRequiredException
+
+    mock_acl_service = MagicMock()
+    mock_acl_service.check_user_permission = AsyncMock(
+        return_value=ResourcePermissions(VIEW=True, EDIT=True, DELETE=True, SHARE=True)
+    )
+    mock_server_service = MagicMock()
+    mock_server_service.update_server = AsyncMock(side_effect=CredentialReentryRequiredException(["apiKey.key"]))
+
+    with patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client:
+        _mock_mongo_transaction(mock_get_client)
+        with pytest.raises(HTTPException) as excinfo:
+            await update_server(
+                server_id=str(PydanticObjectId()),
+                data=ServerUpdateRequest(url="https://new.example/mcp"),
+                user_context=sample_user_context,
+                acl_service=mock_acl_service,
+                server_service=mock_server_service,
+            )
+
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail["error"] == "credential_reentry_required"
+    assert excinfo.value.detail["fields"] == ["apiKey.key"]
+    assert excinfo.value.detail["message"]
+    mock_server_service.schedule_vector_sync.assert_not_called()
 
 
 @pytest.mark.asyncio

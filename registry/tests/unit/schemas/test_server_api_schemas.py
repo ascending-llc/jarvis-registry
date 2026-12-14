@@ -239,3 +239,46 @@ def test_auth_or_endpoint_edit_clears_capture_before_new_credentials_are_used(up
     updated = _update_config_from_request(config, ServerUpdateRequest(**update))
     assert updated["resources"] == []
     assert RESOURCE_CAPTURE_KEY not in updated
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    [
+        "state",
+        "STATE",
+        "code_challenge",
+        "codeChallenge",
+        "code_challenge_method",
+        "codeChallengeMethod",
+        "redirect_uri",
+        "Redirect_Uri",
+        "redirectUri",
+        "client_id",
+        "clientId",
+        "response_type",
+        "responseType",
+    ],
+)
+@pytest.mark.parametrize(
+    "container_key", ["additionalParams", "additional_params", "AdditionalParams", "ADDITIONAL_PARAMS"]
+)
+def test_oauth_additional_params_rejects_reserved_keys(reserved_key: str, container_key: str) -> None:
+    from pydantic import ValidationError
+
+    from registry.schemas.server_api_schemas import ServerCreateRequest, ServerUpdateRequest
+
+    oauth_payload = {container_key: {reserved_key: "injected"}}
+    with pytest.raises(ValidationError, match="reserved parameter"):
+        ServerCreateRequest(title="Srv", path="/srv", oauth=oauth_payload)
+    with pytest.raises(ValidationError, match="reserved parameter"):
+        ServerUpdateRequest(oauth=oauth_payload)
+
+
+def test_oauth_additional_params_allows_non_reserved_keys() -> None:
+    from registry.schemas.server_api_schemas import ServerCreateRequest, ServerUpdateRequest
+
+    oauth_payload = {"additionalParams": {"prompt": "consent", "audience": "https://api.example"}}
+    created = ServerCreateRequest(title="Srv", path="/srv", oauth=oauth_payload)
+    updated = ServerUpdateRequest(oauth=oauth_payload)
+    assert created.oauth == oauth_payload
+    assert updated.oauth == oauth_payload
