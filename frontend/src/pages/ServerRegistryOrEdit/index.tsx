@@ -249,7 +249,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       if (auth.authorizationType === 'custom' && !auth.customHeader?.trim()) {
         newErrors.customHeader = 'Custom Header Name is required';
       }
-    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration) {
+    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration && canChangeEndpoints) {
       if (!auth.authorizationUrl?.trim()) newErrors.authorizationUrl = 'Authorization URL is required';
       if (!auth.tokenUrl?.trim()) newErrors.tokenUrl = 'Token URL is required';
     }

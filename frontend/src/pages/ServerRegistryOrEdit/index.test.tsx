@@ -660,3 +660,45 @@ test('re-entering an unchanged short secret (<=6 chars) submits it after credent
     }),
   );
 });
+
+test('non-owner can save title-only edits on a static OAuth server with discovery-backed empty endpoints', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    permissions: { VIEW: true, EDIT: true, DELETE: false, SHARE: false },
+    requiresOauth: true,
+    oauth: {
+      clientId: 'client-1',
+      authorizationUrl: '',
+      tokenUrl: 'https://auth.example.com/token',
+      scope: 'read',
+    },
+  });
+  getDiscover.mockResolvedValue({
+    metadata: {
+      authorizationEndpoint: 'https://discovered.example.com/authorize',
+      tokenEndpoint: 'https://discovered.example.com/token',
+    },
+  });
+  api.updateServer.mockResolvedValue({ ...native, title: 'Updated Title' });
+
+  renderPage('?id=native');
+  const titleInput = await screen.findByDisplayValue('Weather');
+  fireEvent.change(titleInput, { target: { value: 'Updated Title' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  expect(screen.queryByText('Authorization URL is required')).toBeNull();
+  expect(api.updateServer).toHaveBeenCalledWith(
+    native.id,
+    expect.objectContaining({
+      title: 'Updated Title',
+      oauth: expect.objectContaining({
+        authorizationUrl: '',
+        tokenUrl: 'https://auth.example.com/token',
+      }),
+    }),
+  );
+});
