@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import SERVICES from '@/services';
 import AuthenticationConfig from './AuthenticationConfig';
 import type { AuthenticationConfig as AuthConfigType } from './types';
 
@@ -93,5 +94,89 @@ describe('AuthenticationConfig', () => {
     clickButton('Custom');
     expect(screen.getByText(CUSTOM_HINT)).toBeTruthy();
     expect(screen.queryByText(BASIC_HINT)).toBeNull();
+  });
+
+  test('disables auth-type, DCR toggle, and OAuth endpoint inputs when canChangeEndpoints is false', () => {
+    const onChange = vi.fn();
+    render(
+      <AuthenticationConfig
+        config={{
+          type: 'oauth',
+          useDynamicRegistration: false,
+          authorizationUrl: 'https://auth.example.com/authorize',
+          tokenUrl: 'https://auth.example.com/token',
+        }}
+        onChange={onChange}
+        isEditMode
+        canChangeEndpoints={false}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'No Auth' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'API Key' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'OAuth' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('checkbox').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByDisplayValue('https://auth.example.com/authorize').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByDisplayValue('https://auth.example.com/token').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('Only owners can change the server URL or OAuth endpoints.')).toBeTruthy();
+  });
+
+  test('enables auth-type, DCR toggle, and OAuth endpoint inputs when canChangeEndpoints is true', () => {
+    const onChange = vi.fn();
+    render(
+      <AuthenticationConfig
+        config={{
+          type: 'oauth',
+          useDynamicRegistration: false,
+          authorizationUrl: 'https://auth.example.com/authorize',
+          tokenUrl: 'https://auth.example.com/token',
+        }}
+        onChange={onChange}
+        isEditMode
+        canChangeEndpoints
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'OAuth' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('checkbox').hasAttribute('disabled')).toBe(false);
+    expect(screen.getByDisplayValue('https://auth.example.com/authorize').hasAttribute('disabled')).toBe(false);
+    expect(screen.getByDisplayValue('https://auth.example.com/token').hasAttribute('disabled')).toBe(false);
+    expect(screen.queryByText('Only owners can change the server URL or OAuth endpoints.')).toBeNull();
+  });
+
+  test('discovery does not rewrite endpoint values or DCR flag when canChangeEndpoints is false', async () => {
+    const getDiscover = vi.mocked(SERVICES.MCP.getDiscover);
+    getDiscover.mockResolvedValueOnce({
+      metadata: {
+        authorizationEndpoint: 'https://discovered.example.com/authorize',
+        tokenEndpoint: 'https://discovered.example.com/token',
+        registrationEndpoint: 'https://discovered.example.com/register',
+      },
+    });
+    const onChange = vi.fn();
+
+    render(
+      <AuthenticationConfig
+        config={{
+          type: 'oauth',
+          useDynamicRegistration: false,
+          authorizationUrl: '',
+          tokenUrl: '',
+        }}
+        onChange={onChange}
+        mcpUrl='https://mcp.example.com/mcp'
+        isEditMode
+        autoFillOnLoad
+        canChangeEndpoints={false}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(getDiscover).toHaveBeenCalledOnce();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByText('https://discovered.example.com/register')).toBeTruthy();
   });
 });

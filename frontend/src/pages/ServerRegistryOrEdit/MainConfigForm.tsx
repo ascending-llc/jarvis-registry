@@ -12,6 +12,7 @@ interface MainConfigFormProps {
   formData: ServerConfig;
   serverDetail: GetServersDetailResponse | null;
   autoFillOAuthOnLoad: boolean;
+  canChangeEndpoints?: boolean;
   isEditMode?: boolean;
   updateField: (field: keyof ServerConfig, value: any) => void;
   errors?: Record<string, string | undefined>;
@@ -22,11 +23,14 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
   formData,
   serverDetail,
   autoFillOAuthOnLoad,
+  canChangeEndpoints = true,
   isEditMode,
   updateField,
   errors,
   isReadOnly,
 }) => {
+  const endpointsDisabled = isReadOnly || !canChangeEndpoints;
+  const showOwnerOnlyEndpointHint = Boolean(isEditMode && !isReadOnly && !canChangeEndpoints);
   const { showToast } = useGlobal();
   const urlTest = useRef<AbortController | null>(null);
   const [urlTestStatus, setUrlTestStatus] = useState<'idle' | 'testing' | 'passed'>('idle');
@@ -120,38 +124,45 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
         <h3 className='text-lg font-semibold text-[var(--jarvis-text-strong)] mb-2'>Network Configuration</h3>
         <div className='space-y-6'>
           {/* MCP Server URL */}
-          <FormFields.InputField
-            label='MCP Server URL'
-            type='url'
-            name='url'
-            id='url'
-            required
-            disabled={isReadOnly}
-            placeholder='https://server.example.com:81'
-            value={formData.url || ''}
-            onChange={e => handleUpdateField('url', e.target.value)}
-            helperText='Internal URL where your MCP server is running'
-            suffix={
-              serverDetail?.federation ? undefined : (
-                <button
-                  type='button'
-                  onClick={handleTestUrl}
-                  disabled={isReadOnly || !formData.url}
-                  className='btn-input-suffix'
-                  title={urlTestStatus === 'testing' ? 'Cancel test' : 'Test URL'}
-                >
-                  {urlTestStatus === 'testing' ? (
-                    <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-[color:var(--jarvis-border)]' />
-                  ) : urlTestStatus === 'passed' ? (
-                    <HiCheckCircle className='h-5 w-5 text-[var(--jarvis-success-text)]' aria-hidden='true' />
-                  ) : (
-                    <HiBolt className='h-5 w-5' aria-hidden='true' />
-                  )}
-                </button>
-              )
-            }
-            error={errors?.url}
-          />
+          <div>
+            <FormFields.InputField
+              label='MCP Server URL'
+              type='url'
+              name='url'
+              id='url'
+              required
+              disabled={endpointsDisabled}
+              placeholder='https://server.example.com:81'
+              value={formData.url || ''}
+              onChange={e => handleUpdateField('url', e.target.value)}
+              helperText='Internal URL where your MCP server is running'
+              suffix={
+                serverDetail?.federation ? undefined : (
+                  <button
+                    type='button'
+                    onClick={handleTestUrl}
+                    disabled={endpointsDisabled || !formData.url}
+                    className='btn-input-suffix'
+                    title={urlTestStatus === 'testing' ? 'Cancel test' : 'Test URL'}
+                  >
+                    {urlTestStatus === 'testing' ? (
+                      <div className='animate-spin rounded-full h-4 w-4 border-b-2 border-[color:var(--jarvis-border)]' />
+                    ) : urlTestStatus === 'passed' ? (
+                      <HiCheckCircle className='h-5 w-5 text-[var(--jarvis-success-text)]' aria-hidden='true' />
+                    ) : (
+                      <HiBolt className='h-5 w-5' aria-hidden='true' />
+                    )}
+                  </button>
+                )
+              }
+              error={errors?.url}
+            />
+            {showOwnerOnlyEndpointHint && (
+              <p className='mt-1 text-xs text-[var(--jarvis-muted)]'>
+                Only owners can change the server URL or OAuth endpoints.
+              </p>
+            )}
+          </div>
 
           {/* Server Type */}
           <FormFields.RadioGroupField
@@ -188,6 +199,10 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
           className='mt-2'
           validateEmpty={!!errors?.headers}
         />
+        <p className='mt-2 text-xs text-[var(--jarvis-muted)]'>
+          Don&apos;t put credentials in custom headers. They are stored and shown unencrypted to everyone who can view
+          this server.
+        </p>
       </section>
 
       {/* Section Authentication */}
@@ -199,6 +214,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
         mcpUrl={formData.url}
         isEditMode={isEditMode}
         isReadOnly={isReadOnly}
+        canChangeEndpoints={canChangeEndpoints}
         hasOauth={!!serverDetail?.oauth}
         autoFillOnLoad={autoFillOAuthOnLoad}
       />

@@ -14,6 +14,7 @@ interface AuthenticationConfigProps {
   mcpUrl?: string;
   isEditMode?: boolean;
   isReadOnly?: boolean;
+  canChangeEndpoints?: boolean;
   hasOauth?: boolean;
   autoFillOnLoad?: boolean;
 }
@@ -39,9 +40,12 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
   mcpUrl = '',
   isEditMode = false,
   isReadOnly = false,
+  canChangeEndpoints = true,
   hasOauth = false,
   autoFillOnLoad = false,
 }) => {
+  const endpointsDisabled = isReadOnly || !canChangeEndpoints;
+  const showOwnerOnlyEndpointHint = Boolean(isEditMode && !isReadOnly && !canChangeEndpoints);
   const [isApiKeyDirty, setIsApiKeyDirty] = useState(false);
   const [isClientSecretDirty, setIsClientSecretDirty] = useState(false);
   const [isDiscoverLoading, setIsDiscoverLoading] = useState(false);
@@ -77,11 +81,12 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
     setIsDiscoverLoading(false);
     if (config.type === 'oauth' && mcpUrl && isEditMode) {
       const fillMissingEndpoints = autoFillOnLoad && (!config.authorizationUrl || !config.tokenUrl);
-      handleGetDiscover(mcpUrl !== previousUrl.current || fillMissingEndpoints ? config : undefined);
+      const shouldFill = canChangeEndpoints && (mcpUrl !== previousUrl.current || fillMissingEndpoints);
+      handleGetDiscover(shouldFill ? config : undefined);
     }
     previousUrl.current = mcpUrl;
     return () => discovery.current?.abort();
-  }, [mcpUrl, isEditMode, autoFillOnLoad]);
+  }, [mcpUrl, isEditMode, autoFillOnLoad, canChangeEndpoints]);
 
   const handleGetDiscover = async (configToFill?: AuthConfigType) => {
     if (!mcpUrl) return;
@@ -93,7 +98,8 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
     setDiscovered(null);
     setIsAuthUrlAutoFilled(false);
     setIsTokenUrlAutoFilled(false);
-    if (configToFill) onChange({ ...configToFill, useDynamicRegistration: false });
+    const canFill = Boolean(configToFill && canChangeEndpoints);
+    if (canFill && configToFill) onChange({ ...configToFill, useDynamicRegistration: false });
     try {
       const res = await SERVICES.MCP.getDiscover(mcpUrl, { signal });
       if (signal.aborted) return;
@@ -101,7 +107,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
         const metadata: OAuthEndpoints = res.metadata;
         setDiscovered({ url: mcpUrl, endpoints: metadata });
         const currentConfig = configRef.current;
-        if (configToFill && currentConfig.type === 'oauth') {
+        if (canFill && currentConfig.type === 'oauth') {
           setRegistrationMode(currentConfig, Boolean(metadata.registrationEndpoint) && !hasOauth, metadata);
         }
       }
@@ -149,8 +155,13 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
                 { label: 'API Key', value: 'apiKey' },
                 { label: 'OAuth', value: 'oauth' },
               ]}
-              disabled={isReadOnly}
+              disabled={endpointsDisabled}
             />
+            {showOwnerOnlyEndpointHint && (
+              <p className='mt-1 text-xs text-[var(--jarvis-muted)]'>
+                Only owners can change the server URL or OAuth endpoints.
+              </p>
+            )}
           </div>
 
           {config.type === 'auto' && (
@@ -243,7 +254,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
 
                   <FormFields.CheckboxField
                     id='useDynamicRegistration'
-                    disabled={isReadOnly}
+                    disabled={endpointsDisabled}
                     checked={config.useDynamicRegistration ?? false}
                     onChange={e =>
                       setRegistrationMode(config, e.target.checked, e.target.checked ? undefined : endpoints)
@@ -289,7 +300,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
                         labelTag={isAuthUrlAutoFilled ? 'Auto-Filled' : undefined}
                         required
                         type='url'
-                        disabled={isReadOnly}
+                        disabled={endpointsDisabled}
                         placeholder='https://auth.example.com/oauth/authorize'
                         value={config.authorizationUrl || ''}
                         onChange={e => {
@@ -305,7 +316,7 @@ const AuthenticationConfig: React.FC<AuthenticationConfigProps> = ({
                         labelTag={isTokenUrlAutoFilled ? 'Auto-Filled' : undefined}
                         required
                         type='url'
-                        disabled={isReadOnly}
+                        disabled={endpointsDisabled}
                         placeholder='https://auth.example.com/oauth/token'
                         value={config.tokenUrl || ''}
                         onChange={e => {

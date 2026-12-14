@@ -19,7 +19,7 @@ import type { AuthenticationConfig as AuthConfigType, ServerConfig } from './typ
 
 const DEFAULT_AUTH_CONFIG: AuthConfigType = { type: 'auto', source: 'admin', authorizationType: 'bearer' };
 
-const AUTH_ERROR_KEYS = ['key', 'customHeader', 'authorizationUrl', 'tokenUrl'] as const;
+const AUTH_ERROR_KEYS = ['key', 'clientSecret', 'customHeader', 'authorizationUrl', 'tokenUrl'] as const;
 
 const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   if (result.apiKey) {
@@ -135,6 +135,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
 
   const isEditMode = !!id;
   const isReadOnly = viewRequested || (isEditMode && (!serverDetail || !!serverDetail.federation));
+  const canChangeEndpoints = !isEditMode || !!serverDetail?.permissions?.SHARE;
   // Until the detail loads, edit vs. view is unknown: writes stay gated by isReadOnly, but the header stays neutral.
   const isModeUnknown = isEditMode && !serverDetail && !viewRequested;
 
@@ -252,11 +253,12 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     setFormData(prev => ({ ...prev, [field]: value }));
 
     if (field === 'authConfig') {
+      const nextAuth = value as AuthConfigType;
       setErrors(prev => {
         const next = { ...prev };
         let changed = false;
         for (const k of AUTH_ERROR_KEYS) {
-          if (next[k] && (value as AuthConfigType)[k]?.toString().trim()) {
+          if (next[k] && nextAuth[k] !== formData.authConfig[k] && nextAuth[k]?.toString().trim()) {
             next[k] = undefined;
             changed = true;
           }
@@ -323,6 +325,28 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
         await getDetail();
         return;
       }
+      const detail =
+        error && typeof error === 'object' && 'detail' in error ? (error as { detail?: unknown }).detail : undefined;
+      if (
+        detail &&
+        typeof detail === 'object' &&
+        'error' in detail &&
+        (detail as { error?: unknown }).error === 'credential_reentry_required' &&
+        'fields' in detail &&
+        Array.isArray((detail as { fields?: unknown }).fields)
+      ) {
+        const fieldErrors: Record<string, string> = {};
+        for (const field of (detail as { fields: unknown[] }).fields) {
+          if (field === 'apiKey.key') {
+            fieldErrors.key = "Re-enter this secret: the server's endpoint changed";
+          } else if (field === 'oauth.clientSecret') {
+            fieldErrors.clientSecret = "Re-enter this secret: the server's endpoint changed";
+          }
+        }
+        if (Object.keys(fieldErrors).length > 0) {
+          setErrors(prev => ({ ...prev, ...fieldErrors }));
+        }
+      }
       showToast(getErrorMessage(error, 'Failed to save server'), 'error');
     } finally {
       setLoading(false);
@@ -385,7 +409,8 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                 key={detailVersion}
                 formData={formData}
                 serverDetail={serverDetail}
-                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly}
+                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly && canChangeEndpoints}
+                canChangeEndpoints={canChangeEndpoints}
                 updateField={updateField}
                 errors={errors}
                 isEditMode={isEditMode}
