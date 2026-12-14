@@ -25,6 +25,7 @@ from registry_pkgs.core.exceptions import ConcurrentModificationException, Embed
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import RoleBits
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
+from registry_pkgs.models.mcp_server_oauth import RegistryOAuthState
 from registry_pkgs.testing.federation_metadata import make_agentcore_mcp_metadata
 
 
@@ -855,6 +856,110 @@ async def test_update_server_route_passes_share_as_can_change_endpoints(sample_u
     )
 
 
+def test_non_owner_frontend_shaped_noop_patch_succeeds_end_to_end(
+    test_client: TestClient, sample_user_context: dict
+) -> None:
+    """A non-owner save from the edit form (endpoints resent unchanged, no secret) passes the owner gate.
+
+    Runs the real request parsing and ServerServiceV1 against a stubbed DB, so the camelCase body is
+    merged into the stored snake_case config exactly as in production.
+    """
+    registry_oauth = RegistryOAuthState(
+        revision="rev-1",
+        serverUrl="https://real.example/mcp",
+        resource="https://real.example/mcp",
+        issuer="https://auth.example",
+        authorizationServerMetadata={
+            "issuer": "https://auth.example",
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token",
+        },
+        discoveredAt=datetime.now(UTC),
+    )
+    server = ExtendedMCPServer.model_construct(
+        id=PydanticObjectId(),
+        serverName="srv",
+        path="/srv",
+        tags=["old"],
+        numTools=0,
+        numStars=0,
+        author=None,
+        lastConnected=None,
+        lastError=None,
+        errorMessage=None,
+        createdAt=datetime.now(UTC),
+        updatedAt=datetime.now(UTC),
+        registryDisabledTools=[],
+        federationRefId=None,
+        federationMetadata=None,
+        vectorContentHash="h1",
+        vectorSyncPendingAt=None,
+        vectorSyncAttempts=0,
+        registryOAuth=registry_oauth,
+        config={
+            "title": "Old",
+            "url": "https://real.example/mcp",
+            "type": "streamable-http",
+            "requiresOAuth": True,
+            "oauth": {
+                "client_id": "cid",
+                "client_secret": "stored-encrypted-secret",
+                "authorization_url": "https://auth.example/authorize",
+                "token_url": "https://auth.example/token",
+                "scope": "read",
+            },
+        },
+    )
+    # Mirrors frontend processDataByAuthType: url and camelCase OAuth endpoints resent, clientSecret omitted.
+    body = {
+        "title": "New Title",
+        "tags": ["new-tag"],
+        "url": "https://real.example/mcp",
+        "requiresOauth": True,
+        "apiKey": None,
+        "oauth": {
+            "clientId": "cid",
+            "authorizationUrl": "https://auth.example/authorize",
+            "tokenUrl": "https://auth.example/token",
+            "scope": "read",
+        },
+    }
+
+    service = ServerServiceV1(
+        user_service=MagicMock(), token_service=MagicMock(), oauth_service=MagicMock(), mcp_server_repo=None
+    )
+    service.get_server_by_id = AsyncMock(return_value=server)
+    service.schedule_vector_sync = MagicMock()
+    test_client.app.dependency_overrides[server_routes.get_user_context] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.server_service = service
+    container.acl_service.check_user_permission = AsyncMock(
+        return_value=ResourcePermissions(VIEW=True, EDIT=True, DELETE=False, SHARE=False)
+    )
+    collection = MagicMock(update_one=AsyncMock())
+
+    with (
+        patch.object(server_routes.MongoDB, "get_client") as get_client,
+        patch("registry.services.server_service.guarded_set", AsyncMock(return_value=True)) as write,
+        patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+        patch("registry.services.server_service.encrypt_auth_fields", side_effect=lambda config: config),
+        patch("registry.schemas.server_api_schemas.decrypt_auth_fields", side_effect=lambda config: config),
+        patch.object(ExtendedMCPServer, "get_pymongo_collection", MagicMock(return_value=collection)),
+    ):
+        _mock_mongo_transaction(get_client)
+        response = test_client.patch(f"/api/v1/servers/{server.id}", json=body)
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["title"] == "New Title"
+    write.assert_awaited_once()
+    validate_url.assert_not_awaited()
+    collection.update_one.assert_not_awaited()  # registryOAuth is not unset
+    assert server.registryOAuth is registry_oauth
+    assert server.config["oauth"]["client_secret"] == "stored-encrypted-secret"
+    assert server.config["oauth"]["token_url"] == "https://auth.example/token"
+    service.schedule_vector_sync.assert_called_once()
+
+
 @pytest.mark.asyncio
 async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_user_context):
     from registry_pkgs.core.exceptions import EndpointChangeForbiddenException
@@ -863,7 +968,16 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
     mock_acl_service.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True, EDIT=True))
     mock_server_service = MagicMock()
     mock_server_service.update_server = AsyncMock(
-        side_effect=EndpointChangeForbiddenException(["url", "oauth.token_url"])
+        side_effect=EndpointChangeForbiddenException(
+            [
+                "url",
+                "oauth.authorization_url",
+                "oauth.token_url",
+                "oauth.issuer",
+                "oauth.resource",
+                "oauth.additional_params",
+            ]
+        )
     )
 
     with patch("registry.api.v1.server.server_routes.MongoDB.get_client") as mock_get_client:
@@ -881,7 +995,14 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
     assert excinfo.value.detail == {
         "error": "insufficient_permissions",
         "message": "Only owners can change a server's URL or OAuth endpoints",
-        "fields": ["url", "oauth.token_url"],
+        "fields": [
+            "url",
+            "oauth.authorizationUrl",
+            "oauth.tokenUrl",
+            "oauth.issuer",
+            "oauth.resource",
+            "oauth.additionalParams",
+        ],
     }
     mock_server_service.schedule_vector_sync.assert_not_called()
 

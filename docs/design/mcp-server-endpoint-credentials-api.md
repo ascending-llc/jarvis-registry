@@ -56,7 +56,7 @@ Content-Type: application/json
   "detail": {
     "error": "insufficient_permissions",
     "message": "Only owners can change a server's URL or OAuth endpoints",
-    "fields": ["url", "oauth.token_url"]
+    "fields": ["url", "oauth.tokenUrl"]
   }
 }
 ```
@@ -131,7 +131,26 @@ Content-Type: application/json
 
 ---
 
-## 4. Custom Headers Security Note
+## 4. Static OAuth Clients Must Pin Their Endpoints
+
+An `oauth` config with a non-empty `clientId` (a static, pre-registered client) must also include
+non-empty `oauth.authorizationUrl` and `oauth.tokenUrl`. This applies whether or not `clientSecret`
+is set, because a public client still sends authorization codes to the token endpoint. Endpoints may
+be discovered in the UI (RFC 9728 / RFC 8414 / OIDC Discovery), but they must be submitted and stored,
+so a static client's credentials never go to endpoints discovered at runtime. An `oauth` config
+without `clientId` uses dynamic client registration and is not affected.
+
+- `POST /servers` checks the request body and returns `422 Unprocessable Entity`
+  (`"msg": "Value error, OAuth configs with a clientId must include authorizationUrl, tokenUrl"`).
+- `PATCH /servers/{id}` checks the stored config **after** merging the request's `oauth` into it,
+  and returns `400 Bad Request` with
+  `{"detail": "OAuth configs with a clientId must include tokenUrl"}` (listing the missing fields).
+  A partial `oauth` update therefore cannot clear a stored endpoint, and a body that omits endpoints
+  already stored still passes. A `PATCH` without `oauth` does not re-check the stored config.
+
+---
+
+## 5. Custom Headers Security Note
 
 Custom headers (`headers`) are **not** treated as secrets. They are stored in plaintext and
 returned unmasked in both `GET /servers` and `GET /servers/{id}` to every user with `VIEW`

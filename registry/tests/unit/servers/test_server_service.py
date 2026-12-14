@@ -3,6 +3,7 @@ Unit tests for server service.
 """
 
 import asyncio as _asyncio
+import copy
 import json
 import logging as _logging
 from collections.abc import Iterator
@@ -1599,7 +1600,7 @@ class TestRegistryOAuthLifecycleOnUpdate:
             ServerUpdateRequest(title="Renamed"),
             ServerUpdateRequest(apiKey={"key": "test-api-key", "authorizationType": "bearer"}),
             ServerUpdateRequest(headers={"X-Test": "updated"}),
-            ServerUpdateRequest(oauth={"clientId": "updated-client"}),
+            ServerUpdateRequest(oauth={"scope": "read"}),
             ServerUpdateRequest(url="https://mcp.example.com/mcp", type="streamable-http"),
         ],
         ids=["title", "api-key", "headers", "oauth", "same-endpoint"],
@@ -2381,6 +2382,100 @@ class TestUpdateServerEndpointProtection:
         assert updated_server.config["title"] == "New Title"
         assert updated_server.config["oauth"]["client_secret"] == "encrypted-secret"
         assert updated_server.registryOAuth is initial_registry_oauth
+
+    def _static_client_server(self) -> ExtendedMCPServer:
+        return self._make_server(
+            {
+                "url": "https://real.example/mcp",
+                "requiresOAuth": True,
+                "oauth": {
+                    "client_id": "cid",
+                    "authorization_url": "https://auth.example/authorize",
+                    "token_url": "https://auth.example/token",
+                    "scope": "read",
+                },
+            }
+        )
+
+    @pytest.mark.parametrize(
+        ("oauth_update", "missing"),
+        [
+            ({"tokenUrl": ""}, "tokenUrl"),
+            ({"authorizationUrl": None}, "authorizationUrl"),
+            ({"authorization_url": "  ", "token_url": ""}, "authorizationUrl, tokenUrl"),
+        ],
+        ids=["clear-token-url", "null-authorization-url", "clear-both"],
+    )
+    async def test_partial_oauth_update_cannot_clear_static_client_endpoints(
+        self, guarded_write: AsyncMock, oauth_update: dict[str, object], missing: str
+    ) -> None:
+        service = self._make_service()
+        server = self._static_client_server()
+        original_config = copy.deepcopy(server.config)
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.validate_egress_url", AsyncMock()) as validate_url,
+            pytest.raises(ValueError, match=f"OAuth configs with a clientId must include {missing}$"),
+        ):
+            await service.update_server(
+                str(server.id), ServerUpdateRequest(oauth=oauth_update), can_change_endpoints=True
+            )
+
+        guarded_write.assert_not_awaited()
+        validate_url.assert_not_awaited()
+        collection.update_one.assert_not_awaited()
+        assert server.config == original_config
+
+    async def test_oauth_update_omitting_stored_endpoints_passes(self, guarded_write: AsyncMock) -> None:
+        service = self._make_service()
+        server = self._static_client_server()
+        collection = Mock(update_one=AsyncMock())
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", Mock(return_value=collection)),
+            patch("registry.services.server_service.encrypt_auth_fields", side_effect=lambda c: c),
+        ):
+            updated_server, _ = await service.update_server(
+                str(server.id), ServerUpdateRequest(oauth={"scope": "read write"}), can_change_endpoints=False
+            )
+
+        guarded_write.assert_awaited_once()
+        assert updated_server.config["oauth"]["scope"] == "read write"
+        assert updated_server.config["oauth"]["token_url"] == "https://auth.example/token"
+
+    async def test_adding_client_id_without_endpoints_is_rejected(self, guarded_write: AsyncMock) -> None:
+        service = self._make_service()
+        server = self._make_server(
+            {"url": "https://real.example/mcp", "requiresOAuth": True, "oauth": {"scope": "read"}}
+        )
+
+        with (
+            patch.object(service, "get_server_by_id", AsyncMock(return_value=server)),
+            pytest.raises(ValueError, match="OAuth configs with a clientId must include authorizationUrl, tokenUrl$"),
+        ):
+            await service.update_server(
+                str(server.id), ServerUpdateRequest(oauth={"clientId": "public-client"}), can_change_endpoints=True
+            )
+
+        guarded_write.assert_not_awaited()
+
+    async def test_non_oauth_update_does_not_recheck_stored_oauth(self, guarded_write: AsyncMock) -> None:
+        """Legacy docs with an incomplete static config stay editable for non-oauth fields."""
+        service = self._make_service()
+        server = self._make_server(
+            {"url": "https://real.example/mcp", "requiresOAuth": True, "oauth": {"client_id": "cid"}}
+        )
+
+        with patch.object(service, "get_server_by_id", AsyncMock(return_value=server)):
+            await service.update_server(
+                str(server.id), ServerUpdateRequest(title="Renamed"), can_change_endpoints=False
+            )
+
+        guarded_write.assert_awaited_once()
 
     async def test_owner_url_change_on_apikey_server_requires_key_reentry(self, guarded_write: AsyncMock) -> None:
         from registry_pkgs.core.exceptions import CredentialReentryRequiredException

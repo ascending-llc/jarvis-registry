@@ -7,17 +7,16 @@ from fastapi.responses import JSONResponse
 from registry_pkgs.oauth.errors import OAuthCoordinationError
 
 from ....auth.dependencies import CurrentUser
-from ....deps import get_mcp_service, get_server_service, get_status_resolver
+from ....deps import get_acl_service, get_mcp_service, get_server_service, get_status_resolver
 from ....schemas.common_api_schemas import (
     ConnectionStatusMapResponse,
     ServerConnectionStatusResponse,
 )
-from ....services.oauth.connection_status_service import (
-    get_servers_connection_status,
-    get_single_server_connection_status,
-)
+from ....services.access_control_service import ACLService
+from ....services.oauth.connection_status_service import get_servers_connection_status
 from ....services.oauth.mcp_service import MCPService
 from ....services.oauth.status_resolver import ConnectionStatusResolver
+from ....services.server_access import get_viewable_server
 from ....services.server_service import ServerServiceV1
 
 logger = logging.getLogger(__name__)
@@ -29,33 +28,23 @@ router = APIRouter(prefix="/mcp", tags=["connection"])
 async def reinitialize_server(
     server_id: str,
     current_user: CurrentUser,
+    acl_service: ACLService = Depends(get_acl_service),
     mcp_service: MCPService = Depends(get_mcp_service),
     server_service: ServerServiceV1 = Depends(get_server_service),
 ) -> JSONResponse:
-    """
-    Reinitialize MCP server connection
-
-    Process:
-    1. Disconnect existing connection
-    2. Check OAuth token status and handle refresh if needed
-    3. Create new connection if tokens are valid
-
-    Notes: POST /:serverName/reinitialize (TypeScript reference)
-    """
+    """Check the caller's credentials, refreshing them or indicating that OAuth is required."""
     try:
         user_id = current_user.get("user_id")
-        logger.info(f"[Reinitialize] User {user_id} reinitializing server: {server_id}")
-
-        # Step 2: Get server config
-        server = await server_service.get_server_by_id(server_id)
-        if not server:
-            logger.info(f"[Reinitialize] Server {server_id} not found")
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server not found")
+        server = await get_viewable_server(
+            server_id=server_id,
+            user_id=user_id,
+            acl_service=acl_service,
+            server_service=server_service,
+        )
         if not server.config:
             logger.info(f"[Reinitialize] Server {server_id} config not found")
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server config not found")
 
-        # Step 3: Handle OAuth authentication
         _needs_connection, response_data = await mcp_service.oauth_service.handle_reinitialize_auth(
             user_id=user_id, server=server
         )
@@ -116,6 +105,7 @@ async def get_all_connection_status(
 async def get_server_connection_status(
     server_id: str,
     current_user: CurrentUser,
+    acl_service: ACLService = Depends(get_acl_service),
     mcp_service: MCPService = Depends(get_mcp_service),
     server_service: ServerServiceV1 = Depends(get_server_service),
     status_resolver: ConnectionStatusResolver = Depends(get_status_resolver),
@@ -128,19 +118,20 @@ async def get_server_connection_status(
     """
     try:
         user_id = current_user.get("user_id")
-        logger.debug(f"Fetching status for {server_id} (user: {user_id})")
-
-        server = await server_service.get_server_by_id(server_id)
-        if not server:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server not found")
-
-        server_status = await get_single_server_connection_status(
-            user_id=user_id,
+        server = await get_viewable_server(
             server_id=server_id,
-            mcp_service=mcp_service,
+            user_id=user_id,
+            acl_service=acl_service,
             server_service=server_service,
+        )
+
+        statuses = await get_servers_connection_status(
+            user_id=user_id,
+            servers=[server],
+            mcp_service=mcp_service,
             status_resolver=status_resolver,
         )
+        server_status = statuses[str(server.id)]
         return ServerConnectionStatusResponse(
             success=True,
             serverName=server.serverName,

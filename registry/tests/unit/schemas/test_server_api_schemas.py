@@ -282,3 +282,59 @@ def test_oauth_additional_params_allows_non_reserved_keys() -> None:
     updated = ServerUpdateRequest(oauth=oauth_payload)
     assert created.oauth == oauth_payload
     assert updated.oauth == oauth_payload
+
+
+_AUTH_URL = "https://auth.example/authorize"
+_TOKEN_URL = "https://auth.example/token"
+
+
+@pytest.mark.parametrize(
+    ("oauth", "missing"),
+    [
+        ({"clientId": "cid", "clientSecret": "secret"}, "authorizationUrl, tokenUrl"),
+        ({"clientId": "cid", "authorizationUrl": _AUTH_URL}, "tokenUrl"),
+        ({"clientId": "cid", "authorizationUrl": _AUTH_URL, "tokenUrl": "  "}, "tokenUrl"),
+        ({"client_id": "cid", "token_url": _TOKEN_URL, "authorization_url": None}, "authorizationUrl"),
+    ],
+    ids=["confidential-no-endpoints", "missing-token-url", "blank-token-url", "snake-case-null-auth-url"],
+)
+def test_create_rejects_static_client_without_pinned_endpoints(oauth: dict, missing: str) -> None:
+    from pydantic import ValidationError
+
+    from registry.schemas.server_api_schemas import ServerCreateRequest
+
+    with pytest.raises(ValidationError, match=f"OAuth configs with a clientId must include {missing} \\["):
+        ServerCreateRequest(title="Srv", path="/srv", oauth=oauth)
+
+
+def test_create_rejects_public_static_client_without_pinned_endpoints() -> None:
+    """No secret still means authorization codes go to the token endpoint, so the check keys on clientId."""
+    from pydantic import ValidationError
+
+    from registry.schemas.server_api_schemas import ServerCreateRequest
+
+    with pytest.raises(ValidationError, match="must include authorizationUrl, tokenUrl"):
+        ServerCreateRequest(title="Srv", path="/srv", oauth={"clientId": "public-client", "scope": "read"})
+
+
+@pytest.mark.parametrize(
+    "oauth",
+    [
+        {"clientId": "cid", "clientSecret": "secret", "authorizationUrl": _AUTH_URL, "tokenUrl": _TOKEN_URL},
+        {"clientId": "public-client", "authorizationUrl": _AUTH_URL, "tokenUrl": _TOKEN_URL},
+        {"scope": "read"},
+        {"clientId": "", "scope": "read"},
+    ],
+    ids=["confidential-pinned", "public-pinned", "dcr", "dcr-empty-client-id"],
+)
+def test_create_accepts_pinned_static_client_and_dcr(oauth: dict) -> None:
+    from registry.schemas.server_api_schemas import ServerCreateRequest
+
+    assert ServerCreateRequest(title="Srv", path="/srv", oauth=oauth).oauth == oauth
+
+
+def test_update_request_defers_static_client_check_to_merged_config() -> None:
+    """A partial PATCH body is checked after merging with the stored config, not on its own."""
+    from registry.schemas.server_api_schemas import ServerUpdateRequest
+
+    assert ServerUpdateRequest(oauth={"clientId": "cid"}).oauth == {"clientId": "cid"}

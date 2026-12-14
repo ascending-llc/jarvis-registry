@@ -49,6 +49,7 @@ from ....constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, 
 from ....core.config import settings
 from ....core.mcp_client import get_oauth_metadata_from_server
 from ....deps import (
+    get_acl_service,
     get_consent_store,
     get_mcp_service,
     get_oauth_state_store,
@@ -63,12 +64,14 @@ from ....schemas.common_api_schemas import (
     OAuthOperationResponse,
     OAuthTokensResponse,
 )
+from ....services.access_control_service import ACLService
 from ....services.oauth.downstream_device_service import (
     DeviceAuthorizationError,
     create_device_authorization,
     mark_device_approved,
 )
 from ....services.oauth.mcp_service import MCPService
+from ....services.server_access import get_viewable_server
 from ....services.server_service import ServerServiceV1
 from ....utils.schema_converter import convert_dict_keys_to_camel
 
@@ -170,6 +173,7 @@ async def discover_oauth_metadata(
 async def initiate_oauth_flow(
     server_id: str,
     user_context: CurrentUser,
+    acl_service: ACLService = Depends(get_acl_service),
     mcp_service: MCPService = Depends(get_mcp_service),
     server_service: ServerServiceV1 = Depends(get_server_service),
 ) -> OAuthInitiateResponse:
@@ -181,10 +185,12 @@ async def initiate_oauth_flow(
     """
     try:
         user_id = user_context.get("user_id")
-        logger.info(f"Oauth initiate for user id : {user_id}")
-        server = await server_service.get_server_by_id(server_id)
-        if not server:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server not found")
+        server = await get_viewable_server(
+            server_id=server_id,
+            user_id=user_id,
+            acl_service=acl_service,
+            server_service=server_service,
+        )
 
         flow_id, auth_url, error = await mcp_service.oauth_service.initiate_oauth_flow(user_id=user_id, server=server)
         if error:
@@ -566,6 +572,7 @@ async def cancel_oauth_flow(
 async def refresh_oauth_tokens(
     server_id: str,
     current_user: CurrentUser,
+    acl_service: ACLService = Depends(get_acl_service),
     mcp_service: MCPService = Depends(get_mcp_service),
     server_service: ServerServiceV1 = Depends(get_server_service),
 ) -> OAuthOperationResponse:
@@ -581,11 +588,13 @@ async def refresh_oauth_tokens(
     3. Clear any reconnection attempts
     """
     try:
-        user_id = str(current_user.get("user_id"))
-        logger.info(f"[OAuth Refresh] Refreshing OAuth tokens for {server_id} by user {user_id}")
-        mcp_server = await server_service.get_server_by_id(server_id)
-        if not mcp_server:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server not found")
+        user_id = current_user.get("user_id")
+        mcp_server = await get_viewable_server(
+            server_id=server_id,
+            user_id=user_id,
+            acl_service=acl_service,
+            server_service=server_service,
+        )
 
         # 1. Refresh OAuth tokens
         success, error_msg = await mcp_service.oauth_service.validate_and_refresh_tokens(user_id, mcp_server)

@@ -68,6 +68,7 @@ from ..core.telemetry_decorators import track_tool_discovery
 from ..schemas.server_api_schemas import (
     ServerCreateRequest,
     ServerUpdateRequest,
+    validate_static_client_oauth_endpoints,
 )
 from ..utils.crypto_utils import encrypt_auth_fields
 from ..utils.mcp_headers import build_complete_headers_for_server
@@ -522,19 +523,10 @@ class ServerServiceV1:
     async def get_server_by_id(
         self,
         server_id: str,
-        user_id: str | None = None,
+        *,
         session: AsyncClientSession | None = None,
     ) -> ExtendedMCPServer | None:
-        """
-        Get a server by its ID.
-
-        Args:
-            server_id: Server document ID
-            user_id: Current user's ID (kept for compatibility but not used)
-
-        Returns:
-            Server document or None if not found
-        """
+        """Load a server by ID without checking permissions. Callers must enforce access."""
         try:
             # Convert string ID to ObjectId
             obj_id = PydanticObjectId(server_id)
@@ -542,9 +534,7 @@ class ServerServiceV1:
             logger.warning(f"Invalid server ID format: {server_id}")
             return None
 
-        server = await ExtendedMCPServer.get(obj_id, session=session)
-
-        return server
+        return await ExtendedMCPServer.get(obj_id, session=session)
 
     async def get_server_by_path(self, path: str) -> ExtendedMCPServer | None:
         """
@@ -899,7 +889,7 @@ class ServerServiceV1:
         # Guard first: block the Mongo write below when a reindex is in progress.
         raise_if_reindex_active(self._embedding_maintenance_watcher)
 
-        server = await self.get_server_by_id(server_id, user_id, session=session)
+        server = await self.get_server_by_id(server_id, session=session)
 
         if not server:
             raise ValueError("Server not found")
@@ -933,6 +923,11 @@ class ServerServiceV1:
 
         if changed and not can_change_endpoints:
             raise EndpointChangeForbiddenException(changed)
+
+        # Check the merged config so a partial oauth update cannot clear a stored endpoint, while a body
+        # that omits endpoints already stored still passes. Untouched oauth configs are not re-checked.
+        if data.oauth is not None:
+            validate_static_client_oauth_endpoints(updated_config.get("oauth"))
 
         if changed:
             missing_credentials: list[str] = []
@@ -1065,7 +1060,7 @@ class ServerServiceV1:
         # Guard before the Mongo write: the vector sync would fail during a reindex while Mongo
         # already changed, so block the toggle (503) until the reindex ends.
         raise_if_reindex_active(self._embedding_maintenance_watcher)
-        server = await self.get_server_by_id(server_id, user_id)
+        server = await self.get_server_by_id(server_id)
 
         if not server:
             raise ValueError("Server not found")
@@ -1118,7 +1113,7 @@ class ServerServiceV1:
         Raises:
             ValueError: If server not found
         """
-        server = await self.get_server_by_id(server_id, user_id)
+        server = await self.get_server_by_id(server_id)
 
         if not server:
             raise ValueError("Server not found")
@@ -1142,7 +1137,7 @@ class ServerServiceV1:
         # Guard before the Mongo write: the scheduled tool_enabled push would fail during a reindex
         # while Mongo already changed, so block it (503) until the reindex ends.
         raise_if_reindex_active(self._embedding_maintenance_watcher)
-        server = await self.get_server_by_id(server_id, user_id)
+        server = await self.get_server_by_id(server_id)
         if not server:
             raise ValueError("Server not found")
 
@@ -1387,7 +1382,7 @@ class ServerServiceV1:
         # Guard before refetch/save: refresh rewrites the server + its vectors, so block it (503)
         # during a reindex to keep the sweep's source of truth stable.
         raise_if_reindex_active(self._embedding_maintenance_watcher)
-        server = await self.get_server_by_id(server_id, user_id)
+        server = await self.get_server_by_id(server_id)
 
         if not server:
             raise ValueError("Server not found")
