@@ -120,6 +120,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
             state_metadata=state_metadata,
             device_code="device-1",
         )
@@ -165,6 +166,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
 
         flow = await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
@@ -200,6 +202,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -245,6 +248,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         flow = await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -281,6 +285,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -336,6 +341,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -384,6 +390,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -422,6 +429,7 @@ class TestFlowStateManager:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -462,6 +470,7 @@ class TestFlowStateManager:
                 oauth_config,
                 flow_id,
                 redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+                endpoint_binding=None,
             )
             await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -506,6 +515,7 @@ class TestFlowStateManagerIntegration:
             oauth_config,
             flow_id,
             redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+            endpoint_binding=None,
         )
         await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
 
@@ -562,6 +572,7 @@ class TestFlowStateManagerIntegration:
                 oauth_config,
                 flow_id,
                 redirect_uri="https://example.com/api/v1/mcp/test-server/oauth/callback",
+                endpoint_binding=None,
             )
             await manager.create_flow(flow_id, server_id, user_id, code_verifier, metadata)
             flows.append(flow_id)
