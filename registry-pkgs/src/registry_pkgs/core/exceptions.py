@@ -10,6 +10,40 @@ class FederatedResourceReadOnlyException(McpGatewayException):
     """The resource is managed by its owning federation."""
 
 
+class EndpointChangeForbiddenException(McpGatewayException):
+    """Raised when a non-owner attempts to change a server's URL or OAuth endpoints.
+
+    Deliberately not a ``ValueError``: a route's ``except ValueError`` must never turn it into a 400.
+    """
+
+    fields: list[str]
+
+    def __init__(
+        self,
+        fields: list[str],
+        message: str = "Only owners can change a server's URL or OAuth endpoints",
+    ) -> None:
+        super().__init__(message)
+        self.fields = list(fields)
+
+
+class CredentialReentryRequiredException(McpGatewayException):
+    """Raised when an endpoint change would carry a stored secret over to a new endpoint.
+
+    Deliberately not a ``ValueError``: handled explicitly by the route with structured ``fields``.
+    """
+
+    fields: list[str]
+
+    def __init__(
+        self,
+        fields: list[str],
+        message: str = "Re-enter stored credentials when changing a server's URL or OAuth endpoints",
+    ) -> None:
+        super().__init__(message)
+        self.fields = list(fields)
+
+
 class ConcurrentModificationException(McpGatewayException):
     """The resource changed or was deleted after it was read, so the write was not applied.
 
