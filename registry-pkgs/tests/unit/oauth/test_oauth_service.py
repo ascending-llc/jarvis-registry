@@ -35,6 +35,7 @@ from registry_pkgs.oauth.errors import (
     OAuthCoordinationError,
     OAuthDiscoveryError,
     OAuthReAuthRequiredError,
+    OAuthStaticEndpointsMissingError,
     OAuthTokenEndpointError,
     RegistryOAuthStateConflictError,
 )
@@ -650,7 +651,13 @@ class TestLogin:
 
     @pytest.mark.asyncio
     async def test_static_login_uses_static_client_and_scope(self, h: Harness) -> None:
-        static = {"client_id": "static-id", "client_secret": "s", "scope": "repo"}
+        static = {
+            "client_id": "static-id",
+            "client_secret": "s",
+            "scope": "repo",
+            "authorization_url": "https://as.example/authorize",
+            "token_url": "https://as.example/token",
+        }
         flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server(oauth=static))
 
         assert error is None and auth_url is not None
@@ -1017,7 +1024,12 @@ class TestRefresh:
 
     @pytest.mark.asyncio
     async def test_static_binding_is_client_id_only(self, h: Harness) -> None:
-        static = {"client_id": "static-id", "token_url": "https://as/token", "issuer": "https://manual-issuer"}
+        static = {
+            "client_id": "static-id",
+            "authorization_url": "https://as/authorize",
+            "token_url": "https://as/token",
+            "issuer": "https://manual-issuer",
+        }
         server = h.server(oauth=static)
         fp = endpoint_binding(server)
         # Logged in while discovery failed: the token's issuer/resource are whatever the flow had.
@@ -1040,7 +1052,11 @@ class TestRefresh:
 
     @pytest.mark.asyncio
     async def test_static_client_id_with_whitespace_matches_stripped_login_binding(self, h: Harness) -> None:
-        static = {"client_id": " static-id\n", "token_url": "https://as/token"}
+        static = {
+            "client_id": " static-id\n",
+            "authorization_url": "https://as/authorize",
+            "token_url": "https://as/token",
+        }
         server = h.server(oauth=static)
         # The login flow strips client_id (FlowStateManager._create_client_info) before binding tokens.
         h.tokens.put(
@@ -1907,3 +1923,181 @@ class TestDiscoveryEndpointChange:
         moved = _discovery_with(base, **{field: _MOVED_ENDPOINTS[field]})
 
         assert h.service._discovery_changed(h.server(), moved) is True
+
+
+# ----------------------------------------------------------------------
+# Static clients fail closed without pinned endpoints
+# ----------------------------------------------------------------------
+
+_PINNED_AUTHORIZE = "https://pinned.example/authorize"
+_PINNED_TOKEN = "https://pinned.example/token"
+
+
+def _static_oauth(*, authorization_url: str | None, token_url: str | None) -> dict[str, Any]:
+    oauth: dict[str, Any] = {"client_id": "static-id", "client_secret": "static-secret"}
+    if authorization_url is not None:
+        oauth["authorization_url"] = authorization_url
+    if token_url is not None:
+        oauth["token_url"] = token_url
+    return oauth
+
+
+_UNPINNED = [
+    pytest.param(None, None, id="both_missing"),
+    pytest.param(None, _PINNED_TOKEN, id="authorization_url_missing"),
+    pytest.param(_PINNED_AUTHORIZE, None, id="token_url_missing"),
+    pytest.param("  ", _PINNED_TOKEN, id="authorization_url_blank"),
+    pytest.param(_PINNED_AUTHORIZE, "", id="token_url_empty"),
+]
+
+
+class TestStaticClientPinnedEndpoints:
+    @pytest.fixture
+    def decrypt_spy(self) -> Iterator[Mock]:
+        from registry_pkgs.oauth import oauth_service as oauth_service_module
+
+        spy = Mock(wraps=oauth_service_module.decrypt_auth_fields)
+        with patch.object(oauth_service_module, "decrypt_auth_fields", spy):
+            yield spy
+
+    async def _unpinned_server(self, h: Harness, authorization_url: str | None, token_url: str | None) -> Any:
+        """A static server whose registryOAuth already holds discovered metadata with both endpoints."""
+        server = h.server(oauth=_static_oauth(authorization_url=authorization_url, token_url=token_url))
+        state = await h.service.ensure_registry_oauth_state(server, force_discovery=True)
+        assert state.authorizationServerMetadata is not None
+        assert state.authorizationServerMetadata["authorization_endpoint"]
+        assert state.authorizationServerMetadata["token_endpoint"]
+        return h.server(oauth=_static_oauth(authorization_url=authorization_url, token_url=token_url))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("authorization_url", "token_url"), _UNPINNED)
+    async def test_login_returns_configuration_error_without_decrypting_secret(
+        self, h: Harness, decrypt_spy: Mock, authorization_url: str | None, token_url: str | None
+    ) -> None:
+        server = await self._unpinned_server(h, authorization_url, token_url)
+        h.service.oauth_client.exchange_code_for_tokens = AsyncMock()
+
+        flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, server)
+
+        assert flow_id is None and auth_url is None
+        assert error is not None and "an owner must set both authorization_url and token_url" in error
+        assert await h.flow_manager.get_user_flows(USER, str(SERVER_ID)) == []
+        decrypt_spy.assert_not_called()
+        h.service.oauth_client.exchange_code_for_tokens.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("authorization_url", "token_url"), _UNPINNED)
+    async def test_refresh_returns_configuration_error_without_refresh_request(
+        self, h: Harness, decrypt_spy: Mock, authorization_url: str | None, token_url: str | None
+    ) -> None:
+        server = await self._unpinned_server(h, authorization_url, token_url)
+        h.tokens.put(
+            "atlassian",
+            access="old",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+            access_expired=True,
+        )
+
+        success, error = await h.service.validate_and_refresh_tokens(USER, server)
+
+        assert not success and error is not None and "an owner must set both" in error
+        h.refresh.assert_not_awaited()
+        decrypt_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interactive", [True, False])
+    @pytest.mark.parametrize("has_refresh_token", [True, False])
+    async def test_get_valid_access_token_returns_configuration_error_not_reauth(
+        self, h: Harness, decrypt_spy: Mock, interactive: bool, has_refresh_token: bool
+    ) -> None:
+        server = await self._unpinned_server(h, None, None)
+        if has_refresh_token:
+            h.tokens.put(
+                "atlassian",
+                refresh="r1",
+                metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+            )
+        h.service.initiate_oauth_flow = AsyncMock()  # type: ignore[method-assign]
+
+        # No OAuthReAuthRequiredError even for non-interactive callers: a login would fail the same way.
+        token, auth_url, error = await h.service.get_valid_access_token(USER, server, interactive=interactive)
+
+        assert token is None and auth_url is None
+        assert error is not None and "an owner must set both" in error
+        h.service.initiate_oauth_flow.assert_not_awaited()
+        h.refresh.assert_not_awaited()
+        decrypt_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_401_recovery_sends_no_refresh_request(self, h: Harness, decrypt_spy: Mock) -> None:
+        server = await self._unpinned_server(h, None, _PINNED_TOKEN)
+        h.tokens.put(
+            "atlassian",
+            access="rejected",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+        )
+
+        recovered = await h.service.recover_from_unauthorized(
+            USER, server, rejected_access_token="rejected", www_authenticate=None, is_retry=False
+        )
+
+        assert recovered is None
+        h.refresh.assert_not_awaited()
+        decrypt_spy.assert_not_called()
+
+    def test_resolve_raises_named_error(self, h: Harness) -> None:
+        server = h.server(oauth=_static_oauth(authorization_url=_PINNED_AUTHORIZE, token_url=None))
+        state = MCPOAuthService._new_state(ATLASSIAN_URL, atlassian_discovery(), None)
+
+        with pytest.raises(OAuthStaticEndpointsMissingError) as exc_info:
+            h.service._resolve_oauth_config(server, state)
+
+        assert exc_info.value.server_name == "atlassian"
+        assert exc_info.value.missing_fields == ["token_url"]
+
+    @pytest.mark.asyncio
+    async def test_pinned_endpoints_are_never_overridden_by_discovery(self, h: Harness) -> None:
+        server = h.server(oauth=_static_oauth(authorization_url=_PINNED_AUTHORIZE, token_url=_PINNED_TOKEN))
+        # Discovery reports different endpoints from the pinned ones.
+        h.discover.return_value = _discovery_with(atlassian_discovery(), **_MOVED_ENDPOINTS)
+
+        _, auth_url, error = await h.service.initiate_oauth_flow(USER, server)
+        assert error is None and auth_url is not None
+        assert auth_url.startswith(_PINNED_AUTHORIZE)
+
+        h.tokens.put(
+            "atlassian",
+            refresh="r1",
+            metadata={"clientId": "static-id", "endpointBinding": endpoint_binding(server)},
+        )
+        assert await h.service.validate_and_refresh_tokens(USER, server) == (True, None)
+        assert h.refresh.await_args.args[0]["token_url"] == _PINNED_TOKEN
+
+    def test_merge_fills_endpoints_only_when_allowed(self, h: Harness) -> None:
+        discovered = {
+            "authorization_endpoint": "https://as.example/authorize",
+            "token_endpoint": "https://as.example/token",
+            "issuer": "https://as.example",
+            "resource": ATLASSIAN_URL,
+        }
+
+        dcr = h.service._merge_oauth_config({"client_id": "c"}, discovered, fill_endpoints=True)
+        static = h.service._merge_oauth_config({"client_id": "c"}, discovered, fill_endpoints=False)
+
+        assert dcr["authorization_url"] == "https://as.example/authorize"
+        assert dcr["token_url"] == "https://as.example/token"
+        assert "authorization_url" not in static and "token_url" not in static
+        # issuer and resource don't decide where secrets go, so static clients may still take them.
+        assert static["issuer"] == "https://as.example" and static["resource"] == ATLASSIAN_URL
+
+    @pytest.mark.asyncio
+    async def test_dcr_still_takes_endpoints_from_discovery(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+
+        oauth_config = h.service._resolve_oauth_config(h.server(), state)
+
+        assert oauth_config is not None
+        assert oauth_config["authorization_url"] == "https://auth.atlassian.com/authorize"
+        assert oauth_config["token_url"] == "https://auth.atlassian.com/oauth/token"

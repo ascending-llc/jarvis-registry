@@ -102,6 +102,28 @@ class OAuthTokenEndpointError(AuthenticationError):
         self.status_code = status_code
 
 
+class OAuthStaticEndpointsMissingError(AuthenticationError):
+    """
+    A static-client server's ``config.oauth`` lacks ``authorization_url`` or ``token_url``.
+
+    A static client's secret must only go to endpoints an owner set by hand, never to ones
+    discovered from the remote server. This is a configuration error: a new login would fail
+    the same way, so callers must not treat it as a re-authorization signal.
+
+    Attributes:
+        server_name: Name of the misconfigured server
+        missing_fields: The ``config.oauth`` keys that are missing or empty
+    """
+
+    def __init__(self, server_name: str, missing_fields: list[str]):
+        super().__init__(
+            f"OAuth server '{server_name}' uses a static client_id but config.oauth is missing "
+            f"{' and '.join(missing_fields)}; an owner must set both authorization_url and token_url"
+        )
+        self.server_name = server_name
+        self.missing_fields = missing_fields
+
+
 class OAuthRegistrationUnsupportedError(AuthenticationError):
     """The server has no static client_id and its authorization server offers no dynamic client registration."""
 

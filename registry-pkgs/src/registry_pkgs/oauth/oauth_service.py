@@ -24,6 +24,7 @@ from .errors import (
     OAuthFlowStorageError,
     OAuthReAuthRequiredError,
     OAuthRegistrationUnsupportedError,
+    OAuthStaticEndpointsMissingError,
     OAuthTokenEndpointError,
     RegistryOAuthStateConflictError,
 )
@@ -55,6 +56,9 @@ INVALID_CLIENT_ERROR = "invalid_client"
 # AS metadata endpoints whose change means the server's OAuth configuration moved: a stored DCR client
 # doesn't survive it, and a 401 recovery treats it as changed discovery.
 _DISCOVERY_IDENTITY_FIELDS = ("authorization_endpoint", "token_endpoint", "registration_endpoint")
+
+# config.oauth keys a static client must pin: its secret and authorization codes go only to these.
+_STATIC_CLIENT_ENDPOINT_FIELDS = ("authorization_url", "token_url")
 
 
 def _not_found_flow_status() -> OAuthFlowStatusResponse:
@@ -157,7 +161,7 @@ class MCPOAuthService:
         self._redis_key_prefix = redis_key_prefix
 
     def _merge_oauth_config(
-        self, oauth_config: dict[str, Any], oauth_metadata: dict[str, Any] | None = None
+        self, oauth_config: dict[str, Any], oauth_metadata: dict[str, Any] | None = None, *, fill_endpoints: bool
     ) -> dict[str, Any]:
         """
         Merge OAuth configuration with discovered OAuth metadata (pure merge function).
@@ -167,13 +171,16 @@ class MCPOAuthService:
         - oauth_metadata contains discovered values from well-known endpoints
           (authorization_endpoint, token_endpoint, issuer, scopes_supported, etc.)
         - Manual config takes precedence over discovered metadata
-        - Maps discovered endpoint names to expected config keys:
+        - With ``fill_endpoints``, maps discovered endpoint names to expected config keys:
           * authorization_endpoint -> authorization_url
           * token_endpoint -> token_url
+          Static clients pass ``fill_endpoints=False``: discovered metadata must never decide
+          where their client secret and authorization codes are sent.
 
         Args:
             oauth_config: Manual OAuth configuration (should be decrypted before calling)
             oauth_metadata: Discovered OAuth metadata from well-known endpoints (optional)
+            fill_endpoints: Whether discovered endpoints may fill a missing authorization_url / token_url
 
         Returns:
             Merged OAuth configuration dict
@@ -206,11 +213,12 @@ class MCPOAuthService:
         # Merge discovered metadata if provided
         if oauth_metadata:
             # Only use discovered values if not manually configured
-            if "authorization_endpoint" in oauth_metadata and not merged_config.get("authorization_url"):
-                merged_config["authorization_url"] = oauth_metadata["authorization_endpoint"]
+            if fill_endpoints:
+                if "authorization_endpoint" in oauth_metadata and not merged_config.get("authorization_url"):
+                    merged_config["authorization_url"] = oauth_metadata["authorization_endpoint"]
 
-            if "token_endpoint" in oauth_metadata and not merged_config.get("token_url"):
-                merged_config["token_url"] = oauth_metadata["token_endpoint"]
+                if "token_endpoint" in oauth_metadata and not merged_config.get("token_url"):
+                    merged_config["token_url"] = oauth_metadata["token_endpoint"]
 
             if "issuer" in oauth_metadata and not merged_config.get("issuer"):
                 merged_config["issuer"] = oauth_metadata["issuer"]
@@ -485,11 +493,17 @@ class MCPOAuthService:
     def _resolve_oauth_config(self, server: ExtendedMCPServer, state: RegistryOAuthState) -> dict[str, Any] | None:
         """Client credentials and endpoints for the server, or None for a DCR server without a client.
 
-        Static ``config.oauth`` wins over ``registryOAuth.client``; manual ``config.oauth`` URLs win
-        over discovered endpoints.
+        Static ``config.oauth`` wins over ``registryOAuth.client``. A static client uses only its
+        pinned ``config.oauth`` URLs; a DCR client takes missing URLs from discovered endpoints.
+
+        Raises:
+            OAuthStaticEndpointsMissingError: A static client without both pinned URLs, raised
+                before its secret is decrypted.
         """
         static_config = server.config.get("oauth") or {}
-        if static_config.get("client_id"):
+        static = bool(static_config.get("client_id"))
+        if static:
+            self._require_static_endpoints(server)
             # Note that decrypt_auth_fields expects the `.config` field of an ExtendedMCPServer document object.
             oauth_config = decrypt_auth_fields({"oauth": static_config}, encryption_key=self._encryption_key)["oauth"]
             # Strip like FlowStateManager._create_client_info, so the client_id a refresh sends and
@@ -515,7 +529,15 @@ class MCPOAuthService:
         metadata = dict(state.authorizationServerMetadata or {})
         if state.resource:
             metadata["resource"] = state.resource
-        return self._merge_oauth_config(oauth_config, metadata)
+        return self._merge_oauth_config(oauth_config, metadata, fill_endpoints=not static)
+
+    @staticmethod
+    def _require_static_endpoints(server: ExtendedMCPServer) -> None:
+        """Raise unless a static client's ``config.oauth`` pins both authorization_url and token_url."""
+        static_config = server.config.get("oauth") or {}
+        missing = [field for field in _STATIC_CLIENT_ENDPOINT_FIELDS if not str(static_config.get(field) or "").strip()]
+        if missing:
+            raise OAuthStaticEndpointsMissingError(server.serverName, missing)
 
     def _binding_matches(self, metadata: dict[str, Any] | None, expected: dict[str, str | None], static: bool) -> bool:
         """Static-client servers bind on clientId and endpointBinding; DCR also binds on issuer and resource."""
@@ -659,7 +681,12 @@ class MCPOAuthService:
             logger.info(f"Initiated OAuth flow: {flow_id} for {user_id}/{server_id}, auth_url: {auth_url}")
             return flow_id, auth_url, None
 
-        except (OAuthDiscoveryError, OAuthRegistrationUnsupportedError, RegistryOAuthStateConflictError) as e:
+        except (
+            OAuthDiscoveryError,
+            OAuthRegistrationUnsupportedError,
+            OAuthStaticEndpointsMissingError,
+            RegistryOAuthStateConflictError,
+        ) as e:
             # The registry writes these messages; discovery errors embed only sanitized upstream text.
             logger.error(f"Failed to initiate OAuth flow: {e}", exc_info=True)
             return None, None, str(e)
@@ -826,6 +853,11 @@ class MCPOAuthService:
             else:
                 logger.info(f"Access token expired or missing for {user_id}/{server_name}, attempting refresh")
 
+            # A static client without pinned endpoints is a configuration error for every caller:
+            # neither a refresh nor a login (interactive or not) can succeed until an owner fixes it.
+            if self._is_static_client(server):
+                self._require_static_endpoints(server)
+
             # 2. Try refresh token if access token is expired/missing/stale
             has_refresh = await self.token_service.has_refresh_token(user_id, server_name)
 
@@ -871,6 +903,9 @@ class MCPOAuthService:
         except (OAuthReAuthRequiredError, OAuthCoordinationError):
             # Non-interactive re-auth signal must propagate, not be flattened into an error tuple.
             raise
+        except OAuthStaticEndpointsMissingError as e:
+            logger.warning(f"OAuth configuration error for {user_id}/{server.serverName}: {e}")
+            return None, None, str(e)
         except Exception as e:
             logger.error(f"Error getting valid access token: {e}", exc_info=True)
             return None, None, describe_upstream_failure(e)
@@ -983,7 +1018,12 @@ class MCPOAuthService:
             state = await self.ensure_registry_oauth_state(server, force_discovery=False)
         except OAuthDiscoveryError as e:
             return False, str(e)
-        oauth_config = self._resolve_oauth_config(server, state)
+        try:
+            oauth_config = self._resolve_oauth_config(server, state)
+        except OAuthStaticEndpointsMissingError as e:
+            # Configuration error: no refresh request, and the secret is never decrypted.
+            logger.warning(f"Refresh skipped for {user_id}/{server_name}: {e}")
+            return False, str(e)
         if oauth_config is None:
             return False, f"No OAuth client registered for server '{server_name}'; login required"
         binding = _token_binding(
