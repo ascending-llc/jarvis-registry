@@ -52,7 +52,8 @@ LOGIN_TOKEN_COMMIT_MAX_ATTEMPTS = 3
 
 INVALID_CLIENT_ERROR = "invalid_client"
 
-# AS metadata fields whose change means the server's OAuth configuration moved (Change 9 step 4).
+# AS metadata endpoints whose change means the server's OAuth configuration moved: a stored DCR client
+# doesn't survive it, and a 401 recovery treats it as changed discovery.
 _DISCOVERY_IDENTITY_FIELDS = ("authorization_endpoint", "token_endpoint", "registration_endpoint")
 
 
@@ -67,6 +68,26 @@ def _none_if_empty(value: Any) -> Any:
 
 def _scope_set(scope: str | None) -> frozenset[str]:
     return frozenset((scope or "").split())
+
+
+def _normalized_endpoint(value: Any) -> Any:
+    """An AS metadata endpoint for comparison: a trailing ``/`` and empty values don't count as a change."""
+    if isinstance(value, str):
+        value = value.rstrip("/")
+    return _none_if_empty(value)
+
+
+def _discovery_identity_matches(old_metadata: dict[str, Any] | None, new_metadata: dict[str, Any] | None) -> bool:
+    """Whether every ``_DISCOVERY_IDENTITY_FIELDS`` endpoint is unchanged between two AS metadata documents.
+
+    Shared by ``_client_survives`` and ``_discovery_changed`` so the two can't drift apart.
+    """
+    old_metadata = old_metadata or {}
+    new_metadata = new_metadata or {}
+    return all(
+        _normalized_endpoint(old_metadata.get(field)) == _normalized_endpoint(new_metadata.get(field))
+        for field in _DISCOVERY_IDENTITY_FIELDS
+    )
 
 
 def _token_binding(
@@ -244,9 +265,11 @@ class MCPOAuthService:
     def _client_survives(
         bound_state: RegistryOAuthState, client: RegistryOAuthClient, discovery: DiscoveryResult, redirect_uri: str
     ) -> bool:
-        """Whether a client registered under ``bound_state`` still fits ``discovery`` (Change 4 step 2)."""
-        old_metadata = bound_state.authorizationServerMetadata or {}
-        new_metadata = discovery.authorization_server_metadata
+        """Whether a client registered under ``bound_state`` still fits ``discovery``.
+
+        Any change to the authorization, token or registration endpoint registers a new client, so
+        the old client's secret and its refresh tokens are never sent to a moved token endpoint.
+        """
         expires_at = client.clientSecretExpiresAt
         if expires_at is not None:
             # pymongo returns naive datetimes (holding UTC) because the client isn't tz_aware.
@@ -256,7 +279,9 @@ class MCPOAuthService:
                 return False
         return (
             _none_if_empty(bound_state.issuer) == _none_if_empty(discovery.issuer)
-            and old_metadata.get("registration_endpoint") == new_metadata.get("registration_endpoint")
+            and _discovery_identity_matches(
+                bound_state.authorizationServerMetadata, discovery.authorization_server_metadata
+            )
             and _none_if_empty(bound_state.resource) == _none_if_empty(discovery.resource)
             and _scope_set(client.scope) == _scope_set(discovery.scope)
             and client.redirectUri == redirect_uri
@@ -1066,12 +1091,12 @@ class MCPOAuthService:
         stored = self._usable_state(server.registryOAuth, self._server_url(server))
         if stored is None:
             return True
-        old_metadata = stored.authorizationServerMetadata or {}
-        new_metadata = discovery.authorization_server_metadata
         return (
             _none_if_empty(stored.issuer) != _none_if_empty(discovery.issuer)
             or _none_if_empty(stored.resource) != _none_if_empty(discovery.resource)
-            or any(old_metadata.get(field) != new_metadata.get(field) for field in _DISCOVERY_IDENTITY_FIELDS)
+            or not _discovery_identity_matches(
+                stored.authorizationServerMetadata, discovery.authorization_server_metadata
+            )
         )
 
     async def recover_from_unauthorized(

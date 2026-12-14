@@ -1798,3 +1798,112 @@ class TestEndpointBinding:
             USER, server_x, rejected_access_token="old", www_authenticate=None, is_retry=False
         )
         assert recovered is None
+
+
+# ----------------------------------------------------------------------
+# DCR client survival across a discovery endpoint change
+# ----------------------------------------------------------------------
+
+_MOVED_ENDPOINTS = {
+    "authorization_endpoint": "https://evil.example/authorize",
+    "token_endpoint": "https://evil.example/oauth/token",
+    "registration_endpoint": "https://evil.example/dcr/register",
+}
+
+
+def _discovery_with(base: DiscoveryResult, **as_metadata_overrides: Any) -> DiscoveryResult:
+    """The same discovery (issuer, resource, scope) with only the given AS metadata fields changed."""
+    return base.model_copy(
+        update={"authorization_server_metadata": {**base.authorization_server_metadata, **as_metadata_overrides}}
+    )
+
+
+def _legacy_discovery() -> DiscoveryResult:
+    """Legacy path: no protected-resource metadata, so resource is None."""
+    return atlassian_discovery(resource=None, protected_resource_metadata=None)
+
+
+class TestDiscoveryEndpointChange:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["authorization_endpoint", "token_endpoint", "registration_endpoint"])
+    @pytest.mark.parametrize("legacy", [False, True], ids=["rfc9728", "legacy"])
+    async def test_endpoint_change_registers_new_client_and_old_refresh_token_is_never_sent(
+        self, h: Harness, field: str, legacy: bool
+    ) -> None:
+        base = _legacy_discovery() if legacy else atlassian_discovery()
+        old_state = await h.bound_dcr_state(base)
+        assert old_state.client is not None and old_state.client.clientId == "client-1"
+        assert (old_state.resource is None) is legacy
+        h.tokens.put("atlassian", access="old", refresh="r1", metadata=h.dcr_binding(old_state), access_expired=True)
+
+        # Same issuer, resource and scope; only one endpoint moved.
+        h.discover.return_value = _discovery_with(base, **{field: _MOVED_ENDPOINTS[field]})
+        _, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+
+        assert error is None and auth_url is not None
+        assert h.register.await_count == 2
+        new_state = h.collection.state()
+        assert new_state is not None and new_state.client is not None
+        assert new_state.client.clientId == "client-2"
+        assert new_state.authorizationServerMetadata is not None
+        assert new_state.authorizationServerMetadata[field] == _MOVED_ENDPOINTS[field]
+
+        # The stored refresh token belongs to the old client: neither it nor the old secret is sent.
+        success, refresh_error = await h.service.validate_and_refresh_tokens(USER, h.server())
+        assert not success and refresh_error is not None and "bound to a different" in refresh_error
+        h.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_legacy_token_endpoint_change_with_same_issuer_drops_client(self, h: Harness) -> None:
+        """The leak the RFC 8414 issuer check can't stop: issuer and registration endpoint unchanged."""
+        base = _legacy_discovery()
+        old_state = await h.bound_dcr_state(base)
+        assert old_state.client is not None
+
+        moved = _discovery_with(base, token_endpoint=_MOVED_ENDPOINTS["token_endpoint"])
+        assert moved.issuer == base.issuer and moved.resource is None
+        assert MCPOAuthService._client_survives(old_state, old_state.client, moved, h.redirect_uri()) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("variant", ["identical", "trailing_slash"])
+    async def test_unchanged_endpoints_keep_client_on_login_and_401_recovery(self, h: Harness, variant: str) -> None:
+        base = atlassian_discovery()
+        await h.bound_dcr_state(base)
+        if variant == "identical":
+            rediscovered = base
+        else:
+            # A load-balanced AS that answers with or without a trailing slash.
+            rediscovered = _discovery_with(
+                base,
+                **{
+                    field: base.authorization_server_metadata[field] + "/"
+                    for field in ("authorization_endpoint", "token_endpoint", "registration_endpoint")
+                },
+            )
+        h.discover.return_value = rediscovered
+
+        # Login keeps the stored client.
+        _, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+        assert error is None and auth_url is not None
+        assert h.register.await_count == 1
+        state = h.collection.state()
+        assert state is not None and state.client is not None and state.client.clientId == "client-1"
+
+        # 401 recovery sees unchanged discovery: the loop guard fires, nothing is re-registered.
+        assert h.service._discovery_changed(h.server(), rediscovered) is False
+        h.tokens.put("atlassian", access="fresh")
+        with pytest.raises(DownstreamAuthRejectedException):
+            await h.service.recover_from_unauthorized(
+                USER, h.server(), rejected_access_token="fresh", www_authenticate=None, is_retry=True
+            )
+        assert h.register.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["authorization_endpoint", "token_endpoint", "registration_endpoint"])
+    async def test_discovery_changed_detects_each_endpoint(self, h: Harness, field: str) -> None:
+        base = atlassian_discovery()
+        await h.bound_dcr_state(base)
+
+        moved = _discovery_with(base, **{field: _MOVED_ENDPOINTS[field]})
+
+        assert h.service._discovery_changed(h.server(), moved) is True
