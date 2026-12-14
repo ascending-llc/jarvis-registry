@@ -224,6 +224,7 @@ async def test_preflight_requires_reauth_without_registry_tokens_or_with_old_as_
     from types import SimpleNamespace
 
     from registry_pkgs.models.mcp_server_oauth import RegistryOAuthState
+    from registry_pkgs.oauth.endpoint_binding import endpoint_binding
 
     state = RegistryOAuthState(
         revision="r",
@@ -249,7 +250,13 @@ async def test_preflight_requires_reauth_without_registry_tokens_or_with_old_as_
 
     # An access token bound to the old (v1) authorization server.
     current["record"] = SimpleNamespace(
-        token="v1-token", metadata={"issuer": "https://auth.atlassian.com", "resource": None, "clientId": "c"}
+        token="v1-token",
+        metadata={
+            "issuer": "https://auth.atlassian.com",
+            "resource": None,
+            "clientId": "c",
+            "endpointBinding": endpoint_binding(server),
+        },
     )
     pending = await preflight()
     assert [p.authUrl for p in pending] == ["https://auth.example/authorize"]
@@ -257,6 +264,11 @@ async def test_preflight_requires_reauth_without_registry_tokens_or_with_old_as_
     # After the flow completes, the token carries the current binding.
     current["record"] = SimpleNamespace(
         token="v2-token",
-        metadata={"issuer": state.issuer, "resource": state.resource, "clientId": "c"},
+        metadata={
+            "issuer": state.issuer,
+            "resource": state.resource,
+            "clientId": "c",
+            "endpointBinding": endpoint_binding(server),
+        },
     )
     assert await preflight() == []

@@ -17,6 +17,7 @@ from ..core.egress import guarded_httpx2_client
 from ..core.exceptions import DownstreamAuthRejectedException
 from ..core.upstream_errors import describe_upstream_failure
 from .discovery import DiscoveryResult, discover_mcp_oauth
+from .endpoint_binding import endpoint_binding
 from .errors import (
     OAuthCoordinationError,
     OAuthDiscoveryError,
@@ -68,12 +69,19 @@ def _scope_set(scope: str | None) -> frozenset[str]:
     return frozenset((scope or "").split())
 
 
-def _token_binding(*, client_id: str | None, issuer: str | None, resource: str | None) -> dict[str, str | None]:
-    """Metadata stored on Registry token records: which client and authorization server issued them."""
+def _token_binding(
+    *,
+    client_id: str | None,
+    issuer: str | None,
+    resource: str | None,
+    endpoint_binding: str | None,
+) -> dict[str, str | None]:
+    """Metadata stored on Registry token records: which client, AS, and server endpoints issued them."""
     return {
         "clientId": _none_if_empty(client_id),
         "issuer": _none_if_empty(issuer),
         "resource": _none_if_empty(resource),
+        "endpointBinding": _none_if_empty(endpoint_binding),
     }
 
 
@@ -485,37 +493,55 @@ class MCPOAuthService:
         return self._merge_oauth_config(oauth_config, metadata)
 
     def _binding_matches(self, metadata: dict[str, Any] | None, expected: dict[str, str | None], static: bool) -> bool:
-        """Static-client servers bind on clientId only: their AS is set by hand in config.oauth."""
+        """Static-client servers bind on clientId and endpointBinding; DCR also binds on issuer and resource."""
         metadata = metadata or {}
-        keys = ("clientId",) if static else ("clientId", "issuer", "resource")
+        keys = ("clientId", "endpointBinding") if static else ("clientId", "issuer", "resource", "endpointBinding")
         return all(_none_if_empty(metadata.get(key)) == _none_if_empty(expected.get(key)) for key in keys)
 
     @staticmethod
-    def _access_binding_matches(metadata: dict[str, Any] | None, state: RegistryOAuthState) -> bool:
-        """DCR use-time check: issuer and resource only. A re-registered client doesn't invalidate
-        bearer tokens at the resource, so clientId is deliberately not compared."""
+    def _access_binding_matches(
+        metadata: dict[str, Any] | None,
+        *,
+        endpoint_binding: str,
+        state: RegistryOAuthState | None,
+    ) -> bool:
+        """Use-time access token check: always checks endpointBinding, and for DCR also checks issuer and resource.
+
+        A re-registered DCR client doesn't invalidate bearer tokens at the resource, so clientId is
+        deliberately not compared.
+        """
         metadata = metadata or {}
+        if _none_if_empty(metadata.get("endpointBinding")) != endpoint_binding:
+            return False
+        if state is None:
+            return True
         return _none_if_empty(metadata.get("issuer")) == _none_if_empty(state.issuer) and _none_if_empty(
             metadata.get("resource")
         ) == _none_if_empty(state.resource)
 
     def has_usable_stored_authorization(self, server: ExtendedMCPServer, tokens: dict[str, dict[str, Any]]) -> bool:
         """Use the same binding rules as request-time auth, without network discovery."""
+        fp = endpoint_binding(server)
         static = self._is_static_client(server)
         if static:
             client_id = str((server.config.get("oauth") or {}).get("client_id") or "").strip()
-            expected = {"clientId": client_id}
+            expected = {"clientId": client_id, "endpointBinding": fp}
             return bool(client_id) and any(
                 self._binding_matches(metadata, expected, True) for metadata in tokens.values()
             )
         state = self._usable_state(server.registryOAuth, self._server_url(server))
         if state is None:
             return False
-        if "access" in tokens and self._access_binding_matches(tokens["access"], state):
+        if "access" in tokens and self._access_binding_matches(tokens["access"], endpoint_binding=fp, state=state):
             return True
         if "refresh" not in tokens or state.client is None:
             return False
-        expected = _token_binding(client_id=state.client.clientId, issuer=state.issuer, resource=state.resource)
+        expected = _token_binding(
+            client_id=state.client.clientId,
+            issuer=state.issuer,
+            resource=state.resource,
+            endpoint_binding=fp,
+        )
         return self._binding_matches(tokens["refresh"], expected, False)
 
     def _refresh_lock(self, user_id: str, server_id: str, *, wait_for_result: bool = False):
@@ -588,6 +614,7 @@ class MCPOAuthService:
                 state_metadata=state_metadata,
                 mcp_client_context=mcp_client_context,
                 device_code=device_code,
+                endpoint_binding=endpoint_binding(server),
             )
 
             # Create OAuth flow
@@ -617,11 +644,12 @@ class MCPOAuthService:
 
     @staticmethod
     def _flow_binding(flow_metadata: MCPOAuthFlowMetadata) -> dict[str, str | None]:
-        """Binding of tokens from a flow: the client, AS and resource the login started with."""
+        """Binding of tokens from a flow: the client, AS, resource, and server endpoints the login started with."""
         return _token_binding(
             client_id=flow_metadata.client_info.client_id,
             issuer=flow_metadata.metadata.issuer if flow_metadata.metadata else None,
             resource=flow_metadata.resource_metadata.resource if flow_metadata.resource_metadata else None,
+            endpoint_binding=flow_metadata.endpoint_binding,
         )
 
     async def complete_oauth_flow(self, flow_id: str, authorization_code: str, state: str) -> tuple[bool, str | None]:
@@ -750,22 +778,26 @@ class MCPOAuthService:
         try:
             server_name = server.serverName
 
-            # 1. Use a stored, unexpired access token if it is still bound to this server's AS.
+            # 1. Use a stored, unexpired access token if it is still bound to this server's endpoints (and AS for DCR).
+            fp = endpoint_binding(server)
             access_doc = await self.token_service.get_oauth_access_token(user_id, server_name)
             if access_doc is not None and access_doc.token:
                 if self._is_static_client(server):
-                    logger.debug(f"Using existing valid access token for {user_id}/{server_name}")
-                    return access_doc.token, None, None
-                try:
-                    state = await self.ensure_registry_oauth_state(server, force_discovery=False)
-                except OAuthDiscoveryError as e:
-                    # Refresh and login would both run discovery again; fail once instead.
-                    logger.warning(f"OAuth state unavailable for {server_name}: {e}")
-                    return None, None, f"OAuth discovery failed for {server_name}: {e}"
-                if self._access_binding_matches(access_doc.metadata, state):
-                    logger.debug(f"Using existing valid access token for {user_id}/{server_name}")
-                    return access_doc.token, None, None
-                logger.info(f"Access token for {user_id}/{server_name} is bound to an old authorization server")
+                    if self._access_binding_matches(access_doc.metadata, endpoint_binding=fp, state=None):
+                        logger.debug(f"Using existing valid access token for {user_id}/{server_name}")
+                        return access_doc.token, None, None
+                    logger.info(f"Access token for {user_id}/{server_name} is bound to different server endpoints")
+                else:
+                    try:
+                        state = await self.ensure_registry_oauth_state(server, force_discovery=False)
+                    except OAuthDiscoveryError as e:
+                        # Refresh and login would both run discovery again; fail once instead.
+                        logger.warning(f"OAuth state unavailable for {server_name}: {e}")
+                        return None, None, f"OAuth discovery failed for {server_name}: {e}"
+                    if self._access_binding_matches(access_doc.metadata, endpoint_binding=fp, state=state):
+                        logger.debug(f"Using existing valid access token for {user_id}/{server_name}")
+                        return access_doc.token, None, None
+                    logger.info(f"Access token for {user_id}/{server_name} is bound to an old authorization server")
             else:
                 logger.info(f"Access token expired or missing for {user_id}/{server_name}, attempting refresh")
 
@@ -777,7 +809,11 @@ class MCPOAuthService:
 
                 if success:
                     refreshed = await self.token_service.get_oauth_access_token(user_id, server_name)
-                    if refreshed is not None and refreshed.token:
+                    if (
+                        refreshed is not None
+                        and refreshed.token
+                        and self._access_binding_matches(refreshed.metadata, endpoint_binding=fp, state=None)
+                    ):
                         logger.info(f"Successfully refreshed access token for {user_id}/{server_name}")
                         return refreshed.token, None, None
 
@@ -887,13 +923,19 @@ class MCPOAuthService:
         rejected_access_token: str | None,
         state: RegistryOAuthState,
         static: bool,
+        *,
+        endpoint_binding: str,
     ) -> bool:
         """Whether another refresh already stored a usable access token (compared by value: the
         Token model has no updatedAt and records are updated in place)."""
         access_doc = await self.token_service.get_oauth_access_token(user_id, server_name)
         if access_doc is None or not access_doc.token or access_doc.token == rejected_access_token:
             return False
-        return static or self._access_binding_matches(access_doc.metadata, state)
+        return self._access_binding_matches(
+            access_doc.metadata,
+            endpoint_binding=endpoint_binding,
+            state=None if static else state,
+        )
 
     async def _refresh_with_lock(
         self, user_id: str, server: ExtendedMCPServer, *, rejected_access_token: str | None = None
@@ -909,6 +951,7 @@ class MCPOAuthService:
         """
         server_name = server.serverName
         static = self._is_static_client(server)
+        fp = endpoint_binding(server)
 
         # 1. Resolve state without forcing discovery, and the client to refresh with.
         try:
@@ -922,6 +965,7 @@ class MCPOAuthService:
             client_id=oauth_config.get("client_id"),
             issuer=state.issuer if not static else oauth_config.get("issuer"),
             resource=state.resource if not static else oauth_config.get("resource"),
+            endpoint_binding=fp,
         )
 
         # 2. The refresh token must belong to the current client (and, for DCR, AS and resource).
@@ -938,14 +982,18 @@ class MCPOAuthService:
                     self._refresh_lock(user_id, str(server.id), wait_for_result=True)
                 )
             except OAuthCoordinationError:
-                if await self._fresh_access_token_available(user_id, server_name, rejected_access_token, state, static):
+                if await self._fresh_access_token_available(
+                    user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
+                ):
                     return True, None
                 raise
             except RedisError as e:
                 logger.warning(f"Refresh lock unavailable for {user_id}/{server_name}: {e}")
                 raise OAuthCoordinationError("OAuth coordination unavailable; retry") from e
 
-            if await self._fresh_access_token_available(user_id, server_name, rejected_access_token, state, static):
+            if await self._fresh_access_token_available(
+                user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
+            ):
                 logger.info(f"Another refresh already stored a new access token for {user_id}/{server_name}")
                 return True, None
 
@@ -983,7 +1031,9 @@ class MCPOAuthService:
             try:
                 await self.token_service.commit_oauth_tokens(server_name, new_tokens, binding, snapshot)
             except OAuthCoordinationError:
-                if await self._fresh_access_token_available(user_id, server_name, rejected_access_token, state, static):
+                if await self._fresh_access_token_available(
+                    user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
+                ):
                     return True, None
                 raise
             return True, None
@@ -1064,7 +1114,14 @@ class MCPOAuthService:
                 logger.info(f"Refresh after downstream 401 failed for {user_id}/{server_name}: {error}")
                 return None
             refreshed = await self.token_service.get_oauth_access_token(user_id, server_name)
-            if refreshed is None or not refreshed.token or refreshed.token == rejected_access_token:
+            if (
+                refreshed is None
+                or not refreshed.token
+                or refreshed.token == rejected_access_token
+                or not self._access_binding_matches(
+                    refreshed.metadata, endpoint_binding=endpoint_binding(server), state=None
+                )
+            ):
                 return None
             return refreshed.token
 

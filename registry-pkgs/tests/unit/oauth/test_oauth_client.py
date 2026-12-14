@@ -396,6 +396,42 @@ class TestOAuthClientAuthorizationUrl:
         assert "prompt=consent" in url
         assert "access_type=offline" in url
 
+    @pytest.mark.asyncio
+    async def test_build_authorization_url_drops_reserved_additional_params(
+        self, oauth_client, mock_flow_metadata, caplog
+    ):
+        """Reserved OAuth parameters in additional_params cannot override security parameters."""
+        from urllib.parse import parse_qs, urlparse
+
+        mock_flow_metadata.client_info.additional_params = {
+            "state": "attacker-state",
+            "Code_Challenge": "attacker-challenge",
+            "code_challenge_method": "plain",
+            "redirect_uri": "https://evil.example/cb",
+            "CLIENT_ID": "attacker-client",
+            "response_type": "token",
+            "prompt": "consent",
+        }
+
+        with caplog.at_level("WARNING"):
+            url = await oauth_client.build_authorization_url(mock_flow_metadata, "generated-challenge", "test_flow_id")
+
+        query = parse_qs(urlparse(url).query)
+        assert query["state"] == [mock_flow_metadata.state]
+        assert query["code_challenge"] == ["generated-challenge"]
+        assert query["code_challenge_method"] == ["S256"]
+        assert query["redirect_uri"] == ["https://registry.example.com/callback"]
+        assert query["client_id"] == ["test_client_id"]
+        assert query["response_type"] == ["code"]
+        assert query["prompt"] == ["consent"]
+        assert "Code_Challenge" not in query
+        assert "CLIENT_ID" not in query
+        # Warning logs parameter names, never attacker-supplied values.
+        assert "Code_Challenge" in caplog.text
+        assert "redirect_uri" in caplog.text
+        assert "attacker-challenge" not in caplog.text
+        assert "evil.example" not in caplog.text
+
 
 class TestOAuthClientTokenExchange:
     """Tests for exchange_code_for_tokens method"""

@@ -12,6 +12,7 @@ from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from registry_pkgs.core.egress import guarded_httpx2_client, guarded_httpx2_transport
 from registry_pkgs.core.upstream_errors import loggable_upstream_body
 
+from .endpoint_binding import RESERVED_AUTHORIZATION_PARAMS
 from .errors import OAuthTokenEndpointError
 from .schemas import (
     MCPOAuthFlowMetadata,
@@ -146,20 +147,24 @@ class OAuthClient:
         # Create temporary client for URL generation
         client = self._get_client(flow_metadata)
 
-        # Prepare authorization URL parameters
-        params = {
-            "state": state,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
+        # Prepare authorization URL parameters: drop reserved keys from additional_params
+        # and apply security parameters last so they always win.
+        params: dict[str, Any] = {}
 
-        # Add additional parameters from config
         if client_info.additional_params:
-            params.update(client_info.additional_params)
+            for key, value in client_info.additional_params.items():
+                if isinstance(key, str) and key.lower() in RESERVED_AUTHORIZATION_PARAMS:
+                    logger.warning("Ignoring reserved OAuth authorization parameter '%s' in additional_params", key)
+                    continue
+                params[key] = value
 
         # Add resource parameter for RFC 8707 Resource Indicator support
         if flow_metadata.resource_metadata and flow_metadata.resource_metadata.resource:
             params["resource"] = flow_metadata.resource_metadata.resource
+
+        params["state"] = state
+        params["code_challenge"] = code_challenge
+        params["code_challenge_method"] = "S256"
 
         # Build authorization URL using Authlib
         authorization_url, _ = client.create_authorization_url(
