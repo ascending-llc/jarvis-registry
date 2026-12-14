@@ -239,3 +239,102 @@ def test_auth_or_endpoint_edit_clears_capture_before_new_credentials_are_used(up
     updated = _update_config_from_request(config, ServerUpdateRequest(**update))
     assert updated["resources"] == []
     assert RESOURCE_CAPTURE_KEY not in updated
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    [
+        "state",
+        "STATE",
+        "code_challenge",
+        "codeChallenge",
+        "code_challenge_method",
+        "codeChallengeMethod",
+        "redirect_uri",
+        "Redirect_Uri",
+        "redirectUri",
+        "client_id",
+        "clientId",
+        "response_type",
+        "responseType",
+    ],
+)
+@pytest.mark.parametrize(
+    "container_key", ["additionalParams", "additional_params", "AdditionalParams", "ADDITIONAL_PARAMS"]
+)
+def test_oauth_additional_params_rejects_reserved_keys(reserved_key: str, container_key: str) -> None:
+    from pydantic import ValidationError
+
+    from registry.schemas.server_api_schemas import ServerCreateRequest, ServerUpdateRequest
+
+    oauth_payload = {container_key: {reserved_key: "injected"}}
+    with pytest.raises(ValidationError, match="reserved parameter"):
+        ServerCreateRequest(title="Srv", path="/srv", oauth=oauth_payload)
+    with pytest.raises(ValidationError, match="reserved parameter"):
+        ServerUpdateRequest(oauth=oauth_payload)
+
+
+def test_oauth_additional_params_allows_non_reserved_keys() -> None:
+    from registry.schemas.server_api_schemas import ServerCreateRequest, ServerUpdateRequest
+
+    oauth_payload = {"additionalParams": {"prompt": "consent", "audience": "https://api.example"}}
+    created = ServerCreateRequest(title="Srv", path="/srv", oauth=oauth_payload)
+    updated = ServerUpdateRequest(oauth=oauth_payload)
+    assert created.oauth == oauth_payload
+    assert updated.oauth == oauth_payload
+
+
+_AUTH_URL = "https://auth.example/authorize"
+_TOKEN_URL = "https://auth.example/token"
+
+
+@pytest.mark.parametrize(
+    ("oauth", "missing"),
+    [
+        ({"clientId": "cid", "clientSecret": "secret"}, "authorizationUrl, tokenUrl"),
+        ({"clientId": "cid", "authorizationUrl": _AUTH_URL}, "tokenUrl"),
+        ({"clientId": "cid", "authorizationUrl": _AUTH_URL, "tokenUrl": "  "}, "tokenUrl"),
+        ({"client_id": "cid", "token_url": _TOKEN_URL, "authorization_url": None}, "authorizationUrl"),
+    ],
+    ids=["confidential-no-endpoints", "missing-token-url", "blank-token-url", "snake-case-null-auth-url"],
+)
+def test_create_rejects_static_client_without_pinned_endpoints(oauth: dict, missing: str) -> None:
+    from pydantic import ValidationError
+
+    from registry.schemas.server_api_schemas import ServerCreateRequest
+
+    with pytest.raises(ValidationError, match=f"OAuth configs with a clientId must include {missing} \\["):
+        ServerCreateRequest(title="Srv", path="/srv", oauth=oauth)
+
+
+def test_create_rejects_public_static_client_without_pinned_endpoints() -> None:
+    """No secret still means authorization codes go to the token endpoint, so the check keys on clientId."""
+    from pydantic import ValidationError
+
+    from registry.schemas.server_api_schemas import ServerCreateRequest
+
+    with pytest.raises(ValidationError, match="must include authorizationUrl, tokenUrl"):
+        ServerCreateRequest(title="Srv", path="/srv", oauth={"clientId": "public-client", "scope": "read"})
+
+
+@pytest.mark.parametrize(
+    "oauth",
+    [
+        {"clientId": "cid", "clientSecret": "secret", "authorizationUrl": _AUTH_URL, "tokenUrl": _TOKEN_URL},
+        {"clientId": "public-client", "authorizationUrl": _AUTH_URL, "tokenUrl": _TOKEN_URL},
+        {"scope": "read"},
+        {"clientId": "", "scope": "read"},
+    ],
+    ids=["confidential-pinned", "public-pinned", "dcr", "dcr-empty-client-id"],
+)
+def test_create_accepts_pinned_static_client_and_dcr(oauth: dict) -> None:
+    from registry.schemas.server_api_schemas import ServerCreateRequest
+
+    assert ServerCreateRequest(title="Srv", path="/srv", oauth=oauth).oauth == oauth
+
+
+def test_update_request_defers_static_client_check_to_merged_config() -> None:
+    """A partial PATCH body is checked after merging with the stored config, not on its own."""
+    from registry.schemas.server_api_schemas import ServerUpdateRequest
+
+    assert ServerUpdateRequest(oauth={"clientId": "cid"}).oauth == {"clientId": "cid"}

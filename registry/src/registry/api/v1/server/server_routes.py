@@ -16,7 +16,9 @@ from fastapi import status as http_status
 from registry_pkgs.core.egress import EgressDeniedError, validate_egress_url
 from registry_pkgs.core.exceptions import (
     ConcurrentModificationException,
+    CredentialReentryRequiredException,
     EmbeddingReindexInProgressException,
+    EndpointChangeForbiddenException,
     FederatedResourceReadOnlyException,
 )
 from registry_pkgs.database.mongodb import MongoDB
@@ -35,6 +37,8 @@ from ....schemas.errors import (
     ErrorCode,
     concurrent_modification_error,
     create_error_detail,
+    credential_reentry_required_error,
+    endpoint_change_forbidden_error,
     federated_resource_read_only_error,
     is_transient_transaction_error,
     reindex_in_progress_error,
@@ -532,6 +536,7 @@ async def update_server(
                     data=data,
                     user_id=user_id,
                     session=mongo_session,
+                    can_change_endpoints=permissions.SHARE,
                 )
 
         # Schedule the vector sync only after the transaction has committed, so the immediate task
@@ -543,6 +548,10 @@ async def update_server(
         raise reindex_in_progress_error() from exc
     except FederatedResourceReadOnlyException as exc:
         raise federated_resource_read_only_error(exc) from exc
+    except EndpointChangeForbiddenException as exc:
+        raise endpoint_change_forbidden_error(exc) from exc
+    except CredentialReentryRequiredException as exc:
+        raise credential_reentry_required_error(exc) from exc
     except ConcurrentModificationException as exc:
         raise concurrent_modification_error(exc) from exc
     except ValueError as e:

@@ -19,7 +19,7 @@ import type { AuthenticationConfig as AuthConfigType, ServerConfig } from './typ
 
 const DEFAULT_AUTH_CONFIG: AuthConfigType = { type: 'auto', source: 'admin', authorizationType: 'bearer' };
 
-const AUTH_ERROR_KEYS = ['key', 'customHeader', 'authorizationUrl', 'tokenUrl'] as const;
+const AUTH_ERROR_KEYS = ['key', 'clientSecret', 'customHeader', 'authorizationUrl', 'tokenUrl'] as const;
 
 const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   if (result.apiKey) {
@@ -45,7 +45,11 @@ const parseAuthConfig = (result: GetServersDetailResponse): AuthConfigType => {
   return { ...DEFAULT_AUTH_CONFIG };
 };
 
-const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | null): Record<string, unknown> => {
+const processDataByAuthType = (
+  data: ServerConfig,
+  originalData: ServerConfig | null,
+  dirtySecrets: { key: boolean; clientSecret: boolean },
+): Record<string, unknown> => {
   const baseData: Partial<Server> = {
     title: data.title,
     description: data.description,
@@ -66,7 +70,7 @@ const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | 
           authorizationType: data.authConfig.authorizationType,
           ...(data.authConfig.source !== 'user' &&
           data.authConfig.key &&
-          data.authConfig.key !== originalData?.authConfig?.key
+          (dirtySecrets.key || data.authConfig.key !== originalData?.authConfig?.key)
             ? { key: data.authConfig.key }
             : {}),
           ...(data.authConfig.authorizationType === 'custom' && data.authConfig.customHeader
@@ -83,7 +87,7 @@ const processDataByAuthType = (data: ServerConfig, originalData: ServerConfig | 
           ? null
           : {
               clientId: data.authConfig.clientId,
-              ...(data.authConfig.clientSecret !== originalData?.authConfig?.clientSecret
+              ...(dirtySecrets.clientSecret || data.authConfig.clientSecret !== originalData?.authConfig?.clientSecret
                 ? { clientSecret: data.authConfig.clientSecret }
                 : {}),
               authorizationUrl: data.authConfig.authorizationUrl,
@@ -131,10 +135,15 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
   const [detailError, setDetailError] = useState<string | null>(null);
   const [formData, setFormData] = useState<ServerConfig>(INIT_DATA);
   const [originalData, setOriginalData] = useState<ServerConfig | null>(null);
+  const [dirtySecrets, setDirtySecrets] = useState<{ key: boolean; clientSecret: boolean }>({
+    key: false,
+    clientSecret: false,
+  });
   const [errors, setErrors] = useState<Record<string, string | undefined>>({});
 
   const isEditMode = !!id;
   const isReadOnly = viewRequested || (isEditMode && (!serverDetail || !!serverDetail.federation));
+  const canChangeEndpoints = !isEditMode || !!serverDetail?.permissions?.SHARE;
   // Until the detail loads, edit vs. view is unknown: writes stay gated by isReadOnly, but the header stays neutral.
   const isModeUnknown = isEditMode && !serverDetail && !viewRequested;
 
@@ -177,6 +186,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       setServerDetail(result);
       setDetailVersion(v => v + 1);
       setFormData(data);
+      setDirtySecrets({ key: false, clientSecret: false });
       setErrors({});
       setOriginalData(data);
     } catch (error: unknown) {
@@ -239,7 +249,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
       if (auth.authorizationType === 'custom' && !auth.customHeader?.trim()) {
         newErrors.customHeader = 'Custom Header Name is required';
       }
-    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration) {
+    } else if (auth.type === 'oauth' && !auth.useDynamicRegistration && canChangeEndpoints) {
       if (!auth.authorizationUrl?.trim()) newErrors.authorizationUrl = 'Authorization URL is required';
       if (!auth.tokenUrl?.trim()) newErrors.tokenUrl = 'Token URL is required';
     }
@@ -252,11 +262,12 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     setFormData(prev => ({ ...prev, [field]: value }));
 
     if (field === 'authConfig') {
+      const nextAuth = value as AuthConfigType;
       setErrors(prev => {
         const next = { ...prev };
         let changed = false;
         for (const k of AUTH_ERROR_KEYS) {
-          if (next[k] && (value as AuthConfigType)[k]?.toString().trim()) {
+          if (next[k] && nextAuth[k] !== formData.authConfig[k] && nextAuth[k]?.toString().trim()) {
             next[k] = undefined;
             changed = true;
           }
@@ -275,6 +286,11 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     } else if (errors[field as string]) {
       setErrors(prev => ({ ...prev, [field as string]: undefined }));
     }
+  };
+
+  const handleSecretChange = (field: 'key' | 'clientSecret') => {
+    setDirtySecrets(prev => (prev[field] ? prev : { ...prev, [field]: true }));
+    setErrors(prev => (prev[field] ? { ...prev, [field]: undefined } : prev));
   };
 
   const handleDelete = async () => {
@@ -298,7 +314,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     if (!validate()) return;
 
     setLoading(true);
-    const data: any = processDataByAuthType(formData, originalData);
+    const data: any = processDataByAuthType(formData, originalData, dirtySecrets);
     try {
       if (isEditMode) {
         const result = await SERVICES.SERVER.updateServer(id, data);
@@ -322,6 +338,28 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
         showToast(CONCURRENT_MODIFICATION_MESSAGE, 'info');
         await getDetail();
         return;
+      }
+      const detail =
+        error && typeof error === 'object' && 'detail' in error ? (error as { detail?: unknown }).detail : undefined;
+      if (
+        detail &&
+        typeof detail === 'object' &&
+        'error' in detail &&
+        (detail as { error?: unknown }).error === 'credential_reentry_required' &&
+        'fields' in detail &&
+        Array.isArray((detail as { fields?: unknown }).fields)
+      ) {
+        const fieldErrors: Record<string, string> = {};
+        for (const field of (detail as { fields: unknown[] }).fields) {
+          if (field === 'apiKey.key') {
+            fieldErrors.key = "Re-enter this secret: the server's endpoint changed";
+          } else if (field === 'oauth.clientSecret') {
+            fieldErrors.clientSecret = "Re-enter this secret: the server's endpoint changed";
+          }
+        }
+        if (Object.keys(fieldErrors).length > 0) {
+          setErrors(prev => ({ ...prev, ...fieldErrors }));
+        }
       }
       showToast(getErrorMessage(error, 'Failed to save server'), 'error');
     } finally {
@@ -385,7 +423,9 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                 key={detailVersion}
                 formData={formData}
                 serverDetail={serverDetail}
-                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly}
+                autoFillOAuthOnLoad={!!serverDetail?.oauth && !isReadOnly && canChangeEndpoints}
+                canChangeEndpoints={canChangeEndpoints}
+                onSecretChange={handleSecretChange}
                 updateField={updateField}
                 errors={errors}
                 isEditMode={isEditMode}

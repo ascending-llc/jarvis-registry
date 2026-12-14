@@ -496,3 +496,209 @@ test('a URL test from a discarded draft cannot replace the conflict notification
   await act(async () => resolveTest({ success: true, message: 'Old URL healthy' }));
   expect(showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
 });
+
+test('non-owner editor sees disabled URL and OAuth endpoint controls and owner-only helper text', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    permissions: { VIEW: true, EDIT: true, DELETE: false, SHARE: false },
+    requiresOauth: true,
+    oauth: {
+      clientId: 'client-1',
+      authorizationUrl: 'https://auth.example.com/authorize',
+      tokenUrl: 'https://auth.example.com/token',
+      scope: 'read',
+    },
+  });
+  getDiscover.mockResolvedValue({
+    metadata: {
+      authorizationEndpoint: 'https://different.example.com/authorize',
+      tokenEndpoint: 'https://different.example.com/token',
+    },
+  });
+  api.updateServer.mockResolvedValue({ ...native, title: 'Renamed by Editor' });
+
+  renderPage('?id=native');
+  const titleInput = await screen.findByDisplayValue('Weather');
+  expect(titleInput.hasAttribute('disabled')).toBe(false);
+  expect(screen.getByDisplayValue(native.url).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByTitle('Test URL').hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: 'API Key' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByDisplayValue('https://auth.example.com/authorize').hasAttribute('disabled')).toBe(true);
+  expect(screen.getByDisplayValue('https://auth.example.com/token').hasAttribute('disabled')).toBe(true);
+  expect(screen.getAllByText('Only owners can change the server URL or OAuth endpoints.').length).toBeGreaterThan(0);
+
+  fireEvent.change(titleInput, { target: { value: 'Renamed by Editor' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  expect(api.updateServer).toHaveBeenCalledWith(
+    native.id,
+    expect.objectContaining({
+      title: 'Renamed by Editor',
+      url: native.url,
+      oauth: expect.objectContaining({
+        authorizationUrl: 'https://auth.example.com/authorize',
+        tokenUrl: 'https://auth.example.com/token',
+      }),
+    }),
+  );
+});
+
+test('shows credential re-entry error on API key field for 400 credential_reentry_required', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    apiKey: { source: 'admin', authorizationType: 'bearer', key: 'sk-***123' },
+  });
+  api.updateServer.mockRejectedValueOnce({
+    httpStatus: 400,
+    detail: {
+      error: 'credential_reentry_required',
+      message: "Re-enter stored credentials when changing a server's URL or OAuth endpoints",
+      fields: ['apiKey.key'],
+    },
+  });
+
+  renderPage('?id=native');
+  const urlInput = await screen.findByDisplayValue(native.url);
+  fireEvent.change(urlInput, { target: { value: 'https://new.example.com/mcp' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  expect(await screen.findByText("Re-enter this secret: the server's endpoint changed")).toBeTruthy();
+  expect(showToast).toHaveBeenCalledWith(
+    "Re-enter stored credentials when changing a server's URL or OAuth endpoints",
+    'error',
+  );
+});
+
+test('shows credential re-entry error on clientSecret field and clears it when re-entered', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    requiresOauth: true,
+    oauth: {
+      clientId: 'cid',
+      clientSecret: 'sec***',
+      authorizationUrl: 'https://auth.example.com/authorize',
+      tokenUrl: 'https://auth.example.com/token',
+      scope: 'read',
+    },
+  });
+  getDiscover.mockResolvedValue({});
+  api.updateServer.mockRejectedValueOnce({
+    httpStatus: 400,
+    detail: {
+      error: 'credential_reentry_required',
+      message: "Re-enter stored credentials when changing a server's URL or OAuth endpoints",
+      fields: ['oauth.clientSecret'],
+    },
+  });
+
+  renderPage('?id=native');
+  const tokenInput = await screen.findByDisplayValue('https://auth.example.com/token');
+  fireEvent.change(tokenInput, { target: { value: 'https://new-auth.example.com/token' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  expect(await screen.findByText("Re-enter this secret: the server's endpoint changed")).toBeTruthy();
+  // Editing an unrelated auth field must not clear the clientSecret re-entry error while the masked value is untouched.
+  fireEvent.change(screen.getByPlaceholderText('read write'), { target: { value: 'read write' } });
+  expect(screen.getByText("Re-enter this secret: the server's endpoint changed")).toBeTruthy();
+  const secretInput = screen.getByPlaceholderText('sec***');
+  fireEvent.change(secretInput, { target: { value: 'new-client-secret' } });
+  expect(screen.queryByText("Re-enter this secret: the server's endpoint changed")).toBeNull();
+});
+
+test('renders custom headers security warning', async () => {
+  api.getServerDetail.mockResolvedValue(native);
+  renderPage('?id=native');
+  expect(
+    await screen.findByText(
+      "Don't put credentials in custom headers. They are stored and shown unencrypted to everyone who can view this server.",
+    ),
+  ).toBeTruthy();
+});
+
+test('re-entering an unchanged short secret (<=6 chars) submits it after credential_reentry_required', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    apiKey: { source: 'admin', authorizationType: 'bearer', key: 'abc123' },
+  });
+  api.updateServer
+    .mockRejectedValueOnce({
+      httpStatus: 400,
+      detail: {
+        error: 'credential_reentry_required',
+        message: "Re-enter stored credentials when changing a server's URL or OAuth endpoints",
+        fields: ['apiKey.key'],
+      },
+    })
+    .mockResolvedValueOnce({ ...native, url: 'https://new.example.com/mcp' });
+
+  renderPage('?id=native');
+  const urlInput = await screen.findByDisplayValue(native.url);
+  fireEvent.change(urlInput, { target: { value: 'https://new.example.com/mcp' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  expect(await screen.findByText("Re-enter this secret: the server's endpoint changed")).toBeTruthy();
+
+  // Re-enter the exact same <=6 char secret (which backend returns unmasked, equal to originalData).
+  const keyInput = screen.getByPlaceholderText('abc123');
+  fireEvent.change(keyInput, { target: { value: 'abc123' } });
+  expect(screen.queryByText("Re-enter this secret: the server's endpoint changed")).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  expect(api.updateServer).toHaveBeenLastCalledWith(
+    native.id,
+    expect.objectContaining({
+      url: 'https://new.example.com/mcp',
+      apiKey: expect.objectContaining({ key: 'abc123' }),
+    }),
+  );
+});
+
+test('non-owner can save title-only edits on a static OAuth server with discovery-backed empty endpoints', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    permissions: { VIEW: true, EDIT: true, DELETE: false, SHARE: false },
+    requiresOauth: true,
+    oauth: {
+      clientId: 'client-1',
+      authorizationUrl: '',
+      tokenUrl: 'https://auth.example.com/token',
+      scope: 'read',
+    },
+  });
+  getDiscover.mockResolvedValue({
+    metadata: {
+      authorizationEndpoint: 'https://discovered.example.com/authorize',
+      tokenEndpoint: 'https://discovered.example.com/token',
+    },
+  });
+  api.updateServer.mockResolvedValue({ ...native, title: 'Updated Title' });
+
+  renderPage('?id=native');
+  const titleInput = await screen.findByDisplayValue('Weather');
+  fireEvent.change(titleInput, { target: { value: 'Updated Title' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  expect(screen.queryByText('Authorization URL is required')).toBeNull();
+  expect(api.updateServer).toHaveBeenCalledWith(
+    native.id,
+    expect.objectContaining({
+      title: 'Updated Title',
+      oauth: expect.objectContaining({
+        authorizationUrl: '',
+        tokenUrl: 'https://auth.example.com/token',
+      }),
+    }),
+  );
+});

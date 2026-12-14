@@ -11,6 +11,7 @@ ODM Schema:
 - updatedAt: datetime (auto-generated)
 """
 
+import copy
 import json
 import logging
 from datetime import UTC, datetime
@@ -24,7 +25,9 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from registry_pkgs.core.egress import validate_egress_url
 from registry_pkgs.core.exceptions import (
     ConcurrentModificationException,
+    CredentialReentryRequiredException,
     EmbeddingReindexInProgressException,
+    EndpointChangeForbiddenException,
     FederatedResourceReadOnlyException,
 )
 from registry_pkgs.core.upstream_errors import describe_upstream_failure
@@ -41,6 +44,7 @@ from registry_pkgs.models.mcp_resource_capture import (
     create_resource_capture,
     resource_capture_context,
 )
+from registry_pkgs.oauth.endpoint_binding import endpoint_fields_changed
 from registry_pkgs.oauth.errors import (
     AuthenticationError,
     MissingUserIdError,
@@ -64,6 +68,7 @@ from ..core.telemetry_decorators import track_tool_discovery
 from ..schemas.server_api_schemas import (
     ServerCreateRequest,
     ServerUpdateRequest,
+    validate_static_client_oauth_endpoints,
 )
 from ..utils.crypto_utils import encrypt_auth_fields
 from ..utils.mcp_headers import build_complete_headers_for_server
@@ -861,6 +866,8 @@ class ServerServiceV1:
         data: ServerUpdateRequest,
         user_id: str | None = None,
         session: AsyncClientSession | None = None,
+        *,
+        can_change_endpoints: bool,
     ) -> tuple[ExtendedMCPServer, VectorSyncPlan]:
         """
         Update a server.
@@ -909,13 +916,47 @@ class ServerServiceV1:
         if data.tags is not None:
             server.tags = [tag.lower() for tag in data.tags]
 
-        # Resolve DNS only when the URL actually changes: the edit form always resends the stored URL,
-        # and an unrelated edit must not fail on a transient lookup error or a now-blocked address.
+        # Work on a deep copy so previous_config (and server.config on rejection) stays untouched.
+        previous_config = config
+        updated_config = _update_config_from_request(copy.deepcopy(config), data, server_name=server.serverName)
+        changed = endpoint_fields_changed(previous_config, updated_config)
+
+        if changed and not can_change_endpoints:
+            raise EndpointChangeForbiddenException(changed)
+
+        # Check the merged config so a partial oauth update cannot clear a stored endpoint, while a body
+        # that omits endpoints already stored still passes. Untouched oauth configs are not re-checked.
+        if data.oauth is not None:
+            validate_static_client_oauth_endpoints(updated_config.get("oauth"))
+
+        if changed:
+            missing_credentials: list[str] = []
+            updated_apikey = updated_config.get("apiKey")
+            if (
+                isinstance(updated_apikey, dict)
+                and updated_apikey.get("key")
+                and not (isinstance(data.apiKey, dict) and "key" in data.apiKey)
+            ):
+                missing_credentials.append("apiKey.key")
+
+            updated_oauth = updated_config.get("oauth")
+            if (
+                isinstance(updated_oauth, dict)
+                and updated_oauth.get("client_secret")
+                and not (
+                    isinstance(data.oauth, dict) and ("client_secret" in data.oauth or "clientSecret" in data.oauth)
+                )
+            ):
+                missing_credentials.append("oauth.clientSecret")
+
+            if missing_credentials:
+                raise CredentialReentryRequiredException(missing_credentials)
+
+        # Resolve DNS only when the URL actually changes, and only after owner and credential-reentry
+        # checks pass so non-owners cannot use egress errors to probe internal host resolution.
         if data.url is not None and data.url != previous_url:
             await validate_egress_url(data.url)
 
-        # Update config with MCP-specific values only
-        updated_config = _update_config_from_request(config, data, server_name=server.serverName)
         if updated_config.get("url") != previous_url or updated_config.get("type", "streamable-http") != previous_type:
             updated_config.pop("requiresInit", None)
 
@@ -940,9 +981,9 @@ class ServerServiceV1:
                 "This MCP server was modified or deleted during update; reload and retry"
             )
 
-        if updated_config.get("url") != previous_url or server.mcp_auth_mode is not McpAuthMode.OAUTH:
-            # registryOAuth is bound to the old URL (or no longer applies). It is excluded from Beanie
-            # writes and needs an explicit unset in this transaction.
+        if changed or server.mcp_auth_mode is not McpAuthMode.OAUTH:
+            # registryOAuth is bound to the old endpoint config (or no longer applies). It is excluded
+            # from Beanie writes and needs an explicit unset in this transaction.
             await ExtendedMCPServer.get_pymongo_collection().update_one(
                 {"_id": server.id}, {"$unset": {"registryOAuth": ""}}, session=session
             )

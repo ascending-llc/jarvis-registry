@@ -12,7 +12,14 @@ from fastapi import status as http_status
 from pydantic import BaseModel, Field
 from pymongo.errors import PyMongoError
 
-from registry_pkgs.core.exceptions import ConcurrentModificationException, FederatedResourceReadOnlyException
+from registry_pkgs.core.exceptions import (
+    ConcurrentModificationException,
+    CredentialReentryRequiredException,
+    EndpointChangeForbiddenException,
+    FederatedResourceReadOnlyException,
+)
+
+from ..utils.schema_converter import to_camel_case
 
 TRANSIENT_TRANSACTION_ERROR_LABEL = "TransientTransactionError"
 CONCURRENT_MODIFICATION_MESSAGE = "The resource was modified concurrently; reload and retry"
@@ -98,6 +105,7 @@ class ErrorCode:
     SERVER_CONNECTION_FAILED = "server_connection_failed"
     OAUTH_ERROR = "oauth_error"
     OAUTH_REQUIRED = "oauth_required"
+    CREDENTIAL_REENTRY_REQUIRED = "credential_reentry_required"
 
     FEDERATED_RESOURCE_READ_ONLY = "federated_resource_read_only"
     CONCURRENT_MODIFICATION = "concurrent_modification"
@@ -152,6 +160,21 @@ def concurrent_modification_error(exc: ConcurrentModificationException) -> HTTPE
         status_code=http_status.HTTP_409_CONFLICT,
         detail=create_error_detail(ErrorCode.CONCURRENT_MODIFICATION, str(exc)),
     )
+
+
+def endpoint_change_forbidden_error(exc: EndpointChangeForbiddenException) -> HTTPException:
+    """Build the 403 returned when a non-owner tries to change a server's URL or OAuth endpoints."""
+    detail = create_error_detail(ErrorCode.INSUFFICIENT_PERMISSIONS, str(exc))
+    # exc.fields holds stored snake_case paths; report them by their camelCase API names.
+    detail["fields"] = [".".join(to_camel_case(part) for part in path.split(".")) for path in exc.fields]
+    return HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+def credential_reentry_required_error(exc: CredentialReentryRequiredException) -> HTTPException:
+    """Build the 400 returned when an endpoint change would carry a stored secret over."""
+    detail = create_error_detail(ErrorCode.CREDENTIAL_REENTRY_REQUIRED, str(exc))
+    detail["fields"] = exc.fields
+    return HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
 def is_transient_transaction_error(exc: BaseException) -> bool:

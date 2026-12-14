@@ -13,13 +13,14 @@ from typing import Any
 from pydantic import ConfigDict, Field, field_validator, model_serializer
 
 from registry_pkgs.models.mcp_resource_capture import resource_capture_revision
+from registry_pkgs.oauth.endpoint_binding import RESERVED_AUTHORIZATION_PARAMS
 
 from ..core.mcp_config import MCPTransport
 from ..schemas.acl_schema import ResourcePermissions
 from ..schemas.case_conversion import APIBaseModel
 from ..schemas.federation_ref_schema import FederationRefOutput, build_federation_ref
 from ..utils.crypto_utils import decrypt_auth_fields
-from ..utils.schema_converter import convert_dict_keys_to_camel
+from ..utils.schema_converter import convert_dict_keys_to_camel, to_snake_case
 
 # ==================== Request Schemas ====================
 
@@ -32,6 +33,61 @@ def _validate_headers_value(headers: dict[str, Any] | None) -> dict[str, Any] | 
             if isinstance(value, list) and not all(isinstance(item, str) for item in value):
                 raise ValueError(f"Header '{key}' list must contain only strings")
     return headers
+
+
+def _validate_oauth_value(oauth: dict[str, Any] | None) -> dict[str, Any] | None:
+    if oauth is None or not isinstance(oauth, dict):
+        return oauth
+    for container_key, params in oauth.items():
+        if (
+            isinstance(container_key, str)
+            and to_snake_case(container_key).lower() == "additional_params"
+            and isinstance(params, dict)
+        ):
+            for key in params:
+                if isinstance(key, str) and (
+                    key.lower() in RESERVED_AUTHORIZATION_PARAMS
+                    or to_snake_case(key).lower() in RESERVED_AUTHORIZATION_PARAMS
+                ):
+                    raise ValueError(f"OAuth {container_key} cannot override reserved parameter '{key}'")
+    return oauth
+
+
+# Endpoints a static (pre-registered) OAuth client must pin, as (stored snake_case, API camelCase) names.
+STATIC_CLIENT_REQUIRED_OAUTH_ENDPOINTS: tuple[tuple[str, str], ...] = (
+    ("authorization_url", "authorizationUrl"),
+    ("token_url", "tokenUrl"),
+)
+
+
+def _oauth_field(oauth: dict[str, Any], snake_key: str) -> Any:
+    """Read an OAuth field given in either snake_case or camelCase."""
+    for key, value in oauth.items():
+        if isinstance(key, str) and to_snake_case(key) == snake_key:
+            return value
+    return None
+
+
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def validate_static_client_oauth_endpoints(oauth: dict[str, Any] | None) -> None:
+    """Reject an OAuth config with a static client ID but no pinned authorization/token endpoints.
+
+    A static client's credentials must only go to endpoints stored at registration time, never to
+    endpoints discovered at runtime. Keyed on the client ID alone: a public client (no secret) still
+    sends authorization codes to the token endpoint. Accepts snake_case or camelCase keys, so it can
+    check a request body or a stored (merged) config.
+
+    Raises:
+        ValueError: If the client ID is set and an endpoint is missing or empty.
+    """
+    if not isinstance(oauth, dict) or _is_blank(_oauth_field(oauth, "client_id")):
+        return
+    missing = [api for snake, api in STATIC_CLIENT_REQUIRED_OAUTH_ENDPOINTS if _is_blank(_oauth_field(oauth, snake))]
+    if missing:
+        raise ValueError(f"OAuth configs with a clientId must include {', '.join(missing)}")
 
 
 class ServerCreateRequest(APIBaseModel):
@@ -83,6 +139,12 @@ class ServerCreateRequest(APIBaseModel):
     def validate_headers(cls, v):
         return _validate_headers_value(v)
 
+    @field_validator("oauth")
+    @classmethod
+    def validate_oauth(cls, v):
+        validate_static_client_oauth_endpoints(v)
+        return _validate_oauth_value(v)
+
 
 class ServerUpdateRequest(APIBaseModel):
     """Request schema for updating a server (partial update)"""
@@ -130,6 +192,11 @@ class ServerUpdateRequest(APIBaseModel):
     @classmethod
     def validate_headers(cls, v):
         return _validate_headers_value(v)
+
+    @field_validator("oauth")
+    @classmethod
+    def validate_oauth(cls, v):
+        return _validate_oauth_value(v)
 
 
 class ServerToggleRequest(APIBaseModel):
