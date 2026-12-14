@@ -129,6 +129,7 @@ class FlowStateManager:
         state_metadata: StateMetadata | None = None,
         mcp_client_context: MCPClientContext | None = None,
         device_code: str | None = None,
+        endpoint_binding: str | None = None,
     ) -> MCPOAuthFlowMetadata:
         """Create OAuth flow metadata"""
         # Generate secure state parameter (base64url encoded JSON string)
@@ -156,6 +157,7 @@ class FlowStateManager:
             resource_metadata=resource_metadata,
             mcp_client_context=mcp_client_context,
             device_code=device_code,
+            endpoint_binding=endpoint_binding,
         )
 
     async def create_flow(

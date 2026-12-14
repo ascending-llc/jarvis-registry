@@ -96,6 +96,27 @@ class TestCreateFlowMetadataResourceResolution:
 
         assert metadata.resource_metadata is None
 
+    def test_endpoint_binding_is_recorded_on_flow_metadata(self, manager: FlowStateManager) -> None:
+        metadata = manager.create_flow_metadata(
+            server_name="test-server",
+            server_path="/test",
+            server_id="server_123",
+            user_id="user_456",
+            authorization_url="https://example.com/oauth/authorize",
+            code_verifier="code_verifier_value",
+            oauth_config=self._base_oauth_config(),
+            flow_id="flow_789",
+            redirect_uri="https://example.com/api/v1/mcp/test/oauth/callback",
+            endpoint_binding="v1:abc123",
+        )
+
+        assert metadata.endpoint_binding == "v1:abc123"
+
+    def test_endpoint_binding_defaults_to_none_when_omitted(self, manager: FlowStateManager) -> None:
+        metadata = self._call(manager, self._base_oauth_config())
+
+        assert metadata.endpoint_binding is None
+
 
 class TestConsumeFlow:
     @pytest.mark.asyncio

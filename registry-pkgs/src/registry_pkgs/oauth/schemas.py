@@ -153,6 +153,10 @@ class MCPOAuthFlowMetadata(BaseModel):
         None,
         description="Device code when a browserless downstream client initiated the Layer B flow",
     )
+    endpoint_binding: str | None = Field(
+        None,
+        description="Versioned fingerprint of server _id and endpoint fields recorded when the flow started",
+    )
 
 
 @dataclass

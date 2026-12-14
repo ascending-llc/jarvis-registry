@@ -6,8 +6,17 @@ Single source of truth for:
 - reserved OAuth authorization query parameters rejected at request validation and runtime.
 """
 
+from __future__ import annotations
+
+import hashlib
+import json
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
+
+ENDPOINT_BINDING_VERSION = "v1"
 
 # Stored (snake_case) config paths that decide where credentials or OAuth flows are sent.
 ENDPOINT_FIELDS: tuple[tuple[str, ...], ...] = (
@@ -63,3 +72,19 @@ def endpoint_fields_changed(
         if old_val != new_val:
             changed.append(".".join(path))
     return changed
+
+
+def endpoint_binding(server: ExtendedMCPServer) -> str:
+    """Return a versioned SHA-256 fingerprint of a server's ``_id`` and endpoint fields.
+
+    ``None``, missing, ``""``, and ``{}`` normalize to ``None``, matching
+    :func:`endpoint_fields_changed`, and ``json.dumps(..., sort_keys=True)`` makes
+    nested dict key ordering (such as ``oauth.additional_params``) irrelevant.
+    """
+    payload = {
+        "serverId": str(server.id),
+        "fields": {".".join(path): _normalize_value(_get_nested(server.config, path)) for path in ENDPOINT_FIELDS},
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"{ENDPOINT_BINDING_VERSION}:{digest}"

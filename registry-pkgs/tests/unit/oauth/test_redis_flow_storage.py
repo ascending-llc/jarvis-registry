@@ -11,7 +11,13 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 
 from registry_pkgs.oauth.errors import OAuthFlowStorageError
 from registry_pkgs.oauth.redis_flow_storage import RedisFlowStorage
-from registry_pkgs.oauth.schemas import OAuthFlow, OAuthFlowStatus
+from registry_pkgs.oauth.schemas import (
+    MCPOAuthFlowMetadata,
+    OAuthClientInformation,
+    OAuthFlow,
+    OAuthFlowStatus,
+    OAuthMetadata,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -104,3 +110,37 @@ async def test_batch_read_maps_redis_failure(storage: RedisFlowStorage, redis_cl
         pytest.raises(OAuthFlowStorageError, match="storage unavailable"),
     ):
         await storage.get_flows(["flow-1"])
+
+
+async def test_endpoint_binding_survives_redis_round_trip(storage: RedisFlowStorage) -> None:
+    metadata = MCPOAuthFlowMetadata(
+        server_name="atlassian",
+        server_path="/atlassian",
+        server_id="65f000000000000000000001",
+        user_id="user-1",
+        authorization_url="https://auth.example.com/authorize",
+        state="state-1",
+        code_verifier="verifier-1",
+        client_info=OAuthClientInformation(client_id="client-1"),
+        metadata=OAuthMetadata(
+            authorization_endpoint="https://auth.example.com/authorize",
+            token_endpoint="https://auth.example.com/token",
+        ),
+        endpoint_binding="v1:deadbeef",
+    )
+    flow = OAuthFlow(
+        flow_id="flow-binding",
+        server_id="65f000000000000000000001",
+        server_name="atlassian",
+        user_id="user-1",
+        code_verifier="verifier-1",
+        state="state-1",
+        metadata=metadata,
+    )
+
+    assert await storage.save_flow(flow, 120)
+    loaded = await storage.get_flow("flow-binding")
+
+    assert loaded is not None
+    assert loaded.metadata is not None
+    assert loaded.metadata.endpoint_binding == "v1:deadbeef"
