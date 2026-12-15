@@ -15,6 +15,7 @@ from auth_server.core.config import settings
 from auth_server.deps import (
     get_auth_provider,
     get_consent_store,
+    get_group_service,
     get_identity_service,
     get_oauth2_config,
     get_oauth_state_store,
@@ -22,6 +23,7 @@ from auth_server.deps import (
     get_signer,
 )
 from auth_server.routes.oauth_flow import router
+from tests.conftest import make_stub_group_service
 from tests.support.auth_provider import _mock_entra_provider
 from tests.support.oauth_state_store import InMemoryOAuthStateStore
 
@@ -100,6 +102,7 @@ async def _client() -> tuple[TestClient, InMemoryOAuthStateStore, _InMemoryConse
     app.dependency_overrides[get_oauth_state_store] = lambda: oauth_store
     app.dependency_overrides[get_consent_store] = lambda: consent_store
     app.dependency_overrides[get_pending_consent_store] = lambda: pending_store
+    app.dependency_overrides[get_group_service] = make_stub_group_service
     return TestClient(app), oauth_store, consent_store, pending_store
 
 

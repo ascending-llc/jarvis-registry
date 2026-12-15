@@ -64,7 +64,7 @@ def _shutdown_telemetry_safe() -> None:
 
 async def _close_container(app: FastAPI, container: AuthContainer) -> None:
     try:
-        await container.cloud_identity_client.aclose()
+        await container.aclose()
     finally:
         del app.state.container
 

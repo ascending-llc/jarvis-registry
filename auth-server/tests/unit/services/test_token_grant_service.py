@@ -21,9 +21,36 @@ from registry_pkgs.core.client_categories import (
     AUTHORIZATION_CODE_GRANT_TYPE,
     DEVICE_CODE_GRANT_TYPE,
     REFRESH_TOKEN_GRANT_TYPE,
+    REGISTRY_CLI_CLIENT_ID,
 )
 from registry_pkgs.core.consent_store import LEGACY_CONSENT_GRANT_ID, ConsentStore
 from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken, verify_managed_agent_token
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    CurrentAuthorization,
+    UserAuthorizationResolver,
+    UserNoLongerAuthorizedError,
+)
+
+
+def _stub_resolver(
+    *,
+    scope_groups: list[str] | None = None,
+    scopes: list[str] | None = None,
+    side_effect: Exception | None = None,
+) -> Mock:
+    resolver = Mock(spec=UserAuthorizationResolver)
+    if side_effect is not None:
+        resolver.resolve = AsyncMock(side_effect=side_effect)
+    else:
+        resolver.resolve = AsyncMock(
+            return_value=CurrentAuthorization(
+                user=Mock(id="user-123"),
+                scope_groups=[] if scope_groups is None else scope_groups,
+                scopes=["mcp-proxy-ops"] if scopes is None else scopes,
+            )
+        )
+    return resolver
 
 
 @pytest.fixture
@@ -31,6 +58,7 @@ def service() -> TokenGrantService:
     return TokenGrantService(
         store=InMemoryOAuthStateStore(),
         consent_store=Mock(spec=ConsentStore),
+        resolver=_stub_resolver(),
     )
 
 
@@ -143,6 +171,7 @@ async def test_refresh_exchange_returns_invalid_grant_when_rotation_loses_race()
     service = TokenGrantService(
         store=store,
         consent_store=Mock(spec=ConsentStore, **{"get_client_grant_id.return_value": LEGACY_CONSENT_GRANT_ID}),
+        resolver=_stub_resolver(),
     )
     grant_request = RefreshTokenRequest(
         grant_type=REFRESH_TOKEN_GRANT_TYPE,
@@ -168,7 +197,7 @@ async def test_refresh_exchange_returns_invalid_grant_when_rotation_loses_race()
 async def test_refresh_exchange_propagates_unexpected_store_failure() -> None:
     store = Mock(spec=InMemoryOAuthStateStore)
     store.get_refresh_token.side_effect = RuntimeError("store unavailable")
-    service = TokenGrantService(store=store, consent_store=Mock(spec=ConsentStore))
+    service = TokenGrantService(store=store, consent_store=Mock(spec=ConsentStore), resolver=_stub_resolver())
     grant_request = RefreshTokenRequest(
         grant_type=REFRESH_TOKEN_GRANT_TYPE,
         client_id="mcp-client-test",
@@ -225,7 +254,9 @@ async def _prepare_grant(
         await store.save_refresh_token("refresh", {**context, "user_info": user_info, "scope": "mcp-proxy-ops"})
         request = RefreshTokenRequest(grant_type=kind, client_id=client_id, refresh_token="refresh")
     return TokenGrantService(
-        store, Mock(spec=ConsentStore, **{"get_client_grant_id.return_value": stored_grant_id})
+        store,
+        Mock(spec=ConsentStore, **{"get_client_grant_id.return_value": stored_grant_id}),
+        _stub_resolver(),
     ), request
 
 
@@ -459,3 +490,108 @@ def test_mint_response_falls_back_to_settings_provider(service: TokenGrantServic
 
     claims = _mint_kwargs(service, {"username": "u", "groups": []})
     assert claims["auth_provider"] == settings.auth_provider
+
+
+async def test_refresh_rejects_deleted_user_without_rotating() -> None:
+    service, request = await _prepare_grant(
+        REFRESH_TOKEN_GRANT_TYPE,
+        {"user_id": "507f1f77bcf86cd799439011", "username": "alice", "groups": ["jarvis-registry-admin"]},
+    )
+    service._resolver = _stub_resolver(side_effect=UserNoLongerAuthorizedError("deleted"))
+
+    response = await service.exchange(request)
+
+    assert response.status_code == 400
+    assert json.loads(response.body) == {"error": "invalid_grant", "error_description": "Please sign in again."}
+    assert await service._store.get_refresh_token("refresh") is not None
+
+
+async def test_refresh_returns_503_without_rotation_and_recovers_on_retry() -> None:
+    service, request = await _prepare_grant(
+        REFRESH_TOKEN_GRANT_TYPE,
+        {"user_id": "507f1f77bcf86cd799439011", "username": "alice", "groups": ["jarvis-registry-user"]},
+    )
+    service._resolver = _stub_resolver(side_effect=AuthorizationLookupUnavailableError("graph 503"))
+
+    first = await service.exchange(request)
+
+    assert first.status_code == 503
+    assert json.loads(first.body)["error"] == "temporarily_unavailable"
+    assert await service._store.get_refresh_token("refresh") is not None
+
+    service._resolver = _stub_resolver(scope_groups=["jarvis-registry-user"], scopes=["mcp-proxy-ops"])
+    second = await service.exchange(request)
+
+    assert not isinstance(second, JSONResponse)
+    assert second.scope == "mcp-proxy-ops"
+    assert await service._store.get_refresh_token("refresh") is None
+
+
+async def test_refresh_demotion_drops_removed_scope_and_updates_groups_claim(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="auth_server.services.token_grant_service")
+    service, request = await _prepare_grant(
+        REFRESH_TOKEN_GRANT_TYPE,
+        {
+            "user_id": "507f1f77bcf86cd799439011",
+            "username": "alice@example.com",
+            "email": "alice@example.com",
+            "provider": "entra",
+            "groups": ["jarvis-registry-admin"],
+        },
+        client_id=REGISTRY_CLI_CLIENT_ID,
+    )
+    stored = await service._store.get_refresh_token("refresh")
+    stored["scope"] = "mcp-proxy-ops skills-read"
+    await service._store.save_refresh_token("refresh", stored)
+    service._resolver = _stub_resolver(
+        scope_groups=["jarvis-registry-read-only"],
+        scopes=["skills-read"],
+    )
+
+    response = await service.exchange(request)
+
+    assert not isinstance(response, JSONResponse)
+    assert response.scope == "skills-read"
+    claims = verify_managed_agent_token(service._token_config, response.access_token)
+    assert claims["scope"] == "skills-read"
+    assert claims["groups"] == ["jarvis-registry-read-only"]
+    assert claims["preferred_username"] == "alice@example.com"
+    next_stored = await service._store.get_refresh_token(response.refresh_token)
+    assert next_stored["user_info"]["groups"] == ["jarvis-registry-read-only"]
+    assert next_stored["user_info"]["username"] == "alice@example.com"
+    assert "dropped_scopes=['mcp-proxy-ops']" in caplog.text
+
+
+async def test_refresh_rejects_when_no_granted_scopes_remain() -> None:
+    service, request = await _prepare_grant(
+        REFRESH_TOKEN_GRANT_TYPE,
+        {"user_id": "507f1f77bcf86cd799439011", "username": "alice", "groups": ["jarvis-registry-user"]},
+    )
+    service._resolver = _stub_resolver(scope_groups=[], scopes=[])
+
+    response = await service.exchange(request)
+
+    assert response.status_code == 400
+    assert json.loads(response.body) == {
+        "error": "invalid_grant",
+        "error_description": "No permissions are currently assigned to this account. Please sign in again.",
+    }
+    assert await service._store.get_refresh_token("refresh") is not None
+
+
+async def test_refresh_never_widens_scopes_after_promotion() -> None:
+    service, request = await _prepare_grant(
+        REFRESH_TOKEN_GRANT_TYPE,
+        {"user_id": "507f1f77bcf86cd799439011", "username": "alice", "groups": ["jarvis-registry-user"]},
+    )
+    service._resolver = _stub_resolver(
+        scope_groups=["jarvis-registry-admin"],
+        scopes=["mcp-proxy-ops", "mcp-servers-read", "mcp-servers-write"],
+    )
+
+    response = await service.exchange(request)
+
+    assert not isinstance(response, JSONResponse)
+    assert response.scope == "mcp-proxy-ops"
+    claims = verify_managed_agent_token(service._token_config, response.access_token)
+    assert claims["groups"] == ["jarvis-registry-admin"]

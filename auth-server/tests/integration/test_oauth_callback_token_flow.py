@@ -21,6 +21,7 @@ from itsdangerous import URLSafeTimedSerializer
 from auth_server.core.config import settings
 from auth_server.deps import (
     get_auth_provider,
+    get_group_service,
     get_identity_service,
     get_oauth2_config,
     get_oauth_state_store,
@@ -32,7 +33,12 @@ from auth_server.server import app
 from auth_server.services.token_grant_service import TokenGrantService
 from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken, verify_managed_agent_token
 from registry_pkgs.core.jwt_utils import InvalidTokenError
-from tests.conftest import test_consent_store, test_pending_consent_store
+from tests.conftest import (
+    make_stub_authorization_resolver,
+    make_stub_group_service,
+    test_consent_store,
+    test_pending_consent_store,
+)
 from tests.support.auth_provider import _mock_entra_provider
 from tests.support.oauth_state_store import authorization_codes_storage, test_oauth_state_store
 
@@ -110,6 +116,7 @@ class TestOAuth2CallbackStandardFlow:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
 
@@ -215,6 +222,7 @@ class TestOAuth2CallbackStandardFlow:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
 
@@ -308,6 +316,7 @@ class TestOAuth2CallbackStandardFlow:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: mock_entra_provider
 
@@ -384,6 +393,7 @@ class TestOAuth2CallbackStandardFlow:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: mock_google_provider
 
@@ -473,6 +483,7 @@ class TestOAuth2CallbackStandardFlow:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = self._google_oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: mock_google_provider
 
@@ -775,6 +786,7 @@ class TestOAuth2CallbackStandardFlow:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
 
@@ -854,8 +866,9 @@ class TestOAuth2TokenEndpoint:
         app.dependency_overrides = {}
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
         app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-            test_oauth_state_store, test_consent_store
+            test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
         )
 
         test_client = TestClient(app)
@@ -912,8 +925,9 @@ class TestOAuth2TokenEndpoint:
         app.dependency_overrides = {}
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
         app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-            test_oauth_state_store, test_consent_store
+            test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
         )
 
         test_client = TestClient(app)
@@ -975,8 +989,9 @@ class TestOAuth2TokenEndpoint:
             app.dependency_overrides = {}
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-                test_oauth_state_store, test_consent_store
+                test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
             )
 
             test_client = TestClient(app)
@@ -1042,8 +1057,9 @@ class TestOAuth2TokenEndpoint:
             app.dependency_overrides = {}
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-                test_oauth_state_store, test_consent_store
+                test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
             )
 
             test_client = TestClient(app)
@@ -1092,8 +1108,9 @@ class TestOAuth2TokenEndpoint:
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
         app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-            test_oauth_state_store, test_consent_store
+            test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
         )
 
         test_client = TestClient(app)
@@ -1117,8 +1134,9 @@ class TestOAuth2TokenEndpoint:
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
         app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-            test_oauth_state_store, test_consent_store
+            test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
         )
 
         test_client = TestClient(app)
@@ -1147,8 +1165,9 @@ class TestOAuth2TokenEndpoint:
         app.dependency_overrides = {}
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
         app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-            test_oauth_state_store, test_consent_store
+            test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
         )
         test_client = TestClient(app)
 
@@ -1177,3 +1196,181 @@ class TestOAuth2TokenEndpoint:
 
         assert response.status_code == 400
         assert response.json()["error"] == "invalid_request"
+
+    @pytest.mark.parametrize("sync_side_effect", [None, RuntimeError("graph 500")])
+    @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
+    def test_oauth_callback_syncs_group_memberships_and_tolerates_failure(
+        self,
+        mock_exchange_token,
+        clear_device_storage,
+        mock_identity_service,
+        sync_side_effect,
+    ):
+        """Every auth-server login calls sync_user_group_memberships once; failures do not block login."""
+        mock_exchange_token.return_value = {"access_token": "provider_access_token", "id_token": "provider_id_token"}
+        user_info = {
+            "username": "testuser",
+            "email": "test@example.com",
+            "name": "Test User",
+            "id": "provider-user-123",
+            "groups": ["jarvis-registry-admin"],
+        }
+        oauth2_config = {
+            "providers": {
+                "entra": {
+                    "enabled": True,
+                    "client_id": "test-client",
+                    "client_secret": "test-secret",
+                    "token_url": "http://entra/token",
+                    "user_info_url": "http://entra/userinfo",
+                    "username_claim": "preferred_username",
+                    "email_claim": "email",
+                    "name_claim": "name",
+                    "groups_claim": "groups",
+                }
+            }
+        }
+        group_service = make_stub_group_service()
+        group_service.sync_user_group_memberships.side_effect = sync_side_effect
+
+        with patch("auth_server.routes.oauth_flow.settings") as mock_settings:
+            mock_settings.registry_url = "http://localhost:3000"
+            mock_settings.registry_app_name = "registry-internal-client"
+            mock_settings.auth_server_external_url = "http://localhost:8888"
+            mock_settings.auth_server_url = "http://localhost:8888"
+            mock_settings.auth_server_api_prefix = ""
+            mock_settings.oauth_session_ttl_seconds = 600
+            mock_settings.secret_key = "test-secret-key"
+            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
+            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
+
+            test_signer = URLSafeTimedSerializer("test-secret-key")
+            app.dependency_overrides = {
+                get_oauth_state_store: lambda: test_oauth_state_store,
+                get_oauth2_config: lambda: oauth2_config,
+                get_identity_service: lambda: mock_identity_service,
+                get_group_service: lambda: group_service,
+                get_signer: lambda: test_signer,
+                get_auth_provider: lambda: _mock_entra_provider(user_info=user_info),
+            }
+            try:
+                test_client = TestClient(app)
+                temp_session = test_signer.dumps(
+                    {
+                        "state": "test-state-sync",
+                        "client_state": None,
+                        "provider": "entra",
+                        "redirect_uri": "http://localhost:3000/redirect",
+                        "client_id": "mock-client-id",
+                        "code_challenge": "123",
+                        "code_challenge_method": "S256",
+                        "client_redirect_uri": "http://localhost:3000/redirect",
+                    }
+                )
+                test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+                response = test_client.get(
+                    f"{API_PREFIX}/oauth2/callback/entra",
+                    params={"code": "provider_auth_code", "state": "test-state-sync"},
+                    follow_redirects=False,
+                )
+            finally:
+                app.dependency_overrides.clear()
+
+        assert response.status_code == 302
+        group_service.sync_user_group_memberships.assert_awaited_once_with(
+            mock_identity_service.resolve_or_provision.return_value
+        )
+
+    @pytest.mark.parametrize("sync_side_effect", [None, RuntimeError("graph 500")])
+    @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
+    async def test_device_flow_callback_syncs_group_memberships_and_tolerates_failure(
+        self,
+        mock_exchange_token,
+        clear_device_storage,
+        mock_identity_service,
+        sync_side_effect,
+    ):
+        """Device-flow auth-server logins also call sync_user_group_memberships once and tolerate failure."""
+        mock_exchange_token.return_value = {"access_token": "provider_access_token", "id_token": "provider_id_token"}
+        device_code = secrets.token_urlsafe(24)
+        await test_oauth_state_store.save_device_code(
+            device_code,
+            {
+                "device_code": device_code,
+                "user_code": "SYNC-TEST",
+                "client_id": "mcp-client-test",
+                "scope": "mcp-proxy-ops",
+                "status": "pending",
+                "expires_at": int(__import__("time").time()) + 600,
+            },
+            600,
+        )
+        user_info = {
+            "username": "testuser",
+            "email": "test@example.com",
+            "name": "Test User",
+            "id": "provider-user-123",
+            "groups": ["jarvis-registry-admin"],
+        }
+        oauth2_config = {
+            "providers": {
+                "entra": {
+                    "enabled": True,
+                    "client_id": "test-client",
+                    "client_secret": "test-secret",
+                    "token_url": "http://entra/token",
+                    "user_info_url": "http://entra/userinfo",
+                    "username_claim": "preferred_username",
+                    "email_claim": "email",
+                    "name_claim": "name",
+                    "groups_claim": "groups",
+                }
+            }
+        }
+        group_service = make_stub_group_service()
+        group_service.sync_user_group_memberships.side_effect = sync_side_effect
+
+        with patch("auth_server.routes.oauth_flow.settings") as mock_settings:
+            mock_settings.registry_url = "http://localhost:3000"
+            mock_settings.registry_app_name = "registry-internal-client"
+            mock_settings.auth_server_external_url = "http://localhost:8888"
+            mock_settings.auth_server_url = "http://localhost:8888"
+            mock_settings.auth_server_api_prefix = ""
+            mock_settings.oauth_session_ttl_seconds = 600
+            mock_settings.secret_key = "test-secret-key"
+            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
+            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
+            mock_settings.device_code_expiry_seconds = 600
+
+            test_signer = URLSafeTimedSerializer("test-secret-key")
+            app.dependency_overrides = {
+                get_oauth_state_store: lambda: test_oauth_state_store,
+                get_oauth2_config: lambda: oauth2_config,
+                get_identity_service: lambda: mock_identity_service,
+                get_group_service: lambda: group_service,
+                get_signer: lambda: test_signer,
+                get_auth_provider: lambda: _mock_entra_provider(user_info=user_info),
+            }
+            try:
+                test_client = TestClient(app)
+                temp_session = test_signer.dumps(
+                    {
+                        "state": "device-state-sync",
+                        "provider": "entra",
+                        "flow_type": "device",
+                        "device_code": device_code,
+                    }
+                )
+                test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+                response = test_client.get(
+                    f"{API_PREFIX}/oauth2/callback/entra",
+                    params={"code": "provider_auth_code", "state": "device-state-sync"},
+                    follow_redirects=False,
+                )
+            finally:
+                app.dependency_overrides.clear()
+
+        assert response.status_code == 200
+        group_service.sync_user_group_memberships.assert_awaited_once_with(
+            mock_identity_service.resolve_or_provision.return_value
+        )

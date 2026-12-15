@@ -13,8 +13,9 @@ from fastapi.testclient import TestClient
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 from auth_server.core.config import settings
-from auth_server.deps import get_oauth2_config, get_oauth_state_store, get_signer
+from auth_server.deps import get_group_service, get_oauth2_config, get_oauth_state_store, get_signer
 from auth_server.server import app
+from tests.conftest import make_stub_group_service
 from tests.support.oauth_state_store import test_oauth_state_store
 
 
@@ -60,6 +61,7 @@ class TestStateEncoding:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
@@ -122,6 +124,7 @@ class TestStateEncoding:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
@@ -177,6 +180,7 @@ class TestSessionExpiration:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
@@ -211,6 +215,7 @@ class TestSessionExpiration:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
@@ -243,6 +248,7 @@ class TestMissingParameters:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
@@ -261,6 +267,7 @@ class TestMissingParameters:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
@@ -278,6 +285,7 @@ class TestMissingParameters:
         app.dependency_overrides = {}
 
         app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_group_service] = make_stub_group_service
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
