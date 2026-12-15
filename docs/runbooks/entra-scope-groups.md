@@ -58,13 +58,12 @@ Login still calls `POST /v1.0/me/checkMemberGroups` with the four IDs using the 
 `User.Read` permission. See
 [Microsoft Graph's checkMemberGroups documentation](https://learn.microsoft.com/en-us/graph/api/directoryobject-checkmembergroups?view=graph-rest-1.0).
 
-Token refresh (auth-server, direct-connect, and dashboard) and token-endpoint logins call
-`POST /v1.0/users/{id}/getMemberGroups` using app-only client credentials, which requires the Microsoft
-Graph **application** permissions `GroupMember.Read.All` and `User.ReadBasic.All` with admin consent.
-Without these permissions, every token refresh returns HTTP `503` (`temporarily_unavailable`), so verify
-the permissions on DEMO before rolling out to production. Scope recomputation runs on every refresh
-regardless of `ENTRA_GROUP_SYNC_ENABLED`, which only controls whether MongoDB group memberships are
-written.
+`auth-server` token refresh and token-endpoint logins call `POST /v1.0/users/{id}/getMemberGroups` using
+app-only client credentials, which requires the Microsoft Graph **application** permissions
+`GroupMember.Read.All` and `User.ReadBasic.All` with admin consent. Without these permissions, every
+`auth-server` token refresh returns HTTP `503` (`temporarily_unavailable`), so verify the permissions on
+DEMO before rolling out to production. Scope recomputation runs on every `auth-server` refresh regardless
+of `ENTRA_GROUP_SYNC_ENABLED`, which only controls whether MongoDB group memberships are written.
 
 For revoking user access and offboarding procedures, see [User offboarding](user-offboarding.md).
 
