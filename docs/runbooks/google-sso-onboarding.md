@@ -98,11 +98,11 @@ config file is needed. Before scope mapping, the group's complete email domain m
 `GOOGLE_ALLOWED_HD` (case-insensitive). Groups on other domains, including subdomains, are ignored.
 For example, `jarvis-registry-admin@clientdomain.com` resolves to `jarvis-registry-admin` only when
 `GOOGLE_ALLOWED_HD=clientdomain.com`. With `GOOGLE_ALLOWED_HD` unset, no Google group grants scopes.
+The same rule applies when a workflow resumes using synchronized group memberships.
 
 No additional GCP or Workspace permissions are required for live scope recomputation on token refresh:
 the service account's Groups Reader role (§1.5) already covers the lookup. For revoking user access and
 offboarding procedures, see [User offboarding](user-offboarding.md).
-The same rule applies when a workflow resumes using synchronized group memberships.
 
 **Double-check the name before creating the group.** We hit this ourselves during dogfooding — a test
 group was created as `jarvis-demo` and had to be renamed to `jarvis-registry-user` after the fact once the

@@ -13,6 +13,7 @@ At the `auth-server` token endpoint, every OAuth `refresh_token` exchange re-res
 
 - Removing the user from a role group drops the corresponding scopes on the next `auth-server` refresh (or returns `400 invalid_grant` if no granted scopes remain) and updates MongoDB `ExtendedGroup.memberIds` when group sync is enabled.
 - If the directory reports the user as missing, the next `auth-server` refresh clears the user's MongoDB group memberships (when sync is enabled) and returns `400 invalid_grant`.
+- **Google Workspace deleted accounts:** it is unverified what Cloud Identity returns when the member has been deleted. Depending on the response, the next `auth-server` refresh either returns `400 invalid_grant` or keeps returning `503 temporarily_unavailable` (without minting a token) until the refresh token expires. For a definite cut-off, remove the user from the `jarvis-registry-*` groups before deleting the account, or delete the MongoDB `users` document (below).
 - These `auth-server` refresh-token chains enforce scope removal at their next refresh. Already-issued access tokens remain valid until expiration (`OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS`, default `3600` seconds).
 
 > [!WARNING]
