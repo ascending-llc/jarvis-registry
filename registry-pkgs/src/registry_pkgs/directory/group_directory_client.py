@@ -57,6 +57,8 @@ class GoogleGroupDirectoryClient(IdPGroupDirectoryClient):
         try:
             groups = await self._client.list_transitive_groups_for_member(member_id)
         except httpx2.HTTPStatusError as e:
+            # Unverified against a real deleted Workspace member: Cloud Identity may instead return an
+            # empty list (handled as "no groups") or a 403/400 (surfaced as DirectoryLookupError).
             if e.response is not None and e.response.status_code == 404:
                 raise DirectoryUserNotFoundError(f"Cloud Identity member not found: {member_id}") from e
             raise DirectoryLookupError(f"Cloud Identity lookup failed for {member_id}: {e}") from e
