@@ -13,7 +13,7 @@ from registry_pkgs.core.redirect_uri import build_oauth_error_redirect_url
 from registry_pkgs.core.scopes import get_scope_description
 from registry_pkgs.oauth.schemas import ConsentScopeDisplay, DownstreamConsentContext
 
-from ....auth.dependencies import CurrentUser
+from ....auth.dependencies import CurrentUser, effective_scopes_from_context
 from ....constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
 from ....core.config import settings
 from ....deps import (
@@ -39,6 +39,7 @@ from ....services.server_service import ServerServiceV1
 from ..consent_openapi import CONSENT_WRITE_ERRORS, CONSENT_WRITE_OPENAPI
 from .oauth_router import (
     _DOWNSTREAM_ERROR_FLOW_TYPE,
+    _MISSING_PROXY_OPS_DETAIL,
     _build_downstream_authorize_redirect,
     _client_branding_from_meta,
 )
@@ -203,6 +204,14 @@ async def approve_downstream_consent(
             PendingConsentFlow.DOWNSTREAM,
             consume=True,
         )
+
+        if DownstreamOAuthConstants.PROXY_OPS_SCOPE not in effective_scopes_from_context(user_context):
+            if pending.get("flow_type") == "device" and not await mark_device_denied(pending["device_code"], store):
+                logger.warning("Device authorization expired while recording missing proxy-ops denial")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_MISSING_PROXY_OPS_DETAIL,
+            )
 
         if pending.get("flow_type") == "device":
             try:

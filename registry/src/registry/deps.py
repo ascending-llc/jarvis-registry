@@ -4,7 +4,7 @@ from redis.asyncio import Redis
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
-from registry_pkgs.directory import GroupService
+from registry_pkgs.directory import GroupService, UserAuthorizationResolver
 from registry_pkgs.oauth.oauth_service import MCPOAuthService
 from registry_pkgs.oauth.token_service import TokenService
 from registry_pkgs.oauth.user_service import UserService
@@ -54,6 +54,10 @@ def get_user_service(container: RegistryContainer = Depends(get_container)) -> U
 
 def get_group_service(container: RegistryContainer = Depends(get_container)) -> GroupService:
     return container.group_service
+
+
+def get_authorization_resolver(container: RegistryContainer = Depends(get_container)) -> UserAuthorizationResolver:
+    return container.authorization_resolver
 
 
 def get_acl_service(container: RegistryContainer = Depends(get_container)) -> ACLService:

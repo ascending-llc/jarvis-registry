@@ -22,6 +22,7 @@ from registry.constants import DownstreamOAuthConstants
 from registry.core.config import settings
 from registry.deps import (
     get_a2a_agent_service,
+    get_authorization_resolver,
     get_consent_store,
     get_mcp_service,
     get_oauth_state_store,
@@ -33,6 +34,12 @@ from registry_pkgs.core.consent_store import ConsentStore
 from registry_pkgs.core.downstream_oauth import DEVICE_CODE_GRANT_TYPE, downstream_mcp_code_key
 from registry_pkgs.core.jwt_tokens import verify_managed_agent_token
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    CurrentAuthorization,
+    UserAuthorizationResolver,
+    UserNoLongerAuthorizedError,
+)
 
 REGISTERED_REDIRECT_URIS = ["http://localhost:33418/cb", "https://app.example.com/cb"]
 
@@ -42,12 +49,12 @@ CODE = "upstream-auth-code-xyz"
 VERIFIER = "verifier-0123456789-0123456789-0123456789-0123456789"
 
 
-def _session_user(user_id: str = USER_A) -> dict:
+def _session_user(user_id: str = USER_A, scopes: list[str] | None = None) -> dict:
     return {
         "user_id": user_id,
         "username": "alice",
         "groups": [],
-        "scopes": [],
+        "scopes": [DownstreamOAuthConstants.PROXY_OPS_SCOPE] if scopes is None else scopes,
         "auth_method": "traditional",
         "provider": "local",
         "auth_source": "jwt_session_auth",
@@ -159,6 +166,19 @@ def a2a_agent_service_mock() -> Mock:
 
 
 @pytest.fixture
+def authorization_resolver_mock() -> Mock:
+    resolver = Mock(spec=UserAuthorizationResolver)
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=Mock(),
+            scope_groups=["jarvis-registry-users"],
+            scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE],
+        )
+    )
+    return resolver
+
+
+@pytest.fixture
 def client(
     redis_mock,
     mcp_service_mock,
@@ -167,6 +187,7 @@ def client(
     store_mock,
     consent_store_mock,
     pending_consent_store,
+    authorization_resolver_mock,
 ) -> TestClient:
     app = FastAPI()
     app.include_router(router)
@@ -178,6 +199,7 @@ def client(
     app.dependency_overrides[get_oauth_state_store] = lambda: store_mock
     app.dependency_overrides[get_consent_store] = lambda: consent_store_mock
     app.dependency_overrides[get_pending_consent_store] = lambda: pending_consent_store
+    app.dependency_overrides[get_authorization_resolver] = lambda: authorization_resolver_mock
     # By default the authorize endpoint sees a session for USER_A (matches the URL user_id).
     app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A)
     return TestClient(app)
@@ -1811,3 +1833,240 @@ def test_device_consent_persistence_failure_marks_device_failed(
         store_mock.update_device_code.assert_not_called()
     else:
         assert store_mock.device_codes["device-1"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+def test_token_grants_reject_when_user_lacks_proxy_ops_scope(
+    client: TestClient,
+    redis_mock: Mock,
+    store_mock: Mock,
+    authorization_resolver_mock: Mock,
+    grant_type: str,
+) -> None:
+    authorization_resolver_mock.resolve.return_value = CurrentAuthorization(
+        user=Mock(),
+        scope_groups=["jarvis-registry-read-only"],
+        scopes=["user-read"],
+    )
+
+    response = _exchange_consent_grant(client, redis_mock, store_mock, grant_type=grant_type, presented="1")
+
+    _assert_token_error(
+        response,
+        "invalid_grant",
+        "No MCP proxy permission is currently assigned to this account. Please sign in again.",
+    )
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
+    store_mock.save_refresh_token.assert_not_called()
+    store_mock.rotate_refresh_token.assert_not_called()
+    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
+
+
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+def test_token_grants_reject_when_user_no_longer_authorized(
+    client: TestClient,
+    redis_mock: Mock,
+    store_mock: Mock,
+    authorization_resolver_mock: Mock,
+    grant_type: str,
+) -> None:
+    authorization_resolver_mock.resolve.side_effect = UserNoLongerAuthorizedError("deleted")
+
+    response = _exchange_consent_grant(client, redis_mock, store_mock, grant_type=grant_type, presented="1")
+
+    _assert_token_error(
+        response,
+        "invalid_grant",
+        "No MCP proxy permission is currently assigned to this account. Please sign in again.",
+    )
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
+    store_mock.save_refresh_token.assert_not_called()
+    store_mock.rotate_refresh_token.assert_not_called()
+    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
+
+
+def test_authorization_code_grant_returns_503_when_lookup_unavailable(
+    client: TestClient,
+    redis_mock: Mock,
+    store_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    authorization_resolver_mock.resolve.side_effect = AuthorizationLookupUnavailableError("idp down")
+
+    response = _exchange_consent_grant(client, redis_mock, store_mock, grant_type="authorization_code", presented="1")
+
+    _assert_token_error(
+        response,
+        "temporarily_unavailable",
+        "Identity provider is temporarily unavailable; retry later.",
+        status_code=503,
+    )
+    # The gate runs after getdel, so the code is already consumed on 503 and the client must restart.
+    redis_mock.getdel.assert_awaited_once_with(downstream_mcp_code_key(CODE))
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
+    store_mock.save_refresh_token.assert_not_called()
+
+
+def test_refresh_grant_returns_503_and_preserves_token_for_retry(
+    client: TestClient,
+    store_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    store_mock.get_refresh_token.return_value = {
+        "client_id": "claude",
+        "user_id": USER_A,
+        "server_path": "github",
+        "consent_grant_id": "1",
+    }
+    store_mock.rotate_refresh_token.return_value = store_mock.get_refresh_token.return_value
+    authorization_resolver_mock.resolve.side_effect = [
+        AuthorizationLookupUnavailableError("idp down"),
+        CurrentAuthorization(
+            user=Mock(),
+            scope_groups=["jarvis-registry-users"],
+            scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE],
+        ),
+    ]
+
+    payload = {
+        "grant_type": "refresh_token",
+        "client_id": "claude",
+        "refresh_token": "refresh-1",
+    }
+    first = client.post(f"/mcp/downstream/oauth/token/{USER_A}/github", data=payload)
+    _assert_token_error(
+        first,
+        "temporarily_unavailable",
+        "Identity provider is temporarily unavailable; retry later.",
+        status_code=503,
+    )
+    store_mock.rotate_refresh_token.assert_not_called()
+
+    second = client.post(f"/mcp/downstream/oauth/token/{USER_A}/github", data=payload)
+    assert second.status_code == 200
+    assert "access_token" in second.json()
+    store_mock.rotate_refresh_token.assert_awaited_once()
+
+
+def test_device_grant_returns_503_and_preserves_device_code_for_retry(
+    client: TestClient,
+    store_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    store_mock.device_codes["device-1"] = {**_device_state(status_value="approved"), "consent_grant_id": "1"}
+    authorization_resolver_mock.resolve.side_effect = [
+        AuthorizationLookupUnavailableError("idp down"),
+        CurrentAuthorization(
+            user=Mock(),
+            scope_groups=["jarvis-registry-users"],
+            scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE],
+        ),
+    ]
+
+    payload = {
+        "grant_type": DEVICE_CODE_GRANT_TYPE,
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
+    first = client.post(f"/mcp/downstream/oauth/token/{USER_A}/github", data=payload)
+    _assert_token_error(
+        first,
+        "temporarily_unavailable",
+        "Identity provider is temporarily unavailable; retry later.",
+        status_code=503,
+    )
+    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
+    assert "device-1" in store_mock.device_codes
+
+    second = client.post(f"/mcp/downstream/oauth/token/{USER_A}/github", data=payload)
+    assert second.status_code == 200
+    assert "access_token" in second.json()
+    assert "device-1" not in store_mock.device_codes
+
+
+def test_authorize_rejects_read_only_session_before_upstream_flow(
+    client: TestClient,
+    mcp_service_mock: Mock,
+) -> None:
+    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A, scopes=["user-read"])
+
+    response = client.get(
+        f"/mcp/downstream/oauth/authorize/{USER_A}/github",
+        params={"client_id": "claude", "redirect_uri": "http://localhost:33418/cb", "code_challenge": "abc"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
+
+
+def test_invalid_authorization_code_does_not_call_authorization_resolver(
+    client: TestClient,
+    redis_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    redis_mock.getdel.return_value = None
+
+    response = client.post(
+        f"/mcp/downstream/oauth/token/{USER_A}/github",
+        data={
+            "grant_type": "authorization_code",
+            "code": "forged-code",
+            "client_id": "claude",
+            "code_verifier": VERIFIER,
+            "redirect_uri": "http://localhost:33418/cb",
+        },
+    )
+
+    _assert_token_error(response, "invalid_grant", "invalid or expired code")
+    authorization_resolver_mock.resolve.assert_not_called()
+
+
+def test_read_only_device_consent_approval_causes_poll_access_denied(
+    client: TestClient,
+    store_mock: Mock,
+    pending_consent_store: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A, scopes=["user-read"])
+    pending_consent_store.pending["device-nonce"] = {
+        "flow_type": "device",
+        "user_id": USER_A,
+        "server_path": "github",
+        "client_id": "claude",
+        "device_code": "device-1",
+    }
+    store_mock.device_codes["device-1"] = _device_state()
+
+    approve_response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
+    assert approve_response.status_code == 403
+    assert approve_response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+
+    poll_response = client.post(
+        f"/mcp/downstream/oauth/token/{USER_A}/github",
+        data={
+            "grant_type": DEVICE_CODE_GRANT_TYPE,
+            "client_id": "claude",
+            "device_code": "device-1",
+        },
+    )
+    _assert_token_error(poll_response, "access_denied", "user denied authorization")
+    authorization_resolver_mock.resolve.assert_not_called()
+
+
+def test_read_only_code_consent_approval_rejects_without_granting_consent(
+    client: TestClient,
+    pending_consent_store: Mock,
+    consent_store_mock: Mock,
+    mcp_service_mock: Mock,
+) -> None:
+    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A, scopes=["user-read"])
+    pending_consent_store.pending["code-nonce"] = _downstream_consent(USER_A)
+
+    response = client.post("/mcp/consent/downstream", json={"nonce": "code-nonce"})
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+    consent_store_mock.grant_client_consent.assert_not_called()
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()

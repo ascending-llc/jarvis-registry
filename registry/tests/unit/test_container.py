@@ -8,8 +8,8 @@ from beanie import PydanticObjectId
 from fakeredis import FakeAsyncRedis, FakeRedis, FakeServer
 
 from registry.container import RegistryContainer
-from registry.deps import get_redis_client
-from registry_pkgs.directory import EntraIdGroupDirectoryClient
+from registry.deps import get_authorization_resolver, get_redis_client
+from registry_pkgs.directory import EntraIdGroupDirectoryClient, UserAuthorizationResolver
 from registry_pkgs.models import ExtendedGroupSource
 
 
@@ -240,6 +240,26 @@ def test_entra_slot_absent_when_sync_disabled():
 
     assert ExtendedGroupSource.ENTRA not in clients
     assert ExtendedGroupSource.GOOGLE not in clients
+
+
+@pytest.mark.unit
+def test_authorization_resolver_uses_all_directory_clients_even_when_sync_disabled():
+    settings = _make_settings()
+    settings.entra_group_sync_enabled = False
+    settings.google_group_sync_enabled = False
+    settings.entra_tenant_id = "tenant-id"
+    settings.entra_client_id = "client-id"
+    settings.entra_client_secret = "client-secret"
+    settings.entra_graph_url = "https://graph.microsoft.com"
+    container = _make_container(settings)
+
+    resolver = container.authorization_resolver
+
+    assert isinstance(resolver, UserAuthorizationResolver)
+    assert get_authorization_resolver(container) is resolver
+    assert resolver._clients is container.directory_clients
+    assert isinstance(resolver._clients[ExtendedGroupSource.ENTRA], EntraIdGroupDirectoryClient)
+    assert resolver._group_service is container.group_service
 
 
 @pytest.mark.unit

@@ -19,6 +19,7 @@ from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.directory import (
     GroupService,
     IdPGroupDirectoryClient,
+    UserAuthorizationResolver,
     build_directory_clients,
     close_directory_clients,
     sync_enabled_clients,
@@ -185,6 +186,14 @@ class RegistryContainer:
     @cached_property
     def group_service(self) -> GroupService:
         return GroupService(directory_clients=sync_enabled_clients(self.settings, self.directory_clients))
+
+    @cached_property
+    def authorization_resolver(self) -> UserAuthorizationResolver:
+        return UserAuthorizationResolver(
+            settings=self.settings,
+            clients=self.directory_clients,
+            group_service=self.group_service,
+        )
 
     @cached_property
     def acl_service(self) -> ACLService:

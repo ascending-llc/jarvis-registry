@@ -9,11 +9,12 @@ from fakeredis import FakeAsyncRedis
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
-from registry.constants import UrlElicitationInputKey
+from registry.constants import DownstreamOAuthConstants, UrlElicitationInputKey
 from registry.container import RegistryContainer
 from registry.core.config import settings
 from registry.utils.csrf import compute_csrf_token
-from registry_pkgs.core.jwt_tokens import mint_crud_session_token
+from registry_pkgs.core.jwt_tokens import mint_crud_session_token, mint_managed_agent_token
+from registry_pkgs.directory import CurrentAuthorization
 from tests.integration.test_mcpgw_stateless import (
     CLIENT_ID,
     SERVER_ID,
@@ -55,6 +56,12 @@ def container() -> RegistryContainer:
     container.a2a_client_registry = Mock()
     container.mcp_proxy_client = AsyncMock()
     container.mcpgw_downstream_transport = AsyncMock()
+    container.authorization_resolver = AsyncMock()
+    container.authorization_resolver.resolve.return_value = CurrentAuthorization(
+        user=Mock(),
+        scope_groups=["jarvis-registry-users"],
+        scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE],
+    )
     return container
 
 
@@ -116,11 +123,28 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
         issued = _refresh(client, "initial-refresh")
         assert issued.status_code == 200, issued.text
         refresh_token = issued.json()["refresh_token"]
-        headers = _modern_headers(
+        # Direct-connect tokens carry server_path and are confined to /proxy/server/...; use a
+        # root-AS managed-agent token for the gateway (/proxy/mcpgw/mcp) under the same client.
+        gateway_token = mint_managed_agent_token(
+            settings.jwt_token_config,
+            subject=USER_ID,
+            client_id=CLIENT_ID,
+            requested_scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE],
+            expires_in_seconds=300,
+        )
+        gateway_headers = _modern_headers(
+            {
+                "Authorization": f"Bearer {gateway_token}",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            }
+        )
+        direct_headers = _modern_headers(
             {
                 "Authorization": f"Bearer {issued.json()['access_token']}",
                 "Accept": "application/json, text/event-stream",
                 "Content-Type": "application/json",
+                "MCP-Name": "search",
             }
         )
         gateway_call = _modern_execute_tool(url_elicitation=True)
@@ -130,11 +154,10 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
             "method": "tools/call",
             "params": {"name": "search", "arguments": {}, "_meta": _modern_meta(url_elicitation=True)},
         }
-        direct_headers = {**headers, "MCP-Name": "search"}
         pending = client.post(DIRECT_URL, headers=direct_headers, json=direct_call)
         assert pending.status_code == 200
         stale_nonce = _consent_nonce(pending.json())
-        approve_nonce = _consent_nonce(_modern_post(client, gateway_call, headers))
+        approve_nonce = _consent_nonce(_modern_post(client, gateway_call, gateway_headers))
         approved = client.post(APPROVE_URL, headers=browser, json={"nonce": approve_nonce})
         assert approved.status_code == 200, approved.text
         assert call(container.consent_store.has_server_consent, USER_ID, CLIENT_ID, "/github")
@@ -144,7 +167,7 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
         assert call(container.oauth_client_store.get_client, CLIENT_ID) == registration
         direct = client.post(DIRECT_URL, headers=direct_headers, json=direct_call)
         assert direct.status_code == 200
-        for message in (_modern_post(client, gateway_call, headers), direct.json()):
+        for message in (_modern_post(client, gateway_call, gateway_headers), direct.json()):
             pending_state = call(container.pending_consent_store.peek, _consent_nonce(message))
             assert pending_state is not None
             assert pending_state["client_id"] == CLIENT_ID
