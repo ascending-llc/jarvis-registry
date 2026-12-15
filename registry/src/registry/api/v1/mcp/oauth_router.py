@@ -33,6 +33,11 @@ from registry_pkgs.core.redirect_uri import (
     redirect_uri_matches,
     validate_registration_redirect_uri,
 )
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    UserAuthorizationResolver,
+    UserNoLongerAuthorizedError,
+)
 from registry_pkgs.oauth.errors import OAuthCoordinationError
 from registry_pkgs.oauth.flow_state_manager import FlowStateManager
 from registry_pkgs.oauth.schemas import (
@@ -44,12 +49,13 @@ from registry_pkgs.oauth.schemas import (
 from registry_pkgs.oauth.token_service import TokenService
 from registry_pkgs.oauth.types import ClientBranding
 
-from ....auth.dependencies import CurrentUser
+from ....auth.dependencies import CurrentUser, effective_scopes_from_context
 from ....constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
 from ....core.config import settings
 from ....core.mcp_client import get_oauth_metadata_from_server
 from ....deps import (
     get_acl_service,
+    get_authorization_resolver,
     get_consent_store,
     get_mcp_service,
     get_oauth_state_store,
@@ -710,6 +716,9 @@ def _validate_registered_redirect_uri(
     return None
 
 
+_MISSING_PROXY_OPS_DETAIL = "Your account does not have MCP proxy access (mcp-proxy-ops)."
+
+
 async def _build_downstream_authorize_redirect(
     *,
     user_id: str,
@@ -735,6 +744,12 @@ async def _build_downstream_authorize_redirect(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="user_id does not match the authenticated session",
+        )
+
+    if DownstreamOAuthConstants.PROXY_OPS_SCOPE not in effective_scopes_from_context(user_context):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_MISSING_PROXY_OPS_DETAIL,
         )
 
     _validate_downstream_authorize_params(response_type, code_challenge_method, redirect_uri)
@@ -937,6 +952,35 @@ async def _resolve_downstream_consent_grant(
     return effective_consent_grant_id(presented), None
 
 
+_MISSING_PROXY_OPS_GRANT_DESCRIPTION = (
+    "No MCP proxy permission is currently assigned to this account. Please sign in again."
+)
+
+
+async def _require_current_proxy_ops(
+    resolver: UserAuthorizationResolver,
+    user_id: str,
+) -> JSONResponse | None:
+    """Verify via live IdP lookup that ``user_id`` currently holds ``mcp-proxy-ops``."""
+    try:
+        current = await resolver.resolve(user_id)
+    except UserNoLongerAuthorizedError:
+        logger.warning("[Downstream OAuth] rejecting token grant: user_id=%s no longer authorized", user_id)
+        return _oauth_token_error("invalid_grant", _MISSING_PROXY_OPS_GRANT_DESCRIPTION)
+    except AuthorizationLookupUnavailableError:
+        logger.warning("[Downstream OAuth] IdP lookup unavailable during token grant: user_id=%s", user_id)
+        return _oauth_token_error(
+            "temporarily_unavailable",
+            "Identity provider is temporarily unavailable; retry later.",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    if DownstreamOAuthConstants.PROXY_OPS_SCOPE not in current.scopes:
+        logger.warning("[Downstream OAuth] rejecting token grant: user_id=%s lacks mcp-proxy-ops", user_id)
+        return _oauth_token_error("invalid_grant", _MISSING_PROXY_OPS_GRANT_DESCRIPTION)
+    return None
+
+
 def _mint_downstream_access_token(user_id: str, client_id: str, server_path: str) -> str:
     """Mint a managed-agent access token scoped to one direct-connect ``(user_id, server_path)``."""
     return mint_managed_agent_token(
@@ -970,6 +1014,7 @@ async def _downstream_authorization_code_grant(
     *,
     store: DownstreamOAuthStoreProtocol,
     consent_store: ConsentStore,
+    authorization_resolver: UserAuthorizationResolver,
     redis_client: Redis,
     user_id: str,
     server_path: str,
@@ -1021,6 +1066,13 @@ async def _downstream_authorization_code_grant(
     if consent_error is not None:
         return consent_error
 
+    # Run the live IdP gate after getdel + code validation rather than before getdel, so an
+    # unauthenticated caller cannot trigger IdP lookups for arbitrary user_ids without a valid code.
+    # On 503 the code is already consumed and the client must restart authorization.
+    scope_error = await _require_current_proxy_ops(authorization_resolver, bound_user_id)
+    if scope_error is not None:
+        return scope_error
+
     access_token = _mint_downstream_access_token(bound_user_id, client_id, bound_server_path)
     refresh_token = secrets.token_urlsafe(32)
     await store.save_refresh_token(
@@ -1036,6 +1088,7 @@ async def _downstream_refresh_token_grant(
     *,
     store: DownstreamOAuthStoreProtocol,
     consent_store: ConsentStore,
+    authorization_resolver: UserAuthorizationResolver,
     user_id: str,
     server_path: str,
     client_id: str,
@@ -1069,6 +1122,10 @@ async def _downstream_refresh_token_grant(
     if consent_error is not None:
         return consent_error
 
+    scope_error = await _require_current_proxy_ops(authorization_resolver, user_id)
+    if scope_error is not None:
+        return scope_error
+
     new_refresh_token = secrets.token_urlsafe(32)
     rotated = await store.rotate_refresh_token(
         old_token=refresh_token,
@@ -1087,6 +1144,7 @@ async def _downstream_device_code_grant(
     *,
     store: DownstreamOAuthStoreProtocol,
     consent_store: ConsentStore,
+    authorization_resolver: UserAuthorizationResolver,
     user_id: str,
     server_path: str,
     device_code: str | None,
@@ -1138,6 +1196,10 @@ async def _downstream_device_code_grant(
     if consent_error is not None:
         return consent_error
 
+    scope_error = await _require_current_proxy_ops(authorization_resolver, user_id)
+    if scope_error is not None:
+        return scope_error
+
     access_token = _mint_downstream_access_token(user_id, client_id, server_path)
     refresh_token = secrets.token_urlsafe(32)
 
@@ -1173,6 +1235,7 @@ async def downstream_oauth_token(
     redis_client: Redis = Depends(get_redis_client),
     store: DownstreamOAuthStoreProtocol = Depends(get_oauth_state_store),
     consent_store: ConsentStore = Depends(get_consent_store),
+    authorization_resolver: UserAuthorizationResolver = Depends(get_authorization_resolver),
 ) -> JSONResponse:
     """Per-server downstream OAuth token endpoint (Layer B: registry-as-AS).
 
@@ -1185,6 +1248,7 @@ async def downstream_oauth_token(
             return await _downstream_authorization_code_grant(
                 store=store,
                 consent_store=consent_store,
+                authorization_resolver=authorization_resolver,
                 redis_client=redis_client,
                 user_id=user_id,
                 server_path=server_path,
@@ -1199,6 +1263,7 @@ async def downstream_oauth_token(
             return await _downstream_refresh_token_grant(
                 store=store,
                 consent_store=consent_store,
+                authorization_resolver=authorization_resolver,
                 user_id=user_id,
                 server_path=server_path,
                 client_id=client_id,
@@ -1210,6 +1275,7 @@ async def downstream_oauth_token(
             return await _downstream_device_code_grant(
                 store=store,
                 consent_store=consent_store,
+                authorization_resolver=authorization_resolver,
                 user_id=user_id,
                 server_path=server_path,
                 device_code=device_code,

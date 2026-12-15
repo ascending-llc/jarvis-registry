@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -7,19 +7,27 @@ from fastapi.testclient import TestClient
 
 from registry.api.v1.mcp.consent_routes import router
 from registry.auth.dependencies import get_current_user
+from registry.constants import DownstreamOAuthConstants
 from registry.core.config import settings
-from registry.deps import get_oauth_state_store, get_pending_consent_store
+from registry.deps import (
+    get_consent_store,
+    get_mcp_service,
+    get_oauth_state_store,
+    get_pending_consent_store,
+    get_server_service,
+)
+from registry_pkgs.core.consent_store import ConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 
 USER_ID = "507f1f77bcf86cd799439011"
 
 
-def _session_user() -> dict:
+def _session_user(scopes: list[str] | None = None) -> dict:
     return {
         "user_id": USER_ID,
         "username": "alice",
         "groups": [],
-        "scopes": [],
+        "scopes": [DownstreamOAuthConstants.PROXY_OPS_SCOPE] if scopes is None else scopes,
         "auth_method": "traditional",
         "provider": "local",
         "auth_source": "jwt_session_auth",
@@ -27,21 +35,37 @@ def _session_user() -> dict:
     }
 
 
-def _build_client(pending_consent_store: Mock, client_metadata: dict | None = None) -> TestClient:
-    store_mock = Mock(spec=DownstreamOAuthStoreProtocol)
-    store_mock.get_client.return_value = client_metadata or {
-        "client_id": "ext-client",
-        "client_name": "External App",
-        "client_uri": "https://client.example.com",
-        "registered_at": 1_700_000_000,
-        "ip_address": "127.0.0.1",
-    }
+def _build_client(
+    pending_consent_store: Mock,
+    client_metadata: dict | None = None,
+    *,
+    scopes: list[str] | None = None,
+    store_mock: Mock | None = None,
+    mcp_service_mock: Mock | None = None,
+    server_service_mock: Mock | None = None,
+    consent_store_mock: Mock | None = None,
+) -> TestClient:
+    if store_mock is None:
+        store_mock = Mock(spec=DownstreamOAuthStoreProtocol)
+        store_mock.get_client.return_value = client_metadata or {
+            "client_id": "ext-client",
+            "client_name": "External App",
+            "client_uri": "https://client.example.com",
+            "registered_at": 1_700_000_000,
+            "ip_address": "127.0.0.1",
+        }
 
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_oauth_state_store] = lambda: store_mock
     app.dependency_overrides[get_pending_consent_store] = lambda: pending_consent_store
-    app.dependency_overrides[get_current_user] = _session_user
+    app.dependency_overrides[get_current_user] = lambda: _session_user(scopes=scopes)
+    if mcp_service_mock is not None:
+        app.dependency_overrides[get_mcp_service] = lambda: mcp_service_mock
+    if server_service_mock is not None:
+        app.dependency_overrides[get_server_service] = lambda: server_service_mock
+    if consent_store_mock is not None:
+        app.dependency_overrides[get_consent_store] = lambda: consent_store_mock
     return TestClient(app)
 
 
@@ -179,3 +203,56 @@ def test_regular_and_error_consent_routes_reject_other_payload_type_without_cons
     assert error_response.status_code == 404
     assert pending_consent_store.pending.get("error-nonce") is not None
     assert pending_consent_store.pending.get("regular-nonce") is not None
+
+
+def test_device_consent_approval_rejects_read_only_session_and_marks_denied(
+    pending_consent_store: Mock,
+) -> None:
+    device_codes = {
+        "dev-code-1": {
+            "user_id": USER_ID,
+            "server_path": "github",
+            "client_id": "ext-client",
+            "status": "pending",
+        }
+    }
+    store_mock = Mock(spec=DownstreamOAuthStoreProtocol)
+    store_mock.get_device_code = AsyncMock(side_effect=lambda code: device_codes.get(code))
+
+    async def _update_device_code(code: str, data: dict) -> bool:
+        if code not in device_codes:
+            return False
+        device_codes[code] = dict(data)
+        return True
+
+    store_mock.update_device_code = AsyncMock(side_effect=_update_device_code)
+    mcp_service_mock = Mock()
+    mcp_service_mock.oauth_service.initiate_oauth_flow = AsyncMock()
+    server_service_mock = Mock()
+    consent_store_mock = Mock(spec=ConsentStore)
+    consent_store_mock.grant_client_consent = AsyncMock()
+
+    pending_consent_store.pending["nonce-device"] = {
+        "flow_type": "device",
+        "user_id": USER_ID,
+        "client_id": "ext-client",
+        "server_path": "github",
+        "device_code": "dev-code-1",
+    }
+
+    client = _build_client(
+        pending_consent_store,
+        scopes=["user-read"],
+        store_mock=store_mock,
+        mcp_service_mock=mcp_service_mock,
+        server_service_mock=server_service_mock,
+        consent_store_mock=consent_store_mock,
+    )
+
+    response = client.post("/mcp/consent/downstream", json={"nonce": "nonce-device"})
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+    assert device_codes["dev-code-1"]["status"] == "denied"
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
+    consent_store_mock.grant_client_consent.assert_not_called()
