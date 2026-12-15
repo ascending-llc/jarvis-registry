@@ -5,10 +5,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from beanie import PydanticObjectId
 
-from registry.services.group_directory_client import IdPGroupDirectoryClient
-from registry.services.group_service import GroupService
-from registry_pkgs.models import ExtendedGroupSource
-from registry_pkgs.models._generated.user import User
+from registry_pkgs.directory import (
+    DirectoryGroup,
+    DirectoryLookupError,
+    DirectoryUserNotFoundError,
+    GroupService,
+    IdPGroupDirectoryClient,
+)
+from registry_pkgs.models import ExtendedGroupSource, User
+
+pytestmark = pytest.mark.asyncio
 
 
 def _make_user(oid: str | None = "user-oid-1", provider: str = "openid", email: str = "user@example.com") -> MagicMock:
@@ -31,12 +37,12 @@ def _make_group(source: ExtendedGroupSource = ExtendedGroupSource.ENTRA, id_on_s
 
 
 def _make_client(
-    group_ids: list | None = None,
+    groups: list[DirectoryGroup] | None = None,
     members: list | None = None,
     details: list | None = None,
 ) -> MagicMock:
     client = MagicMock(spec=IdPGroupDirectoryClient)
-    client.get_user_group_ids = AsyncMock(return_value=group_ids or [])
+    client.get_user_groups = AsyncMock(return_value=groups or [])
     client.get_group_members = AsyncMock(return_value=members or [])
     client.get_group_details_batch = AsyncMock(return_value=details or [])
     return client
@@ -66,11 +72,11 @@ def _google_client(service: GroupService) -> MagicMock:
 
 
 async def test_sync_skips_when_source_disabled():
-    entra = _make_client(group_ids=["g1"])
+    entra = _make_client(groups=[DirectoryGroup(id="g1")])
     service = _make_service(entra_client=entra, entra_enabled=False)
     user = _make_user()
     await service.sync_user_group_memberships(user)
-    entra.get_user_group_ids.assert_not_called()
+    entra.get_user_groups.assert_not_called()
 
 
 async def test_sync_skips_when_idOnTheSource_is_none():
@@ -78,7 +84,7 @@ async def test_sync_skips_when_idOnTheSource_is_none():
     user = _make_user()
     user.idOnTheSource = None
     await service.sync_user_group_memberships(user)
-    _entra_client(service).get_user_group_ids.assert_not_called()
+    _entra_client(service).get_user_groups.assert_not_called()
 
 
 async def test_sync_skips_when_idOnTheSource_is_empty_string():
@@ -86,22 +92,91 @@ async def test_sync_skips_when_idOnTheSource_is_empty_string():
     user = _make_user()
     user.idOnTheSource = ""
     await service.sync_user_group_memberships(user)
-    _entra_client(service).get_user_group_ids.assert_not_called()
+    _entra_client(service).get_user_groups.assert_not_called()
 
 
-async def test_sync_skips_db_write_when_directory_returns_empty_list():
-    """Empty list from the directory must not touch DB (protects against transient failures)."""
-    service = _make_service(entra_client=_make_client(group_ids=[]))
-    user = _make_user()
+async def test_sync_empty_list_clears_all_memberships_for_source():
+    """Empty list from a successful lookup must pull the member from every group of that source."""
+    service = _make_service(entra_client=_make_client(groups=[]))
+    user = _make_user(oid="oid-user")
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    find_mock = MagicMock()
+    find_mock.update_many = AsyncMock()
+
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
+        mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
+
+    mock_group_cls.find.assert_called_once_with(
+        {
+            "source": ExtendedGroupSource.ENTRA,
+            "memberIds": "oid-user",
+            "idOnTheSource": {"$nin": []},
+        }
+    )
+    find_mock.update_many.assert_awaited_once_with({"$pullAll": {"memberIds": ["oid-user"]}})
+
+
+async def test_sync_memberships_empty_list_clears_memberships():
+    service = _make_service()
+    user = _make_user(oid="oid-user")
+
+    find_mock = MagicMock()
+    find_mock.update_many = AsyncMock()
+
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
+        mock_group_cls.find.return_value = find_mock
+        await service.sync_memberships(user, ExtendedGroupSource.ENTRA, [])
+
+    mock_group_cls.find.assert_called_once_with(
+        {
+            "source": ExtendedGroupSource.ENTRA,
+            "memberIds": "oid-user",
+            "idOnTheSource": {"$nin": []},
+        }
+    )
+    find_mock.update_many.assert_awaited_once_with({"$pullAll": {"memberIds": ["oid-user"]}})
+
+
+async def test_sync_user_not_found_clears_memberships_and_reraises():
+    entra = _make_client()
+    entra.get_user_groups = AsyncMock(side_effect=DirectoryUserNotFoundError("gone"))
+    service = _make_service(entra_client=entra)
+    user = _make_user(oid="oid-gone")
+
+    find_mock = MagicMock()
+    find_mock.update_many = AsyncMock()
+
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
+        mock_group_cls.find.return_value = find_mock
+        with pytest.raises(DirectoryUserNotFoundError):
+            await service.sync_user_group_memberships(user)
+
+    mock_group_cls.find.assert_called_once_with(
+        {
+            "source": ExtendedGroupSource.ENTRA,
+            "memberIds": "oid-gone",
+            "idOnTheSource": {"$nin": []},
+        }
+    )
+    find_mock.update_many.assert_awaited_once_with({"$pullAll": {"memberIds": ["oid-gone"]}})
+
+
+async def test_sync_lookup_error_writes_nothing_and_propagates():
+    entra = _make_client()
+    entra.get_user_groups = AsyncMock(side_effect=DirectoryLookupError("transient"))
+    service = _make_service(entra_client=entra)
+    user = _make_user(oid="oid-user")
+
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
+        with pytest.raises(DirectoryLookupError):
+            await service.sync_user_group_memberships(user)
         mock_group_cls.find.assert_not_called()
 
 
 async def test_sync_adds_user_to_existing_entra_group():
     """User is bulk-added to groups that already exist in DB."""
-    service = _make_service(entra_client=_make_client(group_ids=["g1"]))
+    service = _make_service(entra_client=_make_client(groups=[DirectoryGroup(id="g1")]))
     user = _make_user(oid="oid-user")
 
     existing_group = MagicMock()
@@ -111,7 +186,7 @@ async def test_sync_adds_user_to_existing_entra_group():
     find_mock.update_many = AsyncMock()
     find_mock.to_list = AsyncMock(return_value=[existing_group])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
 
@@ -120,22 +195,29 @@ async def test_sync_adds_user_to_existing_entra_group():
 
 async def test_sync_google_user_uses_google_client_not_entra():
     """A provider='google' user must sync against the Google directory client only, keyed by email."""
-    entra = _make_client(group_ids=["entra-g"])
-    google = _make_client(group_ids=[])  # empty -> no DB writes, short-circuits after fetch
+    entra = _make_client(groups=[DirectoryGroup(id="entra-g")])
+    google = _make_client(groups=[])
     service = _make_service(entra_client=entra, google_client=google)
     user = _make_user(provider="google", email="ada@example.com")
 
-    await service.sync_user_group_memberships(user)
+    find_mock = MagicMock()
+    find_mock.update_many = AsyncMock()
 
-    google.get_user_group_ids.assert_called_once_with("ada@example.com")
-    entra.get_user_group_ids.assert_not_called()
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
+        mock_group_cls.find.return_value = find_mock
+        await service.sync_user_group_memberships(user)
+
+    google.get_user_groups.assert_called_once_with("ada@example.com")
+    entra.get_user_groups.assert_not_called()
 
 
 async def test_sync_google_user_without_idOnTheSource_syncs_by_email():
     """A Chat-created Google user has no idOnTheSource; sync still runs, keyed by email."""
-    # groups/1 already exists in the DB; groups/2 is new, so all three update steps run.
     google = _make_client(
-        group_ids=["groups/1", "groups/2"],
+        groups=[
+            DirectoryGroup(id="groups/1", email="g1@example.com"),
+            DirectoryGroup(id="groups/2", email="g2@example.com"),
+        ],
         details=[{"id": "groups/2", "name": "G2", "email": "g2@example.com", "description": None}],
     )
     service = _make_service(google_client=google)
@@ -148,16 +230,16 @@ async def test_sync_google_user_without_idOnTheSource_syncs_by_email():
     find_mock.update_many = AsyncMock()
     find_mock.to_list = AsyncMock(return_value=[existing_group])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
 
-    google.get_user_group_ids.assert_called_once_with("ada@example.com")
+    google.get_user_groups.assert_called_once_with("ada@example.com")
     membership_updates = [c.args[0] for c in find_mock.update_many.call_args_list if "$setOnInsert" not in c.args[0]]
     assert membership_updates == [
-        {"$addToSet": {"memberIds": "ada@example.com"}},  # known groups
-        {"$addToSet": {"memberIds": "ada@example.com"}},  # newly upserted groups
-        {"$pullAll": {"memberIds": ["ada@example.com"]}},  # stale groups
+        {"$addToSet": {"memberIds": "ada@example.com"}},
+        {"$addToSet": {"memberIds": "ada@example.com"}},
+        {"$pullAll": {"memberIds": ["ada@example.com"]}},
     ]
     filters = [c.args[0] for c in mock_group_cls.find.call_args_list]
     assert filters[0]["memberIds"] == {"$ne": "ada@example.com"}
@@ -167,7 +249,7 @@ async def test_sync_google_user_without_idOnTheSource_syncs_by_email():
 async def test_sync_google_upserts_with_google_source():
     """New Google groups are upserted with source=GOOGLE."""
     google = _make_client(
-        group_ids=["groups/1"],
+        groups=[DirectoryGroup(id="groups/1", email="g@corp.com")],
         details=[{"id": "groups/1", "name": "G", "email": "g@corp.com", "description": "d"}],
     )
     service = _make_service(google_client=google)
@@ -175,14 +257,13 @@ async def test_sync_google_upserts_with_google_source():
 
     find_mock = MagicMock()
     find_mock.update_many = AsyncMock()
-    find_mock.to_list = AsyncMock(return_value=[])  # nothing in DB
+    find_mock.to_list = AsyncMock(return_value=[])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
 
     google.get_group_details_batch.assert_called_once_with(["groups/1"])
-    # every find() query must be scoped to the GOOGLE source
     assert all(ExtendedGroupSource.GOOGLE in str(c) for c in mock_group_cls.find.call_args_list)
 
 
@@ -190,7 +271,7 @@ async def test_sync_fetches_details_for_missing_groups():
     """Groups not in DB trigger a get_group_details_batch call."""
     service = _make_service(
         entra_client=_make_client(
-            group_ids=["g-new"],
+            groups=[DirectoryGroup(id="g-new")],
             details=[{"id": "g-new", "name": "New Group", "email": "ng@example.com", "description": "desc"}],
         )
     )
@@ -200,7 +281,7 @@ async def test_sync_fetches_details_for_missing_groups():
     find_mock.update_many = AsyncMock()
     find_mock.to_list = AsyncMock(return_value=[])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
 
@@ -211,7 +292,7 @@ async def test_sync_partial_batch_logs_warning_and_skips_unresolved():
     """Partial batch result: resolved groups get $addToSet; unresolved ones are skipped with a warning."""
     service = _make_service(
         entra_client=_make_client(
-            group_ids=["g-new-1", "g-new-2"],
+            groups=[DirectoryGroup(id="g-new-1"), DirectoryGroup(id="g-new-2")],
             details=[{"id": "g-new-1", "name": "G1", "email": None, "description": None}],
         )
     )
@@ -221,9 +302,9 @@ async def test_sync_partial_batch_logs_warning_and_skips_unresolved():
     find_mock.update_many = AsyncMock()
     find_mock.to_list = AsyncMock(return_value=[])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
-        with patch("registry.services.group_service.logger") as mock_logger:
+        with patch("registry_pkgs.directory.group_service.logger") as mock_logger:
             await service.sync_user_group_memberships(user)
             mock_logger.warning.assert_called_once()
             warning_msg = mock_logger.warning.call_args[0][0]
@@ -237,7 +318,7 @@ async def test_sync_partial_batch_logs_warning_and_skips_unresolved():
 
 async def test_sync_does_not_call_details_when_all_groups_exist():
     """No details call needed when all directory groups already exist in DB."""
-    service = _make_service(entra_client=_make_client(group_ids=["g1"]))
+    service = _make_service(entra_client=_make_client(groups=[DirectoryGroup(id="g1")]))
     user = _make_user()
 
     existing_group = MagicMock()
@@ -247,7 +328,7 @@ async def test_sync_does_not_call_details_when_all_groups_exist():
     find_mock.update_many = AsyncMock()
     find_mock.to_list = AsyncMock(return_value=[existing_group])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
 
@@ -255,8 +336,8 @@ async def test_sync_does_not_call_details_when_all_groups_exist():
 
 
 async def test_sync_removes_user_from_stale_groups():
-    """stale removal: user must be $pullAll'd from groups no longer in the directory response."""
-    service = _make_service(entra_client=_make_client(group_ids=["g1"]))
+    """Stale removal: user must be $pullAll'd from groups no longer in the directory response."""
+    service = _make_service(entra_client=_make_client(groups=[DirectoryGroup(id="g1")]))
     user = _make_user(oid="oid-user")
 
     existing_group = MagicMock()
@@ -266,7 +347,7 @@ async def test_sync_removes_user_from_stale_groups():
     find_mock.update_many = AsyncMock()
     find_mock.to_list = AsyncMock(return_value=[existing_group])
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.find.return_value = find_mock
         await service.sync_user_group_memberships(user)
 
@@ -281,7 +362,7 @@ async def test_sync_removes_user_from_stale_groups():
 
 async def test_ensure_skips_when_group_not_found():
     service = _make_service()
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=None)
         await service.ensure_group_principal_exists(str(PydanticObjectId()))
     _entra_client(service).get_group_members.assert_not_called()
@@ -290,7 +371,7 @@ async def test_ensure_skips_when_group_not_found():
 async def test_ensure_skips_for_local_source_group():
     service = _make_service()
     local_group = _make_group(source=ExtendedGroupSource.LOCAL)
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=local_group)
         await service.ensure_group_principal_exists(str(local_group.id))
     _entra_client(service).get_group_members.assert_not_called()
@@ -301,7 +382,7 @@ async def test_ensure_skips_when_source_disabled():
     entra = _make_client(members=["u1"])
     service = _make_service(entra_client=entra, entra_enabled=False)
     group = _make_group(source=ExtendedGroupSource.ENTRA)
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=group)
         await service.ensure_group_principal_exists(str(group.id))
     entra.get_group_members.assert_not_called()
@@ -311,7 +392,7 @@ async def test_ensure_skips_when_idOnTheSource_is_none():
     service = _make_service()
     group = _make_group(source=ExtendedGroupSource.ENTRA)
     group.idOnTheSource = None
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=group)
         await service.ensure_group_principal_exists(str(group.id))
     _entra_client(service).get_group_members.assert_not_called()
@@ -322,7 +403,7 @@ async def test_ensure_replaces_member_ids_with_full_snapshot_entra():
     service = _make_service(entra_client=entra)
     group = _make_group(source=ExtendedGroupSource.ENTRA, id_on_source="g-entra")
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=group)
         await service.ensure_group_principal_exists(str(group.id))
 
@@ -334,7 +415,7 @@ async def test_ensure_replaces_member_ids_with_full_snapshot_google():
     service = _make_service(google_client=google)
     group = _make_group(source=ExtendedGroupSource.GOOGLE, id_on_source="groups/42")
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=group)
         await service.ensure_group_principal_exists(str(group.id))
 
@@ -348,9 +429,9 @@ async def test_ensure_propagates_directory_client_error():
     service = _make_service(entra_client=entra)
     group = _make_group(source=ExtendedGroupSource.ENTRA, id_on_source="g-entra")
 
-    with patch("registry.services.group_service.ExtendedGroup") as mock_group_cls:
+    with patch("registry_pkgs.directory.group_service.ExtendedGroup") as mock_group_cls:
         mock_group_cls.get = AsyncMock(return_value=group)
-        with patch("registry.services.group_service.logger") as mock_logger:
+        with patch("registry_pkgs.directory.group_service.logger") as mock_logger:
             with pytest.raises(ValueError, match="graph error"):
                 await service.ensure_group_principal_exists(str(group.id))
             mock_logger.error.assert_called_once()

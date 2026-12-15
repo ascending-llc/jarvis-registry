@@ -9,7 +9,7 @@ from fakeredis import FakeAsyncRedis, FakeRedis, FakeServer
 
 from registry.container import RegistryContainer
 from registry.deps import get_redis_client
-from registry.services.group_directory_client import EntraIdGroupDirectoryClient
+from registry_pkgs.directory import EntraIdGroupDirectoryClient
 from registry_pkgs.models import ExtendedGroupSource
 
 
@@ -226,16 +226,20 @@ def test_entra_slot_is_real_client_even_when_auth_provider_is_google():
 
 
 @pytest.mark.unit
-def test_entra_slot_absent_and_client_never_built_when_sync_disabled():
+def test_entra_slot_absent_when_sync_disabled():
     settings = _make_settings()
     settings.entra_group_sync_enabled = False
     settings.google_group_sync_enabled = False
+    settings.entra_tenant_id = "tenant-id"
+    settings.entra_client_id = "client-id"
+    settings.entra_client_secret = "client-secret"
+    settings.entra_graph_url = "https://graph.microsoft.com"
     container = _make_container(settings)
 
     clients = container.group_service._clients
 
     assert ExtendedGroupSource.ENTRA not in clients
-    assert "group_directory_client" not in container.__dict__
+    assert ExtendedGroupSource.GOOGLE not in clients
 
 
 @pytest.mark.unit

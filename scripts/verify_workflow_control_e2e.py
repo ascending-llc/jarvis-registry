@@ -180,12 +180,12 @@ async def _cleanup_executor_servers() -> None:
 
 from registry.services.access_control_service import ACLService, load_role_cache
 from registry.services.background_task_tracker import BackgroundTaskTracker
-from registry.services.group_service import GroupService
 from registry.services.workflow_control_service import WorkflowControlService
 from registry.services.workflow_run_launcher import WorkflowRunLauncher
 from registry.services.workflow_service import WorkflowService
 from registry_pkgs.core.config import MongoConfig
 from registry_pkgs.database.mongodb import MongoDB
+from registry_pkgs.directory import GroupService
 from registry_pkgs.models import ExtendedMCPServer, PrincipalType
 from registry_pkgs.models.enums import (
     OnRejectPolicy,

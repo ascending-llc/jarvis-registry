@@ -16,6 +16,13 @@ from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.egress import guarded_a2a_client, guarded_httpx2_client, guarded_httpx2_transport
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStateStore, OAuthClientStore, OAuthStateStore
 from registry_pkgs.database.mongodb import MongoDB
+from registry_pkgs.directory import (
+    GroupService,
+    IdPGroupDirectoryClient,
+    build_directory_clients,
+    close_directory_clients,
+    sync_enabled_clients,
+)
 from registry_pkgs.federation.azure_foundry_client_cache import AzureFoundryClientCache
 from registry_pkgs.google.cloud_identity_client import CloudIdentityGroupsClient
 from registry_pkgs.models import ExtendedGroupSource
@@ -52,12 +59,6 @@ from .services.federation.a2a_client_registry import A2AClientRegistry
 from .services.federation_crud_service import FederationCrudService
 from .services.federation_job_service import FederationJobService
 from .services.federation_sync_service import FederationSyncService
-from .services.group_directory_client import (
-    EntraIdGroupDirectoryClient,
-    GoogleGroupDirectoryClient,
-    IdPGroupDirectoryClient,
-)
-from .services.group_service import GroupService
 from .services.lease_reaper import LeaseReaper
 from .services.model_gateway_selection_service import ModelGatewaySelectionService
 from .services.model_source_crud_service import ModelSourceCrudService
@@ -172,33 +173,18 @@ class RegistryContainer:
         return UserService()
 
     @cached_property
-    def group_directory_client(self) -> EntraIdGroupDirectoryClient:
-        """Supplies the ENTRA slot of GroupService; built only when entra_group_sync_enabled is on."""
-        return EntraIdGroupDirectoryClient(
-            tenant_id=self.settings.entra_tenant_id or "",
-            client_id=self.settings.entra_client_id or "",
-            client_secret=self.settings.entra_client_secret or "",
-            graph_url=self.settings.entra_graph_url,
-        )
-
-    @cached_property
     def cloud_identity_client(self) -> CloudIdentityGroupsClient:
         return CloudIdentityGroupsClient(
             self.settings.google_service_account_key_json, customer_id=self.settings.google_customer_id
         )
 
     @cached_property
-    def google_group_directory_client(self) -> GoogleGroupDirectoryClient:
-        return GoogleGroupDirectoryClient(self.cloud_identity_client)
+    def directory_clients(self) -> dict[ExtendedGroupSource, IdPGroupDirectoryClient]:
+        return build_directory_clients(self.settings, self.cloud_identity_client)
 
     @cached_property
     def group_service(self) -> GroupService:
-        clients: dict[ExtendedGroupSource, IdPGroupDirectoryClient] = {}
-        if self.settings.entra_group_sync_enabled:
-            clients[ExtendedGroupSource.ENTRA] = self.group_directory_client
-        if self.settings.google_group_sync_enabled:
-            clients[ExtendedGroupSource.GOOGLE] = self.google_group_directory_client
-        return GroupService(directory_clients=clients)
+        return GroupService(directory_clients=sync_enabled_clients(self.settings, self.directory_clients))
 
     @cached_property
     def acl_service(self) -> ACLService:
@@ -700,4 +686,5 @@ class RegistryContainer:
         await self.a2a_httpx_client.aclose()
         await self.a2a_client_registry.close()
         self.azure_model_credential.close()
+        await close_directory_clients(self.directory_clients)
         await self.cloud_identity_client.aclose()

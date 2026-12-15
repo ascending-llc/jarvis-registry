@@ -7,7 +7,7 @@ from fastapi import HTTPException
 
 from registry.schemas.acl_schema import ResourcePermissions
 from registry.services.access_control_service import ACLService
-from registry.services.group_service import GroupService
+from registry_pkgs.directory import GroupService
 from registry_pkgs.models import PrincipalType, ResourceType
 from registry_pkgs.models.enums import PermissionBits, RoleBits
 from registry_pkgs.oauth.user_service import UserService
@@ -933,7 +933,7 @@ class TestACLService:
         assert len(result["principals"]) == 3
 
     @pytest.mark.asyncio
-    @patch("registry.services.group_service.ExtendedGroup")
+    @patch("registry_pkgs.directory.group_service.ExtendedGroup")
     async def test_search_groups_applies_limit(self, mock_group):
         mock_group.find.return_value.limit.return_value.to_list = AsyncMock(return_value=[])
 

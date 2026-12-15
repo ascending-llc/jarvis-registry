@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi import status as http_status
 
 from registry_pkgs.database.mongodb import MongoDB
+from registry_pkgs.directory import GroupService
 from registry_pkgs.models import PrincipalType
 from registry_pkgs.models.enums import PermissionBits
 
@@ -25,7 +26,6 @@ from ...schemas.acl_schema import (
     UpdateResourcePermissionsResponse,
 )
 from ...services.access_control_service import ACLService
-from ...services.group_service import GroupService
 from ...utils.utils import validate_resource_type
 
 logger = logging.getLogger(__name__)
