@@ -431,16 +431,28 @@ def test_direct_connect_token_rejected_on_gateway(client, caplog):
     assert token not in warnings[0]
 
 
-def test_direct_connect_token_rejected_on_a2a_proxy(client):
-    token = _managed_agent_token(user_id=USER_A, server_path="github", token_scope="a2a-proxy-ops")
-    resp = client.get("/proxy/a2a/test-agent", headers={"Authorization": f"Bearer {token}"})
+def test_direct_connect_token_rejected_on_a2a_proxy(client, caplog):
+    token = _managed_agent_token(
+        client_id="a2a-client-abc", user_id=USER_A, server_path="github", token_scope="a2a-proxy-ops"
+    )
+    assert verify_managed_agent_token(settings.jwt_token_config, token)["scope"] == "a2a-proxy-ops"
+    with caplog.at_level(logging.WARNING, logger="registry.middleware.auth"):
+        resp = client.get("/proxy/a2a/test-agent", headers={"Authorization": f"Bearer {token}"})
+
     assert resp.status_code == 401
+    assert any("Rejecting direct-connect token" in r.message for r in caplog.records)
 
 
-def test_direct_connect_token_rejected_on_dual_auth_skill_read(client):
-    token = _managed_agent_token(user_id=USER_A, server_path="github", token_scope="skills-read")
-    resp = client.get("/api/v1/skills", headers={"Authorization": f"Bearer {token}"})
+def test_direct_connect_token_rejected_on_dual_auth_skill_read(client, caplog):
+    token = _managed_agent_token(
+        client_id="jarvis-registry-cli", user_id=USER_A, server_path="github", token_scope="skills-read"
+    )
+    assert verify_managed_agent_token(settings.jwt_token_config, token)["scope"] == "skills-read"
+    with caplog.at_level(logging.WARNING, logger="registry.middleware.auth"):
+        resp = client.get("/api/v1/skills", headers={"Authorization": f"Bearer {token}"})
+
     assert resp.status_code == 401
+    assert any("Rejecting direct-connect token" in r.message for r in caplog.records)
 
 
 def test_root_as_token_without_server_path_accepted_on_gateway(client):
