@@ -19,8 +19,7 @@ from registry_pkgs.oauth.user_service import UserService
 
 from ..constants import MAX_RETURN_PATH_LENGTH
 from ..core.config import settings
-from ..deps import check_if_https, get_group_service, get_user_service
-from ..services.group_service import GroupService
+from ..deps import check_if_https, get_user_service
 from ..utils.crypto_utils import (
     ABSOLUTE_SESSION_EXPIRES_SECONDS,
     REFRESH_TOKEN_EXPIRES_SECONDS,
@@ -239,7 +238,6 @@ async def oauth2_callback(
     registry_oauth2_code_verifier: str | None = Cookie(None, alias=settings.oauth2_code_verifier_cookie_name),
     registry_oauth2_state_nonce: str | None = Cookie(None, alias=settings.oauth2_state_nonce_cookie_name),
     user_service: UserService = Depends(get_user_service),
-    group_service: GroupService = Depends(get_group_service),
     is_https: bool = Depends(check_if_https),
 ):
     """Handle OAuth2 callback from auth server
@@ -349,15 +347,6 @@ async def oauth2_callback(
             return _oauth2_login_error_response(
                 "User+not+found+in+registry",
                 clear_oauth2_login_cookies=True,
-            )
-
-        try:
-            await group_service.sync_user_group_memberships(user_obj)
-        except Exception:
-            logger.warning(
-                "Group sync failed for user %s; login will proceed.",
-                user_obj.id,
-                exc_info=True,
             )
 
         # Merge OAuth claims with user object data

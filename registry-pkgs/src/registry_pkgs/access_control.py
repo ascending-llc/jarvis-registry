@@ -4,7 +4,12 @@ from typing import Any
 
 from beanie import PydanticObjectId
 
-from registry_pkgs.models import ExtendedGroup, PrincipalType, User
+from registry_pkgs.models import ExtendedGroup, ExtendedGroupSource, PrincipalType, User
+
+
+def group_source_for_user(user: User) -> ExtendedGroupSource:
+    """Return the IdP group directory source for ``user``."""
+    return ExtendedGroupSource.GOOGLE if user.provider == "google" else ExtendedGroupSource.ENTRA
 
 
 def group_member_id_for_user(user: User) -> str | None:

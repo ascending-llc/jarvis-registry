@@ -11,11 +11,23 @@ TEST_SCOPE_GROUP_OBJECT_IDS: dict[str, str] = {
     for index, field in enumerate(SCOPE_GROUP_OBJECT_ID_FIELDS.values(), start=1)
 }
 
+TEST_ENTRA_SYNC_CREDENTIALS: dict[str, str] = {
+    "ENTRA_TENANT_ID": "test-tenant-id",
+    "ENTRA_CLIENT_ID": "test-client-id",
+    "ENTRA_CLIENT_SECRET": "test-client-secret",
+}
+
 
 def setup_test_scope_group_ids() -> None:
     """Configure distinct, deterministic Entra group bindings before importing application settings."""
     for field, object_id in TEST_SCOPE_GROUP_OBJECT_IDS.items():
         os.environ[field.upper()] = object_id
+
+
+def setup_test_entra_sync_credentials() -> None:
+    """Configure deterministic Entra app-only credentials before importing application settings."""
+    for name, value in TEST_ENTRA_SYNC_CREDENTIALS.items():
+        os.environ[name] = value
 
 
 def disable_dotenv_loading() -> None:
@@ -77,6 +89,7 @@ def setup_registry_test_env() -> rsa.RSAPrivateKey:
     """
     disable_dotenv_loading()
     setup_test_scope_group_ids()
+    setup_test_entra_sync_credentials()
     os.environ["TOOL_DISCOVERY_MODE"] = "external"
     os.environ["CREDS_KEY"] = os.urandom(32).hex()
     os.environ["SECRET_KEY"] = os.urandom(32).hex()

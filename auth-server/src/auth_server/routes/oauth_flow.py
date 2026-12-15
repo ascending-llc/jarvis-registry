@@ -44,6 +44,7 @@ from registry_pkgs.core.redirect_uri import (
     redirect_uri_matches,
 )
 from registry_pkgs.core.scopes import get_scope_description, map_groups_to_scopes
+from registry_pkgs.directory import GroupService
 from registry_pkgs.oauth.identity import (
     IdentityConflictError,
     IdentityService,
@@ -58,6 +59,7 @@ from ..deps import (
     get_auth_provider,
     get_client_registration_service,
     get_consent_store,
+    get_group_service,
     get_identity_service,
     get_oauth2_config,
     get_oauth_state_store,
@@ -1095,6 +1097,7 @@ async def oauth2_callback(
     oauth2_temp_session: str | None = Cookie(None, alias=settings.oauth2_temp_session_cookie_name),
     oauth2_config: OAuth2Config = Depends(get_oauth2_config),
     identity_service: IdentityService = Depends(get_identity_service),
+    group_service: GroupService = Depends(get_group_service),
     signer: URLSafeTimedSerializer = Depends(get_signer),
     auth_provider: AuthProvider = Depends(get_auth_provider),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
@@ -1286,6 +1289,15 @@ async def oauth2_callback(
         user = await identity_service.resolve_or_provision(identity)
         user_id = str(user.id)
         mapped_user["user_id"] = user_id
+
+        try:
+            await group_service.sync_user_group_memberships(user)
+        except Exception:
+            logger.warning(
+                "Group sync failed for user %s; login will proceed.",
+                user.id,
+                exc_info=True,
+            )
 
         if is_device_flow:
             if not isinstance(device_code, str) or device_data is None:

@@ -11,6 +11,7 @@ from fastapi import status as http_status
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from registry_pkgs.access_control import build_acl_principal_or_clause, resolve_group_ids_for_user
+from registry_pkgs.directory import GroupService
 from registry_pkgs.models import (
     ExtendedGroup,
     PrincipalType,
@@ -23,7 +24,6 @@ from registry_pkgs.models.extended_acl_entry import RegistryAclEntry
 from registry_pkgs.oauth.user_service import UserService
 
 from ..schemas.acl_schema import PermissionPrincipalOut, PrincipalDetailOut, ResourcePermissions, RoleOut
-from .group_service import GroupService
 
 logger = logging.getLogger(__name__)
 

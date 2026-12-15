@@ -3,6 +3,7 @@ from itsdangerous import URLSafeTimedSerializer
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import OAuthStateStore
+from registry_pkgs.directory import GroupService
 from registry_pkgs.oauth.identity import IdentityService
 
 from .container import AuthContainer
@@ -24,6 +25,10 @@ def get_server_service(container: AuthContainer = Depends(get_container)) -> Ser
 
 def get_identity_service(container: AuthContainer = Depends(get_container)) -> IdentityService:
     return container.identity_service
+
+
+def get_group_service(container: AuthContainer = Depends(get_container)) -> GroupService:
+    return container.group_service
 
 
 def get_oauth2_config(container: AuthContainer = Depends(get_container)) -> OAuth2Config:

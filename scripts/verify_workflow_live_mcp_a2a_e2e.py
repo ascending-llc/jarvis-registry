@@ -36,11 +36,11 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from registry import settings  # noqa: E402
 from registry.services.access_control_service import ACLService, load_role_cache  # noqa: E402
-from registry.services.group_service import GroupService  # noqa: E402
 from registry.utils.csrf import compute_csrf_token  # noqa: E402
 from registry_pkgs.core.config import MongoConfig  # noqa: E402
 from registry_pkgs.core.jwt_tokens import mint_crud_session_token  # noqa: E402
 from registry_pkgs.database.mongodb import MongoDB  # noqa: E402
+from registry_pkgs.directory import GroupService  # noqa: E402
 from registry_pkgs.models import PrincipalType  # noqa: E402
 from registry_pkgs.models.a2a_agent import A2AAgent  # noqa: E402
 from registry_pkgs.models.enums import RoleBits, WorkflowNodeType, WorkflowRunStatus  # noqa: E402

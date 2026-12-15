@@ -316,6 +316,12 @@ class JarvisBaseSettings(MongoSettings):
     entra_tenant_id: str | None = None
     entra_client_id: str | None = None
     entra_client_secret: str | None = None
+    # Defaults to True because Jarvis Chat is in KTLO mode and new deployments are Registry-only.
+    # Co-running with Jarvis Chat is safe as long as Chat runs with
+    # ENTRA_ID_INCLUDE_OWNERS_AS_MEMBERS=false (its default); otherwise Chat adds owned groups
+    # and Registry removes them on every sync.
+    entra_group_sync_enabled: bool = True
+    entra_graph_url: str = "https://graph.microsoft.com"
     jarvis_registry_admin_group_object_id: str | None = None
     jarvis_registry_power_user_group_object_id: str | None = None
     jarvis_registry_user_group_object_id: str | None = None
@@ -327,6 +333,7 @@ class JarvisBaseSettings(MongoSettings):
     google_allowed_hd: str = ""
     # Workspace customer ID (starts with "C"); limits group lookups to groups owned by that Workspace.
     google_customer_id: str = ""
+    google_group_sync_enabled: bool = True
 
     # ==================== Model Validation ====================
     # Skip model validation if set to "disabled". Disabling should only happen for import checks in CI.
@@ -446,6 +453,26 @@ class JarvisBaseSettings(MongoSettings):
         configured = any((getattr(self, field) or "").strip() for field in SCOPE_GROUP_OBJECT_ID_FIELDS.values())
         if (self.auth_provider == "entra" or configured) and self.x_jarvis_registry_import_checks != "disabled":
             self._normalize_scope_group_object_ids()
+        return self
+
+    @model_validator(mode="after")
+    def _validate_entra_group_sync(self) -> Self:
+        if self.x_jarvis_registry_import_checks == "disabled":
+            logging.warning("Entra group sync validation is disabled. This should only happen in CI import checks.")
+            return self
+
+        if not self.entra_group_sync_enabled or self.auth_provider != "entra":
+            return self
+
+        required = {
+            "ENTRA_TENANT_ID": self.entra_tenant_id,
+            "ENTRA_CLIENT_ID": self.entra_client_id,
+            "ENTRA_CLIENT_SECRET": self.entra_client_secret,
+        }
+        missing = [name for name, value in required.items() if value is None or not value.strip()]
+        if missing:
+            raise ValueError(f"ENTRA_GROUP_SYNC_ENABLED is true but these settings are empty: {', '.join(missing)}")
+
         return self
 
     @cached_property

@@ -45,7 +45,7 @@ class TestLifespanTelemetryShutdown:
     @pytest.fixture(autouse=True)
     def mock_auth_container(self):
         container = Mock()
-        container.cloud_identity_client.aclose = AsyncMock()
+        container.aclose = AsyncMock()
         with patch("auth_server.server.AuthContainer", return_value=container) as mock_cls:
             yield mock_cls
 
@@ -65,7 +65,7 @@ class TestLifespanTelemetryShutdown:
         create_redis.assert_awaited_once()
         close_redis.assert_awaited_once_with(mock_redis_client)
         close_mongo.assert_awaited_once_with()
-        container.cloud_identity_client.aclose.assert_awaited_once_with()
+        container.aclose.assert_awaited_once_with()
         assert not hasattr(test_app.state, "container")
         mock_shutdown.assert_called_once()
 
@@ -103,7 +103,7 @@ class TestLifespanTelemetryShutdown:
             pytest.raises(asyncio.CancelledError),
         ):
             async with lifespan(test_app):
-                test_app.state.container.cloud_identity_client.aclose.side_effect = asyncio.CancelledError
+                test_app.state.container.aclose.side_effect = asyncio.CancelledError
 
         assert not hasattr(test_app.state, "container")
         close_redis.assert_awaited_once_with(mock_redis_client)

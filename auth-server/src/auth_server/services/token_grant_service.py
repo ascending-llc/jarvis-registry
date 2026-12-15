@@ -18,6 +18,11 @@ from registry_pkgs.core.downstream_oauth import DEVICE_CODE_GRANT_TYPE, oauth_er
 from registry_pkgs.core.jwt_tokens import mint_managed_agent_token_with_scope
 from registry_pkgs.core.oauth_state_store import REFRESH_TOKEN_TTL_SECONDS, OAuthStateStoreProtocol
 from registry_pkgs.core.scopes import map_groups_to_scopes
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    UserAuthorizationResolver,
+    UserNoLongerAuthorizedError,
+)
 
 from ..core.config import settings
 from ..models.device_flow import DeviceTokenResponse
@@ -116,9 +121,11 @@ class TokenGrantService:
         self,
         store: OAuthStateStoreProtocol,
         consent_store: ConsentStore,
+        resolver: UserAuthorizationResolver,
     ) -> None:
         self._store = store
         self._consent_store = consent_store
+        self._resolver = resolver
         self._token_config = settings.jwt_token_config
 
     async def exchange(self, request: TokenGrantRequest) -> DeviceTokenResponse | JSONResponse:
@@ -390,14 +397,35 @@ class TokenGrantService:
         if consent_error is not None:
             return consent_error
 
+        try:
+            current = await self._resolver.resolve(user_id)
+        except UserNoLongerAuthorizedError:
+            return _oauth_error("invalid_grant", SIGN_IN_AGAIN)
+        except AuthorizationLookupUnavailableError:
+            return _oauth_error(
+                "temporarily_unavailable",
+                "Identity provider is temporarily unavailable; retry later.",
+                503,
+            )
+
         issued_at = int(time.time())
         requested_scopes = (refresh_data.get("scope") or "").split()
+        current_scope_set = set(current.scopes)
+        effective_scopes = [s for s in requested_scopes if s in current_scope_set]
+        dropped_scopes = [s for s in requested_scopes if s not in current_scope_set]
+        if not effective_scopes:
+            return _oauth_error(
+                "invalid_grant",
+                "No permissions are currently assigned to this account. Please sign in again.",
+            )
+
+        updated_user_info = {**user_info, "groups": current.scope_groups}
         new_refresh_token = secrets.token_urlsafe(32)
         response = self._mint_response(
             client_id=request.client_id,
-            user_info=user_info,
+            user_info=updated_user_info,
             user_id=user_id,
-            requested_scopes=requested_scopes,
+            requested_scopes=effective_scopes,
             issued_at=issued_at,
             refresh_token=new_refresh_token,
             include_identity_claims=False,
@@ -406,11 +434,20 @@ class TokenGrantService:
             old_token=request.refresh_token,
             new_token=new_refresh_token,
             new_data=_build_refresh_data(
-                request.client_id, user_info, response.scope, issued_at, consent_grant_id=consent_grant_id
+                request.client_id,
+                updated_user_info,
+                response.scope,
+                issued_at,
+                consent_grant_id=consent_grant_id,
             ),
         )
         if rotated is None:
             return _oauth_error("invalid_grant", "refresh token already used")
 
-        logger.info("Rotated refresh token for user_id=%s", user_id)
+        logger.info(
+            "Rotated refresh token for user_id=%s client_id=%s dropped_scopes=%s",
+            user_id,
+            request.client_id,
+            dropped_scopes,
+        )
         return response

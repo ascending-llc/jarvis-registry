@@ -334,3 +334,109 @@ def test_google_customer_id_rejects_malformed(import_checks: str, value: str) ->
         JarvisBaseSettings(
             google_customer_id=value, x_jarvis_registry_import_checks=import_checks, **TEST_SCOPE_GROUP_OBJECT_IDS
         )
+
+
+@pytest.mark.unit
+class TestValidateEntraGroupSync:
+    """`_validate_entra_group_sync` enforces Entra credentials only when AUTH_PROVIDER=entra and sync is on."""
+
+    def test_entra_group_sync_defaults_to_true(self) -> None:
+        settings = JarvisBaseSettings(_env_file=None, x_jarvis_registry_import_checks="disabled")
+        assert settings.entra_group_sync_enabled is True
+
+    def test_google_provider_without_entra_credentials_passes(self) -> None:
+        settings = JarvisBaseSettings(
+            _env_file=None,
+            auth_provider="google",
+            entra_tenant_id=None,
+            entra_client_id=None,
+            entra_client_secret=None,
+            x_jarvis_registry_import_checks="enabled",
+            **dict.fromkeys(SCOPE_GROUP_OBJECT_ID_FIELDS.values()),
+        )
+        assert settings.entra_group_sync_enabled is True
+        assert settings.entra_client_secret is None
+
+    def test_sync_off_without_entra_credentials_passes(self) -> None:
+        settings = JarvisBaseSettings(
+            _env_file=None,
+            auth_provider="entra",
+            entra_group_sync_enabled=False,
+            entra_tenant_id=None,
+            entra_client_id=None,
+            entra_client_secret=None,
+            x_jarvis_registry_import_checks="enabled",
+            **TEST_SCOPE_GROUP_OBJECT_IDS,
+        )
+        assert settings.entra_group_sync_enabled is False
+
+    @pytest.mark.parametrize(
+        ("field", "env_name"),
+        [
+            ("entra_tenant_id", "ENTRA_TENANT_ID"),
+            ("entra_client_id", "ENTRA_CLIENT_ID"),
+            ("entra_client_secret", "ENTRA_CLIENT_SECRET"),
+        ],
+    )
+    def test_sync_on_with_one_missing_names_only_that_variable(self, field: str, env_name: str) -> None:
+        creds: dict[str, str | None] = {
+            "entra_tenant_id": "tenant-id",
+            "entra_client_id": "client-id",
+            "entra_client_secret": "client-secret",
+        }
+        creds[field] = None
+        with pytest.raises(ValidationError) as exc_info:
+            JarvisBaseSettings(
+                _env_file=None,
+                auth_provider="entra",
+                entra_group_sync_enabled=True,
+                x_jarvis_registry_import_checks="enabled",
+                **TEST_SCOPE_GROUP_OBJECT_IDS,
+                **creds,
+            )
+
+        message = str(exc_info.value)
+        assert f"ENTRA_GROUP_SYNC_ENABLED is true but these settings are empty: {env_name}" in message
+        for other in {"ENTRA_TENANT_ID", "ENTRA_CLIENT_ID", "ENTRA_CLIENT_SECRET"} - {env_name}:
+            assert other not in message
+
+    def test_sync_on_with_blank_value_raises(self) -> None:
+        with pytest.raises(ValidationError, match="these settings are empty: ENTRA_CLIENT_SECRET"):
+            JarvisBaseSettings(
+                _env_file=None,
+                auth_provider="entra",
+                entra_group_sync_enabled=True,
+                entra_tenant_id="tenant-id",
+                entra_client_id="client-id",
+                entra_client_secret="   ",
+                x_jarvis_registry_import_checks="enabled",
+                **TEST_SCOPE_GROUP_OBJECT_IDS,
+            )
+
+    def test_sync_on_with_nothing_set_lists_all_missing(self) -> None:
+        with pytest.raises(
+            ValidationError,
+            match="these settings are empty: ENTRA_TENANT_ID, ENTRA_CLIENT_ID, ENTRA_CLIENT_SECRET",
+        ):
+            JarvisBaseSettings(
+                _env_file=None,
+                auth_provider="entra",
+                entra_group_sync_enabled=True,
+                entra_tenant_id=None,
+                entra_client_id=None,
+                entra_client_secret=None,
+                x_jarvis_registry_import_checks="enabled",
+                **TEST_SCOPE_GROUP_OBJECT_IDS,
+            )
+
+    def test_sync_on_with_import_checks_disabled_passes(self) -> None:
+        settings = JarvisBaseSettings(
+            _env_file=None,
+            auth_provider="entra",
+            entra_group_sync_enabled=True,
+            entra_tenant_id=None,
+            entra_client_id=None,
+            entra_client_secret=None,
+            x_jarvis_registry_import_checks="disabled",
+        )
+        assert settings.entra_group_sync_enabled is True

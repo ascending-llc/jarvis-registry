@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from auth_server.core.config import settings
 from auth_server.deps import (
     get_auth_provider,
+    get_group_service,
     get_identity_service,
     get_oauth2_config,
     get_oauth_state_store,
@@ -29,10 +30,15 @@ from auth_server.routes.consent_templates import render_device_scope_error_page
 from auth_server.server import app
 from auth_server.services.token_grant_service import TokenGrantService
 from registry_pkgs.core import client_categories
-from registry_pkgs.core.client_categories import CLAUDE_DESKTOP_CLIENT_ID, ClientCategory
+from registry_pkgs.core.client_categories import CLAUDE_DESKTOP_CLIENT_ID, REGISTRY_CLI_CLIENT_ID, ClientCategory
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
 from registry_pkgs.core.oauth_state_store import REFRESH_TOKEN_TTL_SECONDS as REFRESH_TOKEN_EXPIRY_SECONDS
-from tests.conftest import test_consent_store
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    CurrentAuthorization,
+    UserNoLongerAuthorizedError,
+)
+from tests.conftest import make_stub_authorization_resolver, make_stub_group_service, test_consent_store
 from tests.support.auth_provider import _mock_entra_provider
 from tests.support.oauth_state_store import (
     authorization_codes_storage,
@@ -63,8 +69,9 @@ def test_client_with_identity_service(mock_identity_service):
     """Use in-memory grant stores and a stubbed callback identity resolver."""
     app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
     app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+    app.dependency_overrides[get_group_service] = make_stub_group_service
     app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-        test_oauth_state_store, test_consent_store
+        test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
     )
     client = TestClient(app)
     yield client
@@ -407,6 +414,7 @@ class TestAccessTokenScoping:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
 
@@ -524,6 +532,7 @@ class TestAccessTokenScoping:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: test_signer
             app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
 
@@ -639,10 +648,11 @@ class TestAccessTokenScoping:
             app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
             app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
             app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+            app.dependency_overrides[get_group_service] = make_stub_group_service
             app.dependency_overrides[get_signer] = lambda: signer
             app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
             app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-                test_oauth_state_store, test_consent_store
+                test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
             )
 
             test_client = TestClient(app)
@@ -1097,21 +1107,32 @@ class TestRefreshTokenRotation:
             default_scope=original_policy.default_scope,
         )
         with patch.dict(client_categories._CLIENT_POLICIES, {ClientCategory.MCP_DCR: tightened_policy}):
-            for _ in range(2):
-                response = test_client_with_identity_service.post(
-                    f"{API_PREFIX}/oauth2/token",
-                    data={
-                        "grant_type": "refresh_token",
-                        "refresh_token": current_refresh_token,
-                        "client_id": client_id,
-                    },
-                )
-                assert response.status_code == 200
-                token_data = response.json()
-                current_refresh_token = token_data["refresh_token"]
-                assert decode_jwt_unverified(token_data["access_token"])["scope"] == ""
-                assert token_data["scope"] == ""
-                assert refresh_tokens_storage[current_refresh_token]["scope"] == ""
+            response = test_client_with_identity_service.post(
+                f"{API_PREFIX}/oauth2/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": current_refresh_token,
+                    "client_id": client_id,
+                },
+            )
+            assert response.status_code == 200
+            token_data = response.json()
+            current_refresh_token = token_data["refresh_token"]
+            assert decode_jwt_unverified(token_data["access_token"])["scope"] == ""
+            assert token_data["scope"] == ""
+            assert refresh_tokens_storage[current_refresh_token]["scope"] == ""
+
+            # Subsequent refresh with no remaining scope is rejected with invalid_grant.
+            follow_up = test_client_with_identity_service.post(
+                f"{API_PREFIX}/oauth2/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": current_refresh_token,
+                    "client_id": client_id,
+                },
+            )
+            assert follow_up.status_code == 400
+            assert follow_up.json()["error"] == "invalid_grant"
 
     def test_refresh_token_invalid_token(self, test_client_with_identity_service: TestClient, clear_device_storage):
         """Test that using an invalid refresh token returns error."""
@@ -1332,3 +1353,89 @@ class TestScopingAndRotationIntegration:
             },
         )
         assert reuse_response.status_code == 400
+
+    async def test_refresh_recomputes_scopes_rejects_deleted_user_and_recovers_from_503(
+        self, clear_device_storage, mock_identity_service
+    ):
+        """End-to-end refresh flow with a stub resolver: dropped scope, 503 without rotation, invalid_grant."""
+        client_id = REGISTRY_CLI_CLIENT_ID
+        await test_oauth_state_store.save_client(
+            client_id,
+            {
+                "client_id": client_id,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "redirect_uris": [DESKTOP_REDIRECT_URI],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+
+        resolver = make_stub_authorization_resolver(
+            scope_groups=["jarvis-registry-read-only"],
+            scopes=["skills-read"],
+        )
+        app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
+        app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
+        app.dependency_overrides[get_group_service] = make_stub_group_service
+        app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
+            test_oauth_state_store, test_consent_store, resolver
+        )
+        try:
+            client = TestClient(app)
+            refresh_token_1 = secrets.token_urlsafe(32)
+            await test_oauth_state_store.save_refresh_token(
+                refresh_token_1,
+                {
+                    "client_id": client_id,
+                    "user_info": {
+                        "user_id": "user-id-123",
+                        "username": "alice@example.com",
+                        "email": "alice@example.com",
+                        "groups": ["jarvis-registry-admin"],
+                    },
+                    "scope": "mcp-proxy-ops skills-read",
+                    "issued_at": int(time.time()),
+                    "expires_at": int(time.time()) + REFRESH_TOKEN_EXPIRY_SECONDS,
+                },
+            )
+
+            # 1. Transient IdP failure -> 503 without rotating the refresh token
+            resolver.resolve.side_effect = AuthorizationLookupUnavailableError("idp down")
+            resp_503 = client.post(
+                f"{API_PREFIX}/oauth2/token",
+                data={"grant_type": "refresh_token", "refresh_token": refresh_token_1, "client_id": client_id},
+            )
+            assert resp_503.status_code == 503
+            assert resp_503.json()["error"] == "temporarily_unavailable"
+
+            # 2. Recovery with demoted role -> same refresh token succeeds with narrowed scope
+            resolver.resolve.side_effect = None
+            resolver.resolve.return_value = CurrentAuthorization(
+                user=SimpleNamespace(id="user-id-123"),
+                scope_groups=["jarvis-registry-read-only"],
+                scopes=["skills-read"],
+            )
+            resp_ok = client.post(
+                f"{API_PREFIX}/oauth2/token",
+                data={"grant_type": "refresh_token", "refresh_token": refresh_token_1, "client_id": client_id},
+            )
+            assert resp_ok.status_code == 200
+            data_ok = resp_ok.json()
+            assert data_ok["scope"] == "skills-read"
+            claims = decode_jwt_unverified(data_ok["access_token"])
+            assert claims["groups"] == ["jarvis-registry-read-only"]
+
+            # 3. Deleted user -> 400 invalid_grant
+            resolver.resolve.side_effect = UserNoLongerAuthorizedError("user deleted")
+            resp_400 = client.post(
+                f"{API_PREFIX}/oauth2/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": data_ok["refresh_token"],
+                    "client_id": client_id,
+                },
+            )
+            assert resp_400.status_code == 400
+            assert resp_400.json()["error"] == "invalid_grant"
+        finally:
+            app.dependency_overrides.clear()

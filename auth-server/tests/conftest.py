@@ -13,12 +13,19 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from redis.asyncio import Redis
 
-from registry_pkgs.testing.fixtures import disable_dotenv_loading, setup_test_rsa_keys, setup_test_scope_group_ids
+from registry_pkgs.directory import CurrentAuthorization, GroupService, UserAuthorizationResolver
+from registry_pkgs.testing.fixtures import (
+    disable_dotenv_loading,
+    setup_test_entra_sync_credentials,
+    setup_test_rsa_keys,
+    setup_test_scope_group_ids,
+)
 
 # Set environment variables BEFORE importing the app
 # This ensures settings are loaded with correct values
 disable_dotenv_loading()
 setup_test_scope_group_ids()
+setup_test_entra_sync_credentials()
 os.environ["AUTH_SERVER_EXTERNAL_URL"] = "http://localhost:8888"
 os.environ["AUTH_SERVER_API_PREFIX"] = "/auth"
 os.environ["AUTH_PROVIDER"] = "entra"
@@ -149,12 +156,39 @@ def auth_server_test_container() -> Generator[None, None, None]:
     yield
 
 
+def make_stub_group_service() -> Mock:
+    group_service = Mock(spec=GroupService)
+    group_service.sync_user_group_memberships = AsyncMock()
+    return group_service
+
+
+def make_stub_authorization_resolver(
+    *,
+    scope_groups: list[str] | None = None,
+    scopes: list[str] | None = None,
+) -> Mock:
+    from registry_pkgs.core.scopes import map_groups_to_scopes
+
+    resolved_groups = ["jarvis-registry-admin"] if scope_groups is None else scope_groups
+    resolved_scopes = map_groups_to_scopes(resolved_groups) if scopes is None else scopes
+    resolver = Mock(spec=UserAuthorizationResolver)
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=SimpleNamespace(id="user-123"),
+            scope_groups=resolved_groups,
+            scopes=resolved_scopes,
+        )
+    )
+    return resolver
+
+
 @pytest.fixture
 def auth_server_app():
     """Import and return the auth server FastAPI app."""
     from auth_server.deps import (
         get_client_registration_service,
         get_consent_store,
+        get_group_service,
         get_oauth_state_store,
         get_pending_consent_store,
         get_token_grant_service,
@@ -164,20 +198,25 @@ def auth_server_app():
     from auth_server.services.token_grant_service import TokenGrantService
     from tests.support.oauth_state_store import test_oauth_state_store
 
+    stub_group_service = make_stub_group_service()
+    stub_resolver = make_stub_authorization_resolver()
     if not hasattr(app.state, "container"):
         app.state.container = SimpleNamespace(
             consent_store=test_consent_store,
             pending_consent_store=test_pending_consent_store,
+            group_service=stub_group_service,
+            authorization_resolver=stub_resolver,
         )
     app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
     app.dependency_overrides[get_consent_store] = lambda: test_consent_store
     app.dependency_overrides[get_pending_consent_store] = lambda: test_pending_consent_store
+    app.dependency_overrides[get_group_service] = lambda: stub_group_service
     # Token grants consume the identity already stored by the callback.
     app.dependency_overrides[get_client_registration_service] = lambda: ClientRegistrationService(
         test_oauth_state_store
     )
     app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-        test_oauth_state_store, test_consent_store
+        test_oauth_state_store, test_consent_store, stub_resolver
     )
     return app
 

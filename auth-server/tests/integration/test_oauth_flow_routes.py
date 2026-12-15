@@ -22,7 +22,13 @@ from fastapi.testclient import TestClient
 from itsdangerous import URLSafeTimedSerializer
 
 from auth_server.core.config import settings
-from auth_server.deps import get_auth_provider, get_identity_service, get_oauth2_config, get_token_grant_service
+from auth_server.deps import (
+    get_auth_provider,
+    get_group_service,
+    get_identity_service,
+    get_oauth2_config,
+    get_token_grant_service,
+)
 from auth_server.providers.factory import _create_entra_provider
 from auth_server.routes.consent_templates import render_device_server_error_page
 from auth_server.routes.oauth_flow import DEVICE_CODE_GRANT_TYPE, generate_user_code
@@ -34,7 +40,12 @@ from registry_pkgs.core.client_categories import (
 )
 from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
-from tests.conftest import test_consent_store, test_pending_consent_store
+from tests.conftest import (
+    make_stub_authorization_resolver,
+    make_stub_group_service,
+    test_consent_store,
+    test_pending_consent_store,
+)
 from tests.support.auth_provider import _mock_entra_provider
 from tests.support.oauth_state_store import (
     authorization_codes_storage,
@@ -106,8 +117,9 @@ def _configure_identity_service(test_client: TestClient, user_id: str = "user-12
     identity_service = Mock()
     identity_service.resolve_or_provision = AsyncMock(return_value=SimpleNamespace(id=user_id))
     test_client.app.dependency_overrides[get_identity_service] = lambda: identity_service
+    test_client.app.dependency_overrides[get_group_service] = make_stub_group_service
     test_client.app.dependency_overrides[get_token_grant_service] = lambda: TokenGrantService(
-        test_oauth_state_store, test_consent_store
+        test_oauth_state_store, test_consent_store, make_stub_authorization_resolver()
     )
     return identity_service
 

@@ -5,7 +5,16 @@ from redis.asyncio import Redis
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import OAuthStateStore
+from registry_pkgs.directory import (
+    GroupService,
+    IdPGroupDirectoryClient,
+    UserAuthorizationResolver,
+    build_directory_clients,
+    close_directory_clients,
+    sync_enabled_clients,
+)
 from registry_pkgs.google.cloud_identity_client import CloudIdentityGroupsClient
+from registry_pkgs.models import ExtendedGroupSource
 from registry_pkgs.oauth.identity import IdentityService
 
 from .core.config import AuthSettings
@@ -67,8 +76,24 @@ class AuthContainer:
         return ClientRegistrationService(self.oauth_state_store)
 
     @cached_property
+    def directory_clients(self) -> dict[ExtendedGroupSource, IdPGroupDirectoryClient]:
+        return build_directory_clients(self._settings, self.cloud_identity_client)
+
+    @cached_property
+    def group_service(self) -> GroupService:
+        return GroupService(directory_clients=sync_enabled_clients(self._settings, self.directory_clients))
+
+    @cached_property
+    def authorization_resolver(self) -> UserAuthorizationResolver:
+        return UserAuthorizationResolver(
+            settings=self._settings,
+            clients=self.directory_clients,
+            group_service=self.group_service,
+        )
+
+    @cached_property
     def token_grant_service(self) -> TokenGrantService:
-        return TokenGrantService(self.oauth_state_store, self.consent_store)
+        return TokenGrantService(self.oauth_state_store, self.consent_store, self.authorization_resolver)
 
     @cached_property
     def cloud_identity_client(self) -> CloudIdentityGroupsClient:
@@ -88,3 +113,10 @@ class AuthContainer:
             self.cloud_identity_client,
             self._settings,
         )
+
+    async def aclose(self) -> None:
+        """Close outbound HTTP clients held by this container."""
+        try:
+            await close_directory_clients(self.directory_clients)
+        finally:
+            await self.cloud_identity_client.aclose()

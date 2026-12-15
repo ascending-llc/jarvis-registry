@@ -4,6 +4,7 @@ from redis.asyncio import Redis
 
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
+from registry_pkgs.directory import GroupService
 from registry_pkgs.oauth.oauth_service import MCPOAuthService
 from registry_pkgs.oauth.token_service import TokenService
 from registry_pkgs.oauth.user_service import UserService
@@ -20,7 +21,6 @@ from .services.federation.a2a_client_registry import A2AClientRegistry
 from .services.federation_crud_service import FederationCrudService
 from .services.federation_job_service import FederationJobService
 from .services.federation_sync_service import FederationSyncService
-from .services.group_service import GroupService
 from .services.model_gateway_selection_service import ModelGatewaySelectionService
 from .services.model_source_crud_service import ModelSourceCrudService
 from .services.oauth.mcp_service import MCPService

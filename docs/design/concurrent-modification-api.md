@@ -67,8 +67,8 @@ The service records the upstream error only if the server still matches the conf
 The following lower-severity or cross-repo concurrency findings were identified during AS-2061–AS-2066 and are deliberately deferred:
 
 1. **Group `memberIds` overwritten by a stale directory snapshot.**
-   - **Where:** `registry/src/registry/services/group_service.py:121-145` (`ensure_group_principal_exists` calls `group.set({"memberIds": member_oids})` after a slow directory call).
-   - **Race:** Login sync writes the same field in `_add_user_to_known_groups` (`registry/src/registry/services/group_service.py:65`) and `_remove_user_from_stale_groups` (`:119`).
+   - **Where:** `registry-pkgs/src/registry_pkgs/directory/group_service.py` (`ensure_group_principal_exists` calls `group.set({"memberIds": member_oids})` after a slow directory call).
+   - **Race:** Login/refresh sync writes the same field in `_add_user_to_known_groups` and `_remove_user_from_stale_groups` (`registry-pkgs/src/registry_pkgs/directory/group_service.py`).
    - **Consequence:** A removed member regains group ACL access until their next login.
    - **Intended fix:** Compute the delta and apply `$addToSet` / `$pullAll`, or guard on a membership revision.
 

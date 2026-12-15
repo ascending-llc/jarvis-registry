@@ -4,11 +4,10 @@ import logging
 
 from beanie import BulkWriter, PydanticObjectId
 
-from registry_pkgs.access_control import group_member_id_for_user
-from registry_pkgs.models import ExtendedGroup, ExtendedGroupSource
-from registry_pkgs.models._generated.user import User
+from registry_pkgs.access_control import group_member_id_for_user, group_source_for_user
+from registry_pkgs.models import ExtendedGroup, ExtendedGroupSource, User
 
-from .group_directory_client import IdPGroupDirectoryClient
+from .group_directory_client import DirectoryGroup, DirectoryUserNotFoundError, IdPGroupDirectoryClient
 
 logger = logging.getLogger(__name__)
 
@@ -31,26 +30,46 @@ class GroupService:
             logger.error("Error searching groups with query '%s': %s", query, e)
             return []
 
-    async def sync_user_group_memberships(self, user: User) -> None:
-        """Sync IdP group membership for the given user into MongoDB ExtendedGroup documents.
+    async def sync_memberships(
+        self,
+        user: User,
+        source: ExtendedGroupSource,
+        groups: list[DirectoryGroup],
+    ) -> None:
+        """Apply an already-fetched directory group list to MongoDB ExtendedGroup documents.
 
-        The directory client and enablement are resolved per-user from ``user.provider``.
-        Port of PermissionService.syncUserEntraGroupMemberships from jarvis-api.
-        Non-destructive when the directory returns an empty list (protects against transient failures).
+        An empty ``groups`` list removes the member from every group of ``source``.
         """
-        source = ExtendedGroupSource.GOOGLE if user.provider == "google" else ExtendedGroupSource.ENTRA
         client = self._clients.get(source)
         member_id = group_member_id_for_user(user)
         if client is None or member_id is None:
             return
 
-        group_ids = await client.get_user_group_ids(member_id)
-        if not group_ids:
+        group_ids = [g.id for g in groups]
+        if group_ids:
+            await self._add_user_to_known_groups(source, member_id, group_ids)
+            await self._upsert_new_groups_and_enroll_user(source, client, member_id, group_ids)
+        await self._remove_user_from_stale_groups(source, member_id, group_ids)
+
+    async def sync_user_group_memberships(self, user: User) -> None:
+        """Fetch IdP group membership for the given user and sync into MongoDB ExtendedGroup documents.
+
+        The directory client and enablement are resolved per-user from ``user.provider``.
+        Port of PermissionService.syncUserEntraGroupMemberships from jarvis-api.
+        """
+        source = group_source_for_user(user)
+        client = self._clients.get(source)
+        member_id = group_member_id_for_user(user)
+        if client is None or member_id is None:
             return
 
-        await self._add_user_to_known_groups(source, member_id, group_ids)
-        await self._upsert_new_groups_and_enroll_user(source, client, member_id, group_ids)
-        await self._remove_user_from_stale_groups(source, member_id, group_ids)
+        try:
+            groups = await client.get_user_groups(member_id)
+        except DirectoryUserNotFoundError:
+            await self._remove_user_from_stale_groups(source, member_id, [])
+            raise
+
+        await self.sync_memberships(user, source, groups)
 
     async def _add_user_to_known_groups(
         self, source: ExtendedGroupSource, member_id: str, group_ids: list[str]
@@ -77,7 +96,7 @@ class GroupService:
         details = await client.get_group_details_batch(missing_ids)
         if len(details) < len(missing_ids):
             logger.warning(
-                "get_group_details_batch resolved %d/%d groups; remaining will retry on next login.",
+                "get_group_details_batch resolved %d/%d groups; remaining will retry on next sync.",
                 len(details),
                 len(missing_ids),
             )
