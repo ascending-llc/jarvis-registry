@@ -340,14 +340,24 @@ class UnifiedAuthMiddleware:
             )
             return None
 
+        token_server_path = claims.get("server_path")
         binding = DIRECT_CONNECT_RE.match(path)
-        if binding is not None:
+        if binding is None:
+            if token_server_path is not None:
+                # Direct-connect tokens are bound to one server; never accept them on the gateway or other proxy routes.
+                jti = claims.get("jti")
+                logger.warning(
+                    "Rejecting direct-connect token outside its direct-connect path: client_id=%s%s",
+                    claims.get("client_id"),
+                    f", jti={jti}" if jti else "",
+                )
+                return None
+        else:
             url_user_id = binding.group(1)
             if user_id != url_user_id:
                 logger.warning(f"user_id mismatch: token has {user_id}, URL has {url_user_id}")
                 return None
             url_server_path = binding.group(2)
-            token_server_path = claims.get("server_path")
             # Root-AS tokens (requiresOAuth=False servers) carry no server_path claim; only
             # downstream-AS tokens (requiresOAuth=True) embed one. Skip the binding check when
             # absent so non-OAuth direct-connect servers still work with a root-AS token.
