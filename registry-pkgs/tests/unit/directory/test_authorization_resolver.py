@@ -1,5 +1,6 @@
 """Unit tests for UserAuthorizationResolver and directory client builders."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -184,6 +185,37 @@ async def test_resolve_sync_failure_is_logged_and_still_returns_authorization(ca
 
     assert result.scope_groups == ["jarvis-registry-user"]
     assert "Group membership sync failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_resolve_sync_timeout_is_logged_and_still_returns_authorization(caplog):
+    user_gid = TEST_SCOPE_GROUP_OBJECT_IDS["jarvis_registry_user_group_object_id"]
+    entra_client = _make_client(groups=[DirectoryGroup(id=user_gid)])
+    group_service = MagicMock(spec=GroupService)
+    sync_cancelled = asyncio.Event()
+
+    async def _slow_sync(*_args: object) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sync_cancelled.set()
+            raise
+
+    group_service.sync_memberships = AsyncMock(side_effect=_slow_sync)
+    user = _make_user(provider="openid", oid="oid-123")
+    resolver = UserAuthorizationResolver(_make_settings(), {ExtendedGroupSource.ENTRA: entra_client}, group_service)
+
+    with (
+        patch("registry_pkgs.directory.authorization_resolver._SYNC_TIMEOUT_SECONDS", 0.01),
+        patch("registry_pkgs.directory.authorization_resolver.User") as mock_user_cls,
+    ):
+        mock_user_cls.get = AsyncMock(return_value=user)
+        result = await resolver.resolve(str(user.id))
+
+    assert result.scope_groups == ["jarvis-registry-user"]
+    assert result.scopes == map_groups_to_scopes(["jarvis-registry-user"])
+    assert sync_cancelled.is_set()
+    assert "Group membership sync timed out" in caplog.text
 
 
 @pytest.mark.asyncio

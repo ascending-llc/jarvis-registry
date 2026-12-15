@@ -1,5 +1,6 @@
 """Shared user authorization resolver backed by live app-only IdP directory lookups."""
 
+import asyncio
 import logging
 from dataclasses import dataclass
 
@@ -25,6 +26,11 @@ from .group_directory_client import (
 from .group_service import GroupService
 
 logger = logging.getLogger(__name__)
+
+# Upper bound on the best-effort membership sync, so a slow or throttled IdP (Graph honors an
+# uncapped Retry-After) can't hold the token response. Each sync step is idempotent, and the
+# next resolve or login re-runs the full sync, so cancelling partway through is safe.
+_SYNC_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -71,7 +77,16 @@ class UserAuthorizationResolver:
         if not self._is_sync_enabled(source):
             return
         try:
-            await self._group_service.sync_memberships(user, source, groups)
+            await asyncio.wait_for(
+                self._group_service.sync_memberships(user, source, groups),
+                timeout=_SYNC_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Group membership sync timed out after %.1fs during authorization resolve for user %s; continuing.",
+                _SYNC_TIMEOUT_SECONDS,
+                user.id,
+            )
         except Exception:
             logger.warning(
                 "Group membership sync failed during authorization resolve for user %s; continuing.",
