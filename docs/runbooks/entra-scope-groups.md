@@ -54,9 +54,19 @@ scope groups and logs a warning on each such resume. For Google-only deployments
 `AUTH_PROVIDER=google` and `ENTRA_ENABLED=false`; configure `GOOGLE_ALLOWED_HD` as described in
 [Google SSO onboarding](google-sso-onboarding.md).
 
-No new Graph permission is required. Login calls `POST /v1.0/me/checkMemberGroups` with the four IDs
-using the existing delegated `User.Read` permission. The endpoint checks transitive membership in
-one request. See [Microsoft Graph's checkMemberGroups documentation](https://learn.microsoft.com/en-us/graph/api/directoryobject-checkmembergroups?view=graph-rest-1.0).
+Login still calls `POST /v1.0/me/checkMemberGroups` with the four IDs using the existing delegated
+`User.Read` permission. See
+[Microsoft Graph's checkMemberGroups documentation](https://learn.microsoft.com/en-us/graph/api/directoryobject-checkmembergroups?view=graph-rest-1.0).
+
+Token refresh (auth-server, direct-connect, and dashboard) and token-endpoint logins call
+`POST /v1.0/users/{id}/getMemberGroups` using app-only client credentials, which requires the Microsoft
+Graph **application** permissions `GroupMember.Read.All` and `User.ReadBasic.All` with admin consent.
+Without these permissions, every token refresh returns HTTP `503` (`temporarily_unavailable`), so verify
+the permissions on DEMO before rolling out to production. Scope recomputation runs on every refresh
+regardless of `ENTRA_GROUP_SYNC_ENABLED`, which only controls whether MongoDB group memberships are
+written.
+
+For revoking user access and offboarding procedures, see [User offboarding](user-offboarding.md).
 
 No MongoDB migration or historical user cleanup is required for this change. Keep environment-specific
 user cleanup separate from this rollout.
@@ -74,6 +84,8 @@ user cleanup separate from this rollout.
    database memberships. Only groups with configured IDs may grant scopes; local groups grant none.
 6. Verify an ordinary CLI/MCP login and a requested-scope flow. Client protocols and the abstract
    `groups` claim remain unchanged.
+7. Remove a test user from a role group in Entra, then trigger a refresh-token exchange and confirm the
+   next refresh drops the removed scope (or returns `400 invalid_grant` when no granted scope remains).
 
 A Graph lookup failure produces a `Group resolution failed for provider=entra` log entry and empty
 groups, never a fallback to display-name authorization. Fix Graph availability or configuration and
