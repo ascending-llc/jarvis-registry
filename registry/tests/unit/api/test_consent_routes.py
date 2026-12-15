@@ -207,7 +207,10 @@ def test_regular_and_error_consent_routes_reject_other_payload_type_without_cons
 
 def test_device_consent_approval_rejects_read_only_session_and_marks_denied(
     pending_consent_store: Mock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    initiate_device_layer_a = AsyncMock()
+    monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
     device_codes = {
         "dev-code-1": {
             "user_id": USER_ID,
@@ -254,5 +257,5 @@ def test_device_consent_approval_rejects_read_only_session_and_marks_denied(
     assert response.status_code == 403
     assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
     assert device_codes["dev-code-1"]["status"] == "denied"
-    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
+    initiate_device_layer_a.assert_not_awaited()
     consent_store_mock.grant_client_consent.assert_not_called()

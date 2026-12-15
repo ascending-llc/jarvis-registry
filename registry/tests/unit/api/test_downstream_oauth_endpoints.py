@@ -1901,6 +1901,9 @@ def test_authorization_code_grant_returns_503_when_lookup_unavailable(
         "Identity provider is temporarily unavailable; retry later.",
         status_code=503,
     )
+    # The gate runs after getdel, so the code is already consumed on 503 and the client must restart.
+    redis_mock.getdel.assert_awaited_once_with(downstream_mcp_code_key(CODE))
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
     store_mock.save_refresh_token.assert_not_called()
 
 
