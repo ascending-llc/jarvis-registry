@@ -97,6 +97,10 @@ _STALE_SERVER_ID_MESSAGE = (
     "Run discover_servers with the same query. Use the new result's tool_name, resource_uri "
     "or prompt_name together with its server_id. Never reuse this server_id."
 )
+_SERVER_DISABLED_TEMPLATE = (
+    "MCP server {server_name!r} is currently disabled in Jarvis Registry and cannot be called. "
+    "Do not retry it. Choose another matching discovered candidate or tell the user it is unavailable."
+)
 
 _EMPTY_RESOURCE_MESSAGE = "The resource returned no contents."
 _PROMPT_ROLE_CONVENTION = (
@@ -291,9 +295,10 @@ async def _authorize_server_call(
 ) -> tuple[ExtendedMCPServer, UserContextDict] | CallToolResult:
     """Apply access gates in order, returning an authorized server/user pair or a gateway error.
 
-    Keep consent last: missing identity, stale IDs, ACL denial, declined authorization and disabled
-    tools must stop before pending-consent state is created. ConsentRequiredException is handled
-    by the shared execution pipeline, not converted into an internal failure here.
+    Keep consent last: missing identity, stale IDs, ACL denial, disabled servers, declined
+    authorization and disabled tools must stop before pending-consent state is created.
+    ConsentRequiredException is handled by the shared execution pipeline, not converted into an
+    internal failure here.
     """
     label = _operation_label(operation)
     # 1. Require an authenticated user before accessing server records or authorization stores.
@@ -361,6 +366,16 @@ async def _authorize_server_call(
                     text=f"Access denied: server {server_id!r} is not in your accessible set.",
                 )
             ],
+            isError=True,
+        )
+
+    # 3a. Refuse disabled servers. After the ACL check so only VIEW holders learn the state; before
+    #     declined-authorization and consent so a disabled server never opens a consent flow.
+    if not server.is_enabled:
+        logger.info("%s: server_id=%s is disabled; user_id=%s", label, server_id, user_id)
+        metrics_ctx.set_error_type("server_disabled")
+        return CallToolResult(
+            content=[TextContent(type="text", text=_SERVER_DISABLED_TEMPLATE.format(server_name=server.serverName))],
             isError=True,
         )
 

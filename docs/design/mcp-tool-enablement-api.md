@@ -123,13 +123,11 @@ Disabling a tool takes effect on both discovery paths:
   `CallToolResult` with `isError=true` for a disabled tool, **before any downstream network
   call**.
 
-> **⚠️ Not enforced in direct-connect proxy mode.** Requests that reach a downstream server
-> through the transparent proxy (`/proxy/...`) are **not** filtered against this list — that
-> route only performs ACL and telemetry, and enforcing the denylist there would require
-> intercepting and rewriting the downstream `tools/list` response, breaking its "almost
-> transparent proxy" contract. Treat this list as governing **discovery and the `execute_tool`
-> gateway**, not as a hard capability boundary across every connection mode. This is a known,
-> accepted gap for this version.
+> **ℹ️ Direct-connect proxy behavior.** The direct-connect proxy (`/proxy/server/...`) refuses
+> `tools/call` for any tool in `disabledTools` before forwarding to the downstream server, while
+> its handshake `tools/list` still passes the downstream list through unfiltered to preserve the
+> transparent proxy contract. Treat `disabledTools` as a server-wide execution block across both
+> the gateway and direct-connect proxy, not as a per-user tool permission.
 
 Consistency: MongoDB is authoritative and strongly consistent (`execute_tool` reads it
 directly). The Weaviate `tool_enabled` property is updated best-effort after the write, so a

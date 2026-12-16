@@ -27,7 +27,7 @@ async def get_servers_connection_status(
     oauth_servers = []
     for server in servers:
         oauth = server.mcp_auth_mode == McpAuthMode.OAUTH
-        enabled = (server.config or {}).get("enabled") is True
+        enabled = server.is_enabled
         result[str(server.id)] = {"requires_oauth": oauth, "connection_state": ConnectionState.DISCONNECTED.value}
         if enabled and not oauth:
             result[str(server.id)]["connection_state"] = ConnectionState.CONNECTED.value

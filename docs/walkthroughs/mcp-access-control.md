@@ -7,7 +7,7 @@ description: Test MCP server permissions in Jarvis Registry with two users, dire
 
 **Jarvis Registry checks a caller's role scopes and the registered MCP server's access-control list before its `execute_tool` gateway forwards a call.** Knowing a server ID or tool name does not grant access. This guide shows platform engineers how to compare allowed and denied users, then grant and remove access to the same harmless tool.
 
-The permission boundary here is the **registered server**. Disabling an individual tool is a separate server-wide setting, not a different tool allowlist for each user. The transparent proxy checks server access but does not apply that disabled-tool list.
+The permission boundary here is the **registered server**. Disabling an individual tool is a separate server-wide setting, not a different tool allowlist for each user. The direct-connect proxy refuses `tools/call` for tools on that disabled list before forwarding, while its handshake `tools/list` still passes the downstream list through unfiltered.
 
 The outcomes below are **acceptance criteria to validate on your deployment**, not a report of a completed tenant test. The included local probe checks the sample MCP server; it does not test Registry authentication or authorization.
 
@@ -36,10 +36,11 @@ Use one private test server and two users with the same required gateway scopes.
 |---|---|---|
 | Application role | Allows gateway calls (`mcp-proxy-ops`) or server metadata reads (`servers-read`). | These capabilities do not grant access to a particular server. |
 | Server access-control list (ACL) | Grants access to the particular server; `execute_tool` checks it on every invocation. | Knowing the server ID or discovering it earlier does not grant access. |
-| Disabled tools | A server owner can disable tools for all consumers through normal discovery and `execute_tool`. | This is not a per-user permission, and the transparent proxy does not enforce this list. |
+| Disabled server | A user with `EDIT` can disable a server; the gateway (`execute_tool`, `read_resource`, `get_prompt`, native resource and prompt reads) and the direct proxy then refuse every call to it before forwarding. | It is not per-user, and it does not stop workflow runs already in progress. |
+| Disabled tools | A server owner can disable tools for all consumers through normal discovery, `execute_tool`, and direct-proxy `tools/call`. | This is not a per-user permission, and the direct proxy's handshake `tools/list` still passes the downstream list through unfiltered. |
 | Downstream authorization | The downstream service and the credentials used for the request determine access to business operations and records. | A synthetic server-access test cannot prove record-level permissions in a business system. |
 
-The transparent proxy and the Registry gateway are different execution paths. The proxy checks server ACLs, but does not apply `disabledTools`. Repeat the server-access checks in the connection mode your clients use; do not infer one mode's tool restrictions from another. See the [tool-enablement contract](../design/mcp-tool-enablement-api.md).
+The direct-connect proxy and the Registry gateway are different execution paths. Both check server ACLs and refuse `tools/call` for tools in `disabledTools` before forwarding, though the direct proxy's handshake `tools/list` still passes the downstream list through unfiltered. Repeat the server-access checks in the connection mode your clients use; do not infer one mode's listing or execution behavior from another. See the [tool-enablement contract](../design/mcp-tool-enablement-api.md).
 
 ## Before you start
 
@@ -172,7 +173,7 @@ This replaces the **entire** disabled list. Read and retain the previous list fi
 - Normal `discover_servers` results omit it once the search index reflects the change. Index updates are best-effort, so a result may briefly remain visible; execution reads the server document and should still reject it.
 - After restoring the original disabled list, both users can call the tool again while their server grants remain in place.
 
-The transparent proxy does **not** enforce `disabledTools`. Do not treat hiding or disabling a tool through the Registry gateway as a capability boundary for every client mode. A requirement such as “Alice can call tool A but Bob cannot, while both access this server” needs a separate authorization design; this server-wide switch does not provide it. See [MCP Tool Enablement API](../design/mcp-tool-enablement-api.md).
+The direct-connect proxy also refuses `tools/call` for tools in `disabledTools` before forwarding, though its handshake `tools/list` still passes the downstream list through unfiltered. A requirement such as “Alice can call tool A but Bob cannot, while both access this server” needs a separate authorization design; this server-wide switch does not provide it. See [MCP Tool Enablement API](../design/mcp-tool-enablement-api.md).
 
 ## 6. Record results and restore the test setup
 
@@ -181,7 +182,8 @@ For each acceptance check, retain the user alias, deployed version, client and c
 | Observation | What to check next |
 |---|---|
 | Bob still succeeds after his direct grant is removed | Confirm the authenticated identity, remaining group/public grants, stored group membership, and deployed version. |
-| Search hides the tool but execution succeeds | Identify the connection mode and read back the saved disabled-tool names. |
+| Search hides the tool or direct `tools/list` still shows it | Read back the saved `disabledTools` names and verify whether `tools/call` is refused; the direct proxy's handshake `tools/list` passes the downstream list through unfiltered while refusing `tools/call`. |
+| A disabled tool still executes | Treat this as a defect to report. Identify the connection mode, confirm the deployed version (direct-proxy enforcement requires `asc0.5.21` or later), and read back the saved `disabledTools` names to rule out a name mismatch. |
 | `execute_tool` returns “Service temporarily unavailable” | Investigate ACL lookup availability; this is an operational failure, not proof of a policy denial. |
 | An allowed call produces consent or authentication prompts | Complete the approved authorization flow and repeat before assessing the result. |
 | HTTP status is successful but the tool result is an error | Inspect `isError`, content, and any JSON-RPC error. |

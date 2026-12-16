@@ -75,6 +75,28 @@ async def test_cancel_stops_before_consent_and_execution(
     entry.execute.assert_not_awaited()
 
 
+@pytest.mark.parametrize("kind", ["tool", "resource", "prompt"])
+@pytest.mark.parametrize("action", ["decline", "cancel"])
+@pytest.mark.parametrize("key", list(UrlElicitationInputKey))
+async def test_disabled_server_stops_before_declined_and_consent(
+    monkeypatch: pytest.MonkeyPatch, kind: str, action: str, key: UrlElicitationInputKey
+) -> None:
+    entry = _entry(monkeypatch, kind)
+    disabled_target = _make_server(enabled=False)
+    entry.ctx.request_context.lifespan_context.server_service.get_server_by_id.return_value = disabled_target
+    entry.ctx.input_responses = {key: ElicitResult(action=action)}
+
+    result = await entry.invoke()
+
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert "currently disabled" in result.content[0].text
+    assert "declined or cancelled" not in result.content[0].text
+    entry.store.assert_not_awaited()
+    entry.pending.assert_not_awaited()
+    entry.execute.assert_not_awaited()
+
+
 @pytest.mark.parametrize("kind", ["tool", "resource", "prompt", "agent"])
 @pytest.mark.parametrize("key,action", [(UrlElicitationInputKey.CONSENT, "accept"), ("downstream", "decline")])
 async def test_accept_or_other_input_rechecks_consent(

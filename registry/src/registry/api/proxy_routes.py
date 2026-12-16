@@ -1100,7 +1100,7 @@ async def _prepare_direct_proxy_call(
 def _resolve_direct_proxy_target(call: ProxyCall, server: ExtendedMCPServer) -> str | JSONResponse:
     # Check if server is enabled
     config = server.config or {}
-    if not config.get("enabled", False):
+    if not server.is_enabled:
         return JSONResponse(
             status_code=200,
             content=build_method_error(
@@ -1342,7 +1342,7 @@ async def dynamic_mcp_get_proxy(
 
     # Check if server is enabled
     config = server.config or {}
-    if not config.get("enabled", False):
+    if not server.is_enabled:
         return JSONResponse(
             status_code=404,
             content={

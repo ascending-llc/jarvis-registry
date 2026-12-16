@@ -43,6 +43,7 @@ from registry_pkgs.core.exceptions import (
     UrlElicitationRequiredException,
 )
 from registry_pkgs.models.enums import McpAuthMode
+from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.telemetry.trace_propagation import (
     BAGGAGE_KEY_MCP_SERVER_ID,
     BAGGAGE_KEY_MCP_TOOL_NAME,
@@ -174,20 +175,23 @@ def _make_server(
     server_id: str | None = None,
     disabled_tools: list[str] | None = None,
     auth_mode: McpAuthMode = McpAuthMode.NONE,
+    enabled: object = True,
 ):
     oid = PydanticObjectId(server_id) if server_id else PydanticObjectId()
     disabled = disabled_tools or []
+    config: dict[str, Any] = {
+        "enabled": enabled,
+        "requiresInit": False,
+        "type": "streamable-http",
+        "url": "https://example.com/mcp",
+    }
     return SimpleNamespace(
         id=oid,
         mcp_auth_mode=auth_mode,
         path="/github",
         serverName="github",
-        config={
-            "enabled": True,
-            "requiresInit": False,
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-        },
+        config=config,
+        is_enabled=ExtendedMCPServer.is_enabled.fget(SimpleNamespace(config=config)),
         registryDisabledTools=disabled,
         is_tool_disabled=lambda name: name in disabled,
     )
@@ -1628,6 +1632,116 @@ async def test_shared_authorization_order_and_short_circuits(
         lifespan.pending_consent_store.save.assert_not_awaited()
     if not isinstance(operation, ToolCall):
         srv.is_tool_disabled.assert_not_called()
+
+
+async def test_disabled_server_refused_before_consent_and_downstream(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: DownstreamOperation,
+) -> None:
+    server_id = str(PydanticObjectId())
+    ctx = _make_ctx(accessible_server_ids=[server_id])
+    lifespan = ctx.request_context.lifespan_context
+    lifespan.server_service.get_server_by_id.return_value = _make_server(server_id, enabled=False)
+    downstream = AsyncMock()
+    monkeypatch.setattr(server, "_call_with_oauth_recovery", downstream)
+    count = Mock()
+    monkeypatch.setattr(server, "record_server_request", count)
+    metrics_ctx = Mock()
+    caplog.set_level("INFO", logger="registry.mcpgw.tools.server")
+
+    auth_result = await server._authorize_server_call(ctx, operation, server_id, metrics_ctx)
+    assert isinstance(auth_result, CallToolResult)
+    assert auth_result.is_error is True
+    assert isinstance(auth_result.content[0], TextContent)
+    assert "'github'" in auth_result.content[0].text
+    assert "disabled" in auth_result.content[0].text.lower()
+    metrics_ctx.set_error_type.assert_called_once_with("server_disabled")
+    assert f"server_id={server_id} is disabled" in caplog.text
+    if isinstance(operation, ResourceRead):
+        assert operation.uri not in caplog.text
+    elif isinstance(operation, PromptGet) and operation.arguments:
+        for arg_value in operation.arguments.values():
+            assert arg_value not in caplog.text
+
+    result = await _invoke_operation(ctx, operation, server_id)
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert isinstance(result.content[0], TextContent)
+    assert "'github'" in result.content[0].text
+    assert "disabled" in result.content[0].text.lower()
+    downstream.assert_not_awaited()
+    count.assert_not_called()
+    lifespan.consent_store.has_server_consent.assert_not_awaited()
+    lifespan.pending_consent_store.save.assert_not_awaited()
+
+
+async def test_acl_denied_precedes_disabled_server(operation: DownstreamOperation) -> None:
+    server_id = str(PydanticObjectId())
+    ctx = _make_ctx(accessible_server_ids=[])
+    ctx.request_context.lifespan_context.server_service.get_server_by_id.return_value = _make_server(
+        server_id, enabled=False
+    )
+
+    result = await _invoke_operation(ctx, operation, server_id)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert isinstance(result.content[0], TextContent)
+    assert "Access denied" in result.content[0].text
+    assert "disabled" not in result.content[0].text.lower()
+
+
+async def test_disabled_server_precedes_disabled_tool() -> None:
+    server_id = str(PydanticObjectId())
+    ctx = _make_ctx(accessible_server_ids=[server_id])
+    ctx.request_context.lifespan_context.server_service.get_server_by_id.return_value = _make_server(
+        server_id, disabled_tools=["tavily_search"], enabled=False
+    )
+
+    result = await _invoke_operation(ctx, ToolCall("tavily_search", {}), server_id)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert isinstance(result.content[0], TextContent)
+    assert "MCP server 'github' is currently disabled" in result.content[0].text
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"requiresInit": False, "type": "streamable-http", "url": "https://example.com/mcp"},
+        {"enabled": "true", "requiresInit": False, "type": "streamable-http", "url": "https://example.com/mcp"},
+    ],
+    ids=["missing_enabled", "string_true"],
+)
+async def test_disabled_server_strict_enabled_rule(
+    operation: DownstreamOperation,
+    config: dict[str, Any],
+) -> None:
+    server_id = str(PydanticObjectId())
+    ctx = _make_ctx(accessible_server_ids=[server_id])
+    srv = SimpleNamespace(
+        id=PydanticObjectId(server_id),
+        mcp_auth_mode=McpAuthMode.NONE,
+        path="/github",
+        serverName="github",
+        config=config,
+        is_enabled=ExtendedMCPServer.is_enabled.fget(SimpleNamespace(config=config)),
+        registryDisabledTools=[],
+        is_tool_disabled=lambda _name: False,
+    )
+    ctx.request_context.lifespan_context.server_service.get_server_by_id.return_value = srv
+    metrics_ctx = Mock()
+
+    result = await server._authorize_server_call(ctx, operation, server_id, metrics_ctx)
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is True
+    assert isinstance(result.content[0], TextContent)
+    assert "'github'" in result.content[0].text
+    assert "disabled" in result.content[0].text.lower()
+    metrics_ctx.set_error_type.assert_called_once_with("server_disabled")
 
 
 @pytest.mark.parametrize("failure", ["unsupported_transport", "auth_changed", "native", "rendered_error"])
