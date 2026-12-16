@@ -54,12 +54,12 @@ MISSING_PROXY_OPS_DETAIL = {"detail": "Your account does not have MCP proxy acce
 IDP_UNAVAILABLE_DETAIL = {"detail": "Identity provider is temporarily unavailable; retry later."}
 
 
-def _session_user(user_id: str = USER_A, scopes: list[str] | None = None) -> dict:
+def _session_user(user_id: str = USER_A) -> dict:
     return {
         "user_id": user_id,
         "username": "alice",
         "groups": [],
-        "scopes": list(REGISTRY_APP_SESSION_SCOPES) if scopes is None else scopes,
+        "scopes": list(REGISTRY_APP_SESSION_SCOPES),
         "auth_method": "traditional",
         "provider": "local",
         "auth_source": "jwt_session_auth",
