@@ -23,6 +23,7 @@ from registry_pkgs.directory import (
     AuthorizationLookupUnavailableError,
     CurrentAuthorization,
     UserAuthorizationResolver,
+    UserNoLongerAuthorizedError,
 )
 
 USER_ID = "507f1f77bcf86cd799439011"
@@ -273,39 +274,44 @@ def _device_approval_fixture(
     return client, device_codes, consent_store_mock
 
 
-def test_device_consent_approval_rejects_user_without_live_proxy_ops_and_marks_denied(
+MISSING_PROXY_OPS_DETAIL = {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+IDP_UNAVAILABLE_DETAIL = {"detail": "Identity provider is temporarily unavailable; retry later."}
+
+
+@pytest.mark.parametrize(
+    ("resolver_scopes", "resolver_error", "status_code", "detail", "device_status"),
+    [
+        pytest.param(["user-read"], None, 403, MISSING_PROXY_OPS_DETAIL, "denied", id="missing-scope"),
+        pytest.param(
+            None, UserNoLongerAuthorizedError("offboarded"), 403, MISSING_PROXY_OPS_DETAIL, "denied", id="offboarded"
+        ),
+        pytest.param(
+            None, AuthorizationLookupUnavailableError("idp down"), 503, IDP_UNAVAILABLE_DETAIL, "failed", id="idp-down"
+        ),
+    ],
+)
+def test_device_consent_approval_rejection_records_device_status(
     pending_consent_store: Mock,
     monkeypatch: pytest.MonkeyPatch,
+    resolver_scopes: list[str] | None,
+    resolver_error: Exception | None,
+    status_code: int,
+    detail: dict,
+    device_status: str,
 ) -> None:
+    """A 403 marks the device code denied; a 503 (IdP outage) marks it failed, not denied."""
     initiate_device_layer_a = AsyncMock()
     monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
-    resolver = _resolver_stub(scopes=["user-read"])
+    resolver = _resolver_stub(scopes=resolver_scopes)
+    if resolver_error is not None:
+        resolver.resolve.side_effect = resolver_error
     client, device_codes, consent_store_mock = _device_approval_fixture(pending_consent_store, resolver)
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "nonce-device"})
 
-    assert response.status_code == 403
-    assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
-    assert device_codes["dev-code-1"]["status"] == "denied"
+    assert response.status_code == status_code
+    assert response.json() == detail
+    assert device_codes["dev-code-1"]["status"] == device_status
     resolver.resolve.assert_awaited_once_with(USER_ID)
-    initiate_device_layer_a.assert_not_awaited()
-    consent_store_mock.grant_client_consent.assert_not_called()
-
-
-def test_device_consent_approval_marks_failed_when_idp_unavailable(
-    pending_consent_store: Mock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    initiate_device_layer_a = AsyncMock()
-    monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
-    resolver = _resolver_stub()
-    resolver.resolve.side_effect = AuthorizationLookupUnavailableError("idp down")
-    client, device_codes, consent_store_mock = _device_approval_fixture(pending_consent_store, resolver)
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "nonce-device"})
-
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Identity provider is temporarily unavailable; retry later."}
-    assert device_codes["dev-code-1"]["status"] == "failed"
     initiate_device_layer_a.assert_not_awaited()
     consent_store_mock.grant_client_consent.assert_not_called()
