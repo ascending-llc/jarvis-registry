@@ -312,8 +312,13 @@ class ExtendedMCPServer(GuardedDocumentMixin, MCPServer):
         ]
 
     @property
-    def _config_enabled(self) -> bool:
-        """Return the enabled flag from config, defaulting to False if absent or not a bool."""
+    def is_enabled(self) -> bool:
+        """Return whether this server is enabled.
+
+        Single rule for per-call enabled checks, matching the ``{"config.enabled": True}`` query filters:
+        True only when ``config["enabled"]`` is the boolean ``True``; missing key, ``None`` config or
+        any non-bool value is False.
+        """
         return (
             bool(self.config.get("enabled")) if self.config and isinstance(self.config.get("enabled"), bool) else False
         )
@@ -476,7 +481,7 @@ class ExtendedMCPServer(GuardedDocumentMixin, MCPServer):
 
     def _get_base_metadata(self, entity_type: MCPEntityType) -> dict[str, Any]:
         """Get base metadata shared by all document types."""
-        enabled = self._config_enabled
+        enabled = self.is_enabled
 
         metadata = {
             "collection": self.COLLECTION_NAME,
@@ -509,7 +514,7 @@ class ExtendedMCPServer(GuardedDocumentMixin, MCPServer):
         triggers a full rebuild — they never reach this path.
         """
         meta: dict[str, Any] = {
-            "enabled": self._config_enabled,
+            "enabled": self.is_enabled,
             "tags": list(self.tags) if self.tags else [],
         }
         revision = resource_capture_revision(self.config)
