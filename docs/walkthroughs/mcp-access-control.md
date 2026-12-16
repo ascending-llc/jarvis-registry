@@ -183,6 +183,7 @@ For each acceptance check, retain the user alias, deployed version, client and c
 |---|---|
 | Bob still succeeds after his direct grant is removed | Confirm the authenticated identity, remaining group/public grants, stored group membership, and deployed version. |
 | Search hides the tool or direct `tools/list` still shows it | Read back the saved `disabledTools` names and verify whether `tools/call` is refused; the direct proxy's handshake `tools/list` passes the downstream list through unfiltered while refusing `tools/call`. |
+| A disabled tool still executes | Treat this as a defect to report. Identify the connection mode, confirm the deployed version (direct-proxy enforcement requires `asc0.5.21` or later), and read back the saved `disabledTools` names to rule out a name mismatch. |
 | `execute_tool` returns “Service temporarily unavailable” | Investigate ACL lookup availability; this is an operational failure, not proof of a policy denial. |
 | An allowed call produces consent or authentication prompts | Complete the approved authorization flow and repeat before assessing the result. |
 | HTTP status is successful but the tool result is an error | Inspect `isError`, content, and any JSON-RPC error. |
