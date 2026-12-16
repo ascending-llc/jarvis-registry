@@ -36,7 +36,7 @@ from .tools.utils import _extract_authenticated_user_context
 
 logger = logging.getLogger(__name__)
 
-_INVALID_PARAMS_ERROR_TYPES = frozenset({"server_not_found", "access_denied"})
+_INVALID_PARAMS_ERROR_TYPES = frozenset({"server_not_found", "access_denied", "server_disabled"})
 _DEFAULT_GATEWAY_ERROR_MESSAGE = "Gateway request failed"
 _MISSING_USER_CONTEXT_MESSAGE = "Authentication required: missing user context."
 _SERVICE_UNAVAILABLE_MESSAGE = "Service temporarily unavailable. Please try again later."

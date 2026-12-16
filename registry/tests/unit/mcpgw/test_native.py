@@ -88,6 +88,7 @@ def test_native_renderer_preserves_contents_and_merges_meta(contents: list) -> N
     [
         ("server_not_found", -32602),
         ("access_denied", -32602),
+        ("server_disabled", -32602),
         ("unauthenticated", -32603),
         ("acl_lookup_failed", -32603),
         ("authorization_declined", -32603),
