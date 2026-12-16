@@ -15,6 +15,7 @@ import pytest
 from beanie.odm.settings.document import DocumentSettings
 from beanie.odm.utils.dump import get_dict, get_top_level_nones
 
+from registry_pkgs.models.enums import MCPEntityType
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.models.mcp_server_oauth import RegistryOAuthClient, RegistryOAuthState
 
@@ -98,3 +99,32 @@ def test_is_bound_to_compares_server_url() -> None:
 
     assert state.is_bound_to("https://mcp.example.com/mcp")
     assert not state.is_bound_to("https://mcp.example.com/v2/mcp")
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"enabled": True}, True),
+        ({"enabled": False}, False),
+        ({}, False),
+        (None, False),
+        ({"enabled": "true"}, False),
+        ({"enabled": 1}, False),
+    ],
+)
+def test_is_enabled_requires_boolean_true(config: dict[str, object] | None, expected: bool) -> None:
+    server = (
+        ExtendedMCPServer.model_construct(serverName="example", normalizedServerName="example", config=None)
+        if config is None
+        else ExtendedMCPServer.model_validate(_document(config=config))
+    )
+
+    assert server.is_enabled is expected
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_base_metadata_enabled_follows_is_enabled(enabled: bool) -> None:
+    server = ExtendedMCPServer.model_validate(_document(config={"enabled": enabled}))
+
+    assert server._get_base_metadata(MCPEntityType.TOOL)["enabled"] is enabled
+    assert server.mutable_metadata()["enabled"] is enabled

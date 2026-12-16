@@ -49,7 +49,7 @@ from registry_pkgs.oauth.schemas import (
 from registry_pkgs.oauth.token_service import TokenService
 from registry_pkgs.oauth.types import ClientBranding
 
-from ....auth.dependencies import CurrentUser, effective_scopes_from_context
+from ....auth.dependencies import CurrentUser
 from ....constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
 from ....core.config import settings
 from ....core.mcp_client import get_oauth_metadata_from_server
@@ -765,12 +765,6 @@ async def _build_downstream_authorize_redirect(
             detail="user_id does not match the authenticated session",
         )
 
-    if DownstreamOAuthConstants.PROXY_OPS_SCOPE not in effective_scopes_from_context(user_context):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=_MISSING_PROXY_OPS_DETAIL,
-        )
-
     _validate_downstream_authorize_params(response_type, code_challenge_method, redirect_uri)
 
     registered_path = await server_service.extract_server_path(f"/{server_path}")
@@ -899,6 +893,7 @@ async def downstream_oauth_authorize(
     store: DownstreamOAuthStoreProtocol = Depends(get_oauth_state_store),
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
+    authorization_resolver: UserAuthorizationResolver = Depends(get_authorization_resolver),
 ) -> RedirectResponse:
     """Per-server downstream OAuth authorization endpoint (Layer B: registry-as-AS).
 
@@ -906,6 +901,9 @@ async def downstream_oauth_authorize(
     provider, and 302-redirects the browser there.
     """
     try:
+        # Live lookup on the session's user_id: dashboard sessions never carry mcp-proxy-ops
+        # (the registry_app client's scope limit removes it).
+        await _require_browser_proxy_ops(authorization_resolver, user_context["user_id"])
         return await _build_downstream_authorize_redirect(
             user_id=user_id,
             server_path=server_path,
@@ -974,6 +972,7 @@ async def _resolve_downstream_consent_grant(
 _MISSING_PROXY_OPS_GRANT_DESCRIPTION = (
     "No MCP proxy permission is currently assigned to this account. Please sign in again."
 )
+_IDP_UNAVAILABLE_DETAIL = "Identity provider is temporarily unavailable; retry later."
 
 
 async def _require_current_proxy_ops(
@@ -990,7 +989,7 @@ async def _require_current_proxy_ops(
         logger.warning("[Downstream OAuth] IdP lookup unavailable during token grant: user_id=%s", user_id)
         return _oauth_token_error(
             "temporarily_unavailable",
-            "Identity provider is temporarily unavailable; retry later.",
+            _IDP_UNAVAILABLE_DETAIL,
             status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
@@ -998,6 +997,27 @@ async def _require_current_proxy_ops(
         logger.warning("[Downstream OAuth] rejecting token grant: user_id=%s lacks mcp-proxy-ops", user_id)
         return _oauth_token_error("invalid_grant", _MISSING_PROXY_OPS_GRANT_DESCRIPTION)
     return None
+
+
+async def _require_browser_proxy_ops(resolver: UserAuthorizationResolver, user_id: str) -> None:
+    """Verify via live IdP lookup that ``user_id`` currently holds ``mcp-proxy-ops``.
+
+    Browser-route counterpart of ``_require_current_proxy_ops``: raises ``HTTPException`` with the
+    Registry's ``{"detail": ...}`` shape (403 when the scope is missing, 503 when the IdP is down)
+    instead of returning an RFC 6749 token error.
+    """
+    try:
+        current = await resolver.resolve(user_id)
+    except UserNoLongerAuthorizedError as e:
+        logger.warning("[Downstream OAuth] rejecting browser request: user_id=%s no longer authorized", user_id)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_MISSING_PROXY_OPS_DETAIL) from e
+    except AuthorizationLookupUnavailableError as e:
+        logger.warning("[Downstream OAuth] IdP lookup unavailable during browser request: user_id=%s", user_id)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_IDP_UNAVAILABLE_DETAIL) from e
+
+    if DownstreamOAuthConstants.PROXY_OPS_SCOPE not in current.scopes:
+        logger.warning("[Downstream OAuth] rejecting browser request: user_id=%s lacks mcp-proxy-ops", user_id)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_MISSING_PROXY_OPS_DETAIL)
 
 
 def _mint_downstream_access_token(user_id: str, client_id: str, server_path: str) -> str:

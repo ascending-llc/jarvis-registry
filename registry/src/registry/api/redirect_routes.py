@@ -12,14 +12,20 @@ from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi import APIRouter, Cookie, Depends, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from registry_pkgs.core.client_categories import resolve_granted_scopes
 from registry_pkgs.core.egress import internal_httpx2_client
 from registry_pkgs.core.jwt_utils import decode_jwt
-from registry_pkgs.core.scopes import filter_known_groups, map_groups_to_scopes
+from registry_pkgs.core.scopes import filter_known_groups
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    UserAuthorizationResolver,
+    UserNoLongerAuthorizedError,
+)
 from registry_pkgs.oauth.user_service import UserService
 
 from ..constants import MAX_RETURN_PATH_LENGTH
 from ..core.config import settings
-from ..deps import check_if_https, get_user_service
+from ..deps import check_if_https, get_authorization_resolver, get_user_service
 from ..utils.crypto_utils import (
     ABSOLUTE_SESSION_EXPIRES_SECONDS,
     REFRESH_TOKEN_EXPIRES_SECONDS,
@@ -424,6 +430,7 @@ async def refresh_token(
     request: Request,
     refresh: Annotated[str | None, Cookie(alias=settings.refresh_cookie_name)] = None,
     is_https: bool = Depends(check_if_https),
+    resolver: UserAuthorizationResolver = Depends(get_authorization_resolver),
 ):
     """
     Refresh access token using refresh token from cookie.
@@ -478,29 +485,40 @@ async def refresh_token(
 
         user_id, username = identity
 
-        # Extract groups and scopes from refresh token
-        groups = _get_string_list_claim(refresh_claims, "groups")
-        scope_string = refresh_claims.get("scope", "")
-        scopes = scope_string.split() if scope_string else []
+        try:
+            current = await resolver.resolve(user_id)
+        except UserNoLongerAuthorizedError:
+            logger.info("User %s is no longer authorized during dashboard refresh; clearing session", user_id)
+            response = JSONResponse(status_code=401, content={"detail": "Session expired, please log in again"})
+            _delete_auth_cookies(response)
+            return response
+        except AuthorizationLookupUnavailableError:
+            logger.warning("Authorization lookup unavailable during dashboard refresh for user %s", user_id)
+            return JSONResponse(status_code=503, content={"detail": "Identity provider is temporarily unavailable"})
 
-        # If no scopes but has groups, map groups to scopes
-        if not scopes and groups:
-            scopes = map_groups_to_scopes(groups)
-            logger.info(f"Mapped refresh token groups {groups} to scopes: {scopes}")
+        groups = current.scope_groups
+        scopes = resolve_granted_scopes(
+            settings.jwt_token_config.registry_client_id,
+            current.scopes,
+            settings.jwt_token_config,
+        )
+        role = current.user.role
+        email = current.user.email or ""
 
-        role = refresh_claims.get("role", "user")
-        email = refresh_claims.get("email", "")
-
-        logger.info(f"Refresh token valid for user {username} ({auth_method}), generating new access token")
-        logger.debug(f"User groups from refresh token: {groups}, scopes: {scopes}")
+        logger.info("Refresh token valid for user %s (%s), generating new access token", username, auth_method)
+        logger.debug("Recomputed user groups for refresh: %s, scopes: %s", groups, scopes)
 
         # Validate that we have the required information
         if not scopes:
-            logger.warning(f"Refresh token for user {username} has no scopes (groups: {groups}), cannot refresh")
-            response = JSONResponse(
-                status_code=401, content={"detail": "Refresh token missing required scopes information"}
+            logger.warning(
+                "Recomputed authorization for user %s has no scopes (groups: %s), cannot refresh",
+                username,
+                groups,
             )
-            # Clear cookies when refresh token is missing required information
+            response = JSONResponse(
+                status_code=401, content={"detail": "No permissions are currently assigned to this account"}
+            )
+            # Clear cookies when the user has no assigned permissions
             _delete_auth_cookies(response)
             return response
 

@@ -209,7 +209,7 @@ class ExternalVectorSearchService(VectorSearchService):
                 "description": config.get("description", ""),
                 "title": config.get("title", server.serverName),
                 "tags": server.tags or [],
-                "is_enabled": config.get("enabled", False),
+                "is_enabled": server.is_enabled,
                 "numTools": server.numTools,
                 "numStars": server.numStars,
             }

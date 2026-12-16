@@ -53,6 +53,7 @@ from registry.mcpgw.tools import server as server_tools
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.exceptions import UrlElicitationRequiredException
 from registry_pkgs.core.jwt_tokens import mint_managed_agent_token
+from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from tests.mcp_downstream_support import sdk_endpoint
 
 pytestmark = [pytest.mark.integration]
@@ -83,13 +84,20 @@ def _no_downstream_auth_headers(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(server_tools, "build_authenticated_headers", _passthrough)
 
 
-def _server_doc() -> SimpleNamespace:
+def _server_doc(enabled: object = True) -> SimpleNamespace:
+    config: dict[str, Any] = {
+        "enabled": enabled,
+        "requiresInit": False,
+        "type": "streamable-http",
+        "url": "https://downstream.example/mcp",
+    }
     return SimpleNamespace(
         id=PydanticObjectId(SERVER_ID),
         path="/github",
         serverName="github",
         mcp_auth_mode=server_tools.McpAuthMode.NONE,
-        config={"requiresInit": False, "type": "streamable-http", "url": "https://downstream.example/mcp"},
+        config=config,
+        is_enabled=ExtendedMCPServer.is_enabled.fget(SimpleNamespace(config=config)),
         is_tool_disabled=lambda _name: False,
     )
 
@@ -957,8 +965,55 @@ async def test_returned_link_native_read_and_consent_retry(
         assert [r["params"]["uri"] for r in downstream.messages if r["method"] == "resources/read"] == [uri]
 
 
+@pytest.mark.parametrize("version", ["2025-11-25", _MODERN_VERSION])
+@pytest.mark.parametrize("tool", ["execute_tool", "read_resource", "get_prompt"])
+async def test_disabled_server_refused_by_all_public_tools(
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    tool: str,
+) -> None:
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", version == _MODERN_VERSION)
+    if tool == "execute_tool":
+        arguments: dict[str, Any] = {"server_id": SERVER_ID, "tool_name": "search", "arguments": {}}
+    elif tool == "read_resource":
+        arguments = {"server_id": SERVER_ID, "resource_uri": "test://doc"}
+    else:
+        arguments = {"server_id": SERVER_ID, "prompt_name": "greet", "arguments": {"name": "Ada"}}
+
+    async with sdk_endpoint() as downstream:
+        container = _container_stub(FakeServer(), has_consent=True, downstream_transport=downstream)
+        container.server_service.get_server_by_id.return_value = _server_doc(enabled=False)
+        app = _make_pod(container)
+        async with app.router.lifespan_context(app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://localhost") as pod:
+                params: dict[str, Any] = {"name": tool, "arguments": arguments}
+                headers = dict(auth_headers)
+                if version == _MODERN_VERSION:
+                    params["_meta"] = _modern_meta(url_elicitation=False)
+                    headers = {**_modern_headers(auth_headers), "MCP-Name": tool}
+                response = await pod.post(
+                    _MCP_PATH,
+                    headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+                )
+                assert response.status_code == 200, response.text
+                message = (
+                    response.json()
+                    if response.headers.get("content-type", "").startswith("application/json")
+                    else _sse_messages(response.text)[-1]
+                )
+                result = message["result"]
+                assert result.get("isError") is True
+                assert "currently disabled" in result["content"][0]["text"]
+        assert downstream.count("tools/call") == 0
+        assert downstream.count("resources/read") == 0
+        assert downstream.count("prompts/get") == 0
+
+
 @pytest.mark.parametrize(
-    "gate,code", [("stale", -32602), ("denied", -32602), ("consent", -32042), ("fallback", -32603)]
+    "gate,code",
+    [("stale", -32602), ("denied", -32602), ("disabled", -32602), ("consent", -32042), ("fallback", -32603)],
 )
 async def test_native_read_access_errors(
     gate: str, code: int, auth_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
@@ -972,6 +1027,8 @@ async def test_native_read_access_errors(
             container.server_service.get_server_by_id.return_value = None
         elif gate == "denied":
             container.acl_service.get_accessible_resource_ids.return_value = set()
+        elif gate == "disabled":
+            container.server_service.get_server_by_id.return_value = _server_doc(enabled=False)
 
         async def consent(context: ClientRequestContext, params: ElicitRequestParams) -> ElicitResult:
             return ElicitResult(action="accept")
@@ -1141,6 +1198,39 @@ async def test_native_prompts_list_and_get_end_to_end(
         native_call = next(message for message in downstream.messages if message["method"] == "prompts/get")
         assert native_call["params"]["name"] == "greet"
         assert native_call["params"]["arguments"] == {"name": "Ada"}
+
+
+@pytest.mark.parametrize("modern", [False, True])
+async def test_native_prompts_get_refuses_disabled_server_after_catalog_load(
+    modern: bool,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.shared.exceptions import MCPError
+
+    from registry.services.server_service import PromptCatalogServer
+
+    monkeypatch.setattr(settings, "mcpgw_modern_protocol_enabled", modern)
+    async with sdk_endpoint() as downstream:
+        container = _container_stub(FakeServer(), has_consent=True, downstream_transport=downstream)
+        container.server_service.list_prompt_catalog = AsyncMock(
+            return_value=[
+                PromptCatalogServer(
+                    server_id=SERVER_ID,
+                    server_name="GitHub",
+                    normalized_server_name="github",
+                    prompts=[{"name": "greet", "description": "Greet a user"}],
+                )
+            ]
+        )
+        container.server_service.get_server_by_id.return_value = _server_doc(enabled=False)
+
+        async with _sdk_client(container, auth_headers, mode="auto") as client:
+            with pytest.raises(MCPError) as caught:
+                await client.get_prompt("github__greet", {"name": "Ada"})
+            assert caught.value.code == -32602
+            assert "currently disabled" in caught.value.message
+        assert downstream.count("prompts/get") == 0
 
 
 @pytest.mark.parametrize("modern", [False, True])
