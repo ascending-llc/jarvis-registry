@@ -18,9 +18,6 @@ on:
         type: boolean
         required: false
         default: false
-    secrets:
-      GH_COPILOT_KEY:
-        required: true
 
 permissions:
   contents: read
@@ -29,19 +26,11 @@ jobs:
   prepare-artifacts:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      schema_version: ${{ steps.schema.outputs.schema-version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-
-      - name: Get latest schema version
-        id: schema
-        uses: ./.github/actions/get-schema-version
-        with:
-          github-token: ${{ secrets.GH_COPILOT_KEY }}
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0

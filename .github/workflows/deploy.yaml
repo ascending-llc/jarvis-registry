@@ -30,8 +30,6 @@ jobs:
     uses: ./.github/workflows/build-images-reusable.yaml
     with:
       tag_as_latest: ${{ github.ref == 'refs/heads/main' }}
-    secrets:
-      GH_COPILOT_KEY: ${{ secrets.GH_COPILOT_KEY }}
 
   deploy:
     runs-on: ubuntu-latest

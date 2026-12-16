@@ -68,8 +68,6 @@ jobs:
     with:
       git_ref:     ${{ needs.bump-version-and-tag.outputs.new_tag }}
       version_tag: ${{ needs.bump-version-and-tag.outputs.new_tag }}
-    secrets:
-      GH_COPILOT_KEY: ${{ secrets.GH_COPILOT_KEY }}
 
   publish-chart:
     name: Package and Push Helm Chart

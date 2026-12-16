@@ -5,8 +5,10 @@
 #
 # docs.yml and gitnexus-index.yml are excluded: they publish on every push to main and no PR check
 # runs them, so a bump could not be tested before it ran with their credentials. Bump them by hand.
-# The manual workflows (deploy, tag_build_images, create_release, release_changelog) are included but
-# are not run by PR checks either, so run them once after merging a bump that touches them.
+# These are included but PR checks do not run them either: deploy, build-images-reusable,
+# tag_build_images, create_release, release_changelog, e2e-quickstart and terraform-deploy. Run the
+# affected workflow before the next release. terraform-deploy matters most: other repositories call it
+# at a release tag, so a bad bump ships to them.
 version: 2
 updates:
   - package-ecosystem: github-actions
