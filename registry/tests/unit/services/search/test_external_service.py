@@ -110,14 +110,16 @@ def _service_returning(docs: list[dict]) -> ExternalVectorSearchService:
     return ExternalVectorSearchService(mcp_server_repo=repo)
 
 
-def _fake_server(*, enabled: bool):
+def _fake_server(*, enabled: object = True, config: dict | None = None):
+    config = {"enabled": enabled, "title": "Test", "description": "desc"} if config is None else config
     return SimpleNamespace(
         serverName="test-server",
         path="/test",
         tags=["t"],
         numTools=2,
         numStars=0,
-        config={"enabled": enabled, "title": "Test", "description": "desc"},
+        config=config,
+        is_enabled=ExtendedMCPServer.is_enabled.fget(SimpleNamespace(config=config)),
     )
 
 
@@ -142,9 +144,17 @@ def test_servers_to_results_disabled_when_config_enabled_false():
 
 def test_servers_to_results_disabled_when_enabled_missing():
     service = _service()
-    server = SimpleNamespace(serverName="s", path="/s", tags=[], numTools=0, numStars=0, config={"title": "t"})
+    server = _fake_server(config={"title": "t"})
 
     results = service._servers_to_results([server])
+
+    assert results[0]["is_enabled"] is False
+
+
+def test_servers_to_results_requires_boolean_enabled():
+    service = _service()
+
+    results = service._servers_to_results([_fake_server(enabled="true")])
 
     assert results[0]["is_enabled"] is False
 

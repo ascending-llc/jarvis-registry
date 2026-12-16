@@ -10,15 +10,18 @@ from registry.services.oauth.connection_status_service import (
 )
 from registry.services.oauth.status_resolver import ConnectionStatusResolver
 from registry_pkgs.models.enums import McpAuthMode
+from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.oauth.flow_state_manager import FlowStateManager
 from registry_pkgs.oauth.schemas import OAuthFlow, OAuthFlowStatus
 
 
-def server(index: int, *, oauth: bool = True, enabled: bool = True):
+def server(index: int, *, oauth: bool = True, enabled: object = True):
+    config = {"enabled": enabled}
     return SimpleNamespace(
         id=str(index),
         serverName=f"server-{index}",
-        config={"enabled": enabled},
+        config=config,
+        is_enabled=ExtendedMCPServer.is_enabled.fget(SimpleNamespace(config=config)),
         mcp_auth_mode=McpAuthMode.OAUTH if oauth else McpAuthMode.NONE,
     )
 
