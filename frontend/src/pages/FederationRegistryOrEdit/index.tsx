@@ -123,7 +123,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
   const canManageProvider = isGithubSource ? canWriteSkillSync : canWriteFederations;
   const canEditProvider = canManageProvider && !!permissions?.EDIT;
   const canDeleteProvider = canManageProvider && !!permissions?.DELETE;
-  const canShareProvider = (isGithubSource || canShareFederations) && !!permissions?.SHARE;
+  const canShareProvider = (isGithubSource ? canWriteSkillSync : canShareFederations) && !!permissions?.SHARE;
   const viewRequested = searchParams.get('isReadOnly') === 'true';
   const isReadOnly = viewRequested || (isEditMode && !canEditProvider);
   const isGithubForm = formData.providerType === 'github';

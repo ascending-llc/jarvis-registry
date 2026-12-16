@@ -569,6 +569,10 @@ skill-sync-write:
   - action: skill_sync_oauth_callback
     method: GET
     endpoint: /skill-sync-sources/oauth/callback
+  # More specific than the generic acl-write rule, so it takes precedence for skill sync sources.
+  - action: share_skill_sync_source
+    method: PUT
+    endpoint: /permissions/skillSyncSource/{resource_id}
 
 models-read:
   description: "View registered model sources and the current default workflow, embedding, and skill-scan model selection."

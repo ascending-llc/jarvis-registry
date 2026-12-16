@@ -499,7 +499,10 @@ describe('external provider access', () => {
     renderAt('/federation-edit?id=src-1&provider=github&status=connected');
 
     expect((await descriptionInput()).hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('button', { name: 'Share external provider' })).toBeTruthy();
+    // Sharing a GitHub source needs skill-sync-write as well as the SHARE ACL.
+    expect(screen.queryByRole('button', { name: 'Share external provider' }) !== null).toBe(
+      scopes.includes('skill-sync-write'),
+    );
     for (const name of ['Update', 'Sync', 'Test Connection', 'Delete external provider', 'Reconnect GitHub']) {
       expect(screen.queryByRole('button', { name })).toBeNull();
     }

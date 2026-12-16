@@ -1082,6 +1082,7 @@ class TestRealScopesConfigSkills:
             ("POST", "/skill-sync-sources/source/sync"),
             ("GET", "/skill-sync-sources/source/oauth/initiate"),
             ("GET", "/skill-sync-sources/oauth/callback"),
+            ("PUT", "/permissions/skillSyncSource/source"),
         ],
     )
     def test_skill_sync_management_requires_its_own_scope(self, method: str, path: str) -> None:
@@ -1089,6 +1090,12 @@ class TestRealScopesConfigSkills:
         assert middleware._has_permission(["skill-sync-write"], path, method)
         assert not middleware._has_permission(["skills-write"], path, method)
         assert not middleware._has_permission(["skills-read", "user-read"], path, method)
+
+    def test_generic_acl_write_cannot_share_skill_sync_source(self) -> None:
+        middleware = ScopePermissionMiddleware(FastAPI())
+        assert not middleware._has_permission(["acl-write"], "/permissions/skillSyncSource/source", "PUT")
+        assert middleware._has_permission(["acl-write"], "/permissions/skill/source", "PUT")
+        assert middleware._has_permission(["acl-read"], "/permissions/skillSyncSource/source", "GET")
 
     def test_mcp_callback_keeps_user_read_scope(self) -> None:
         middleware = ScopePermissionMiddleware(FastAPI())

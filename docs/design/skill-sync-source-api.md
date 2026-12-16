@@ -582,6 +582,7 @@ must sign out and back in to receive `skill-sync-write`.
 | `POST /{id}/sync` (including dry runs) | `skill-sync-write` | EDIT |
 | `GET /{id}/oauth/initiate` | `skill-sync-write` | EDIT |
 | `GET /oauth/callback` | `skill-sync-write` | Session user matches the active flow owner |
+| `PUT /api/v1/permissions/skillSyncSource/{id}` (share) | `skill-sync-write` (not `acl-write`) | SHARE |
 | `GET /{id}/jobs/{job_id}` | `skills-read` | VIEW |
 
 ---
