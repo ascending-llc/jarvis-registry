@@ -10,6 +10,7 @@ from registry.auth.dependencies import get_current_user
 from registry.constants import DownstreamOAuthConstants
 from registry.core.config import settings
 from registry.deps import (
+    get_authorization_resolver,
     get_consent_store,
     get_mcp_service,
     get_oauth_state_store,
@@ -18,16 +19,23 @@ from registry.deps import (
 )
 from registry_pkgs.core.consent_store import ConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    CurrentAuthorization,
+    UserAuthorizationResolver,
+)
 
 USER_ID = "507f1f77bcf86cd799439011"
+# A real registry_app dashboard session never carries the proxy-ops scopes.
+REGISTRY_APP_SESSION_SCOPES = ["servers-read", "user-read"]
 
 
-def _session_user(scopes: list[str] | None = None) -> dict:
+def _session_user() -> dict:
     return {
         "user_id": USER_ID,
         "username": "alice",
         "groups": [],
-        "scopes": [DownstreamOAuthConstants.PROXY_OPS_SCOPE] if scopes is None else scopes,
+        "scopes": list(REGISTRY_APP_SESSION_SCOPES),
         "auth_method": "traditional",
         "provider": "local",
         "auth_source": "jwt_session_auth",
@@ -35,11 +43,23 @@ def _session_user(scopes: list[str] | None = None) -> dict:
     }
 
 
+def _resolver_stub(scopes: list[str] | None = None) -> Mock:
+    resolver = Mock(spec=UserAuthorizationResolver)
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=Mock(),
+            scope_groups=["jarvis-registry-users"],
+            scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE] if scopes is None else scopes,
+        )
+    )
+    return resolver
+
+
 def _build_client(
     pending_consent_store: Mock,
     client_metadata: dict | None = None,
     *,
-    scopes: list[str] | None = None,
+    authorization_resolver: Mock | None = None,
     store_mock: Mock | None = None,
     mcp_service_mock: Mock | None = None,
     server_service_mock: Mock | None = None,
@@ -59,7 +79,9 @@ def _build_client(
     app.include_router(router)
     app.dependency_overrides[get_oauth_state_store] = lambda: store_mock
     app.dependency_overrides[get_pending_consent_store] = lambda: pending_consent_store
-    app.dependency_overrides[get_current_user] = lambda: _session_user(scopes=scopes)
+    app.dependency_overrides[get_current_user] = _session_user
+    resolver = authorization_resolver if authorization_resolver is not None else _resolver_stub()
+    app.dependency_overrides[get_authorization_resolver] = lambda: resolver
     if mcp_service_mock is not None:
         app.dependency_overrides[get_mcp_service] = lambda: mcp_service_mock
     if server_service_mock is not None:
@@ -205,12 +227,10 @@ def test_regular_and_error_consent_routes_reject_other_payload_type_without_cons
     assert pending_consent_store.pending.get("regular-nonce") is not None
 
 
-def test_device_consent_approval_rejects_read_only_session_and_marks_denied(
+def _device_approval_fixture(
     pending_consent_store: Mock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    initiate_device_layer_a = AsyncMock()
-    monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
+    authorization_resolver: Mock,
+) -> tuple[TestClient, dict[str, dict], Mock]:
     device_codes = {
         "dev-code-1": {
             "user_id": USER_ID,
@@ -231,7 +251,6 @@ def test_device_consent_approval_rejects_read_only_session_and_marks_denied(
     store_mock.update_device_code = AsyncMock(side_effect=_update_device_code)
     mcp_service_mock = Mock()
     mcp_service_mock.oauth_service.initiate_oauth_flow = AsyncMock()
-    server_service_mock = Mock()
     consent_store_mock = Mock(spec=ConsentStore)
     consent_store_mock.grant_client_consent = AsyncMock()
 
@@ -245,17 +264,48 @@ def test_device_consent_approval_rejects_read_only_session_and_marks_denied(
 
     client = _build_client(
         pending_consent_store,
-        scopes=["user-read"],
+        authorization_resolver=authorization_resolver,
         store_mock=store_mock,
         mcp_service_mock=mcp_service_mock,
-        server_service_mock=server_service_mock,
+        server_service_mock=Mock(),
         consent_store_mock=consent_store_mock,
     )
+    return client, device_codes, consent_store_mock
+
+
+def test_device_consent_approval_rejects_user_without_live_proxy_ops_and_marks_denied(
+    pending_consent_store: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initiate_device_layer_a = AsyncMock()
+    monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
+    resolver = _resolver_stub(scopes=["user-read"])
+    client, device_codes, consent_store_mock = _device_approval_fixture(pending_consent_store, resolver)
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "nonce-device"})
 
     assert response.status_code == 403
     assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
     assert device_codes["dev-code-1"]["status"] == "denied"
+    resolver.resolve.assert_awaited_once_with(USER_ID)
+    initiate_device_layer_a.assert_not_awaited()
+    consent_store_mock.grant_client_consent.assert_not_called()
+
+
+def test_device_consent_approval_marks_failed_when_idp_unavailable(
+    pending_consent_store: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initiate_device_layer_a = AsyncMock()
+    monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
+    resolver = _resolver_stub()
+    resolver.resolve.side_effect = AuthorizationLookupUnavailableError("idp down")
+    client, device_codes, consent_store_mock = _device_approval_fixture(pending_consent_store, resolver)
+
+    response = client.post("/mcp/consent/downstream", json={"nonce": "nonce-device"})
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Identity provider is temporarily unavailable; retry later."}
+    assert device_codes["dev-code-1"]["status"] == "failed"
     initiate_device_layer_a.assert_not_awaited()
     consent_store_mock.grant_client_consent.assert_not_called()

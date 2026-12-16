@@ -11,13 +11,15 @@ from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 from registry_pkgs.core.redirect_uri import build_oauth_error_redirect_url
 from registry_pkgs.core.scopes import get_scope_description
+from registry_pkgs.directory import UserAuthorizationResolver
 from registry_pkgs.oauth.schemas import ConsentScopeDisplay, DownstreamConsentContext
 
-from ....auth.dependencies import CurrentUser, effective_scopes_from_context
+from ....auth.dependencies import CurrentUser
 from ....constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
 from ....core.config import settings
 from ....deps import (
     get_a2a_agent_service,
+    get_authorization_resolver,
     get_consent_store,
     get_mcp_service,
     get_oauth_state_store,
@@ -39,9 +41,9 @@ from ....services.server_service import ServerServiceV1
 from ..consent_openapi import CONSENT_WRITE_ERRORS, CONSENT_WRITE_OPENAPI
 from .oauth_router import (
     _DOWNSTREAM_ERROR_FLOW_TYPE,
-    _MISSING_PROXY_OPS_DETAIL,
     _build_downstream_authorize_redirect,
     _client_branding_from_meta,
+    _require_browser_proxy_ops,
 )
 
 logger = logging.getLogger(__name__)
@@ -195,6 +197,7 @@ async def approve_downstream_consent(
     mcp_service: MCPService = Depends(get_mcp_service),
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
+    authorization_resolver: UserAuthorizationResolver = Depends(get_authorization_resolver),
 ) -> dict[str, str]:
     try:
         pending = await _load_pending_consent(
@@ -205,13 +208,18 @@ async def approve_downstream_consent(
             consume=True,
         )
 
-        if DownstreamOAuthConstants.PROXY_OPS_SCOPE not in effective_scopes_from_context(user_context):
-            if pending.get("flow_type") == "device" and not await mark_device_denied(pending["device_code"], store):
-                logger.warning("Device authorization expired while recording missing proxy-ops denial")
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=_MISSING_PROXY_OPS_DETAIL,
-            )
+        try:
+            await _require_browser_proxy_ops(authorization_resolver, user_context["user_id"])
+        except HTTPException as e:
+            if pending.get("flow_type") == "device":
+                # The pending consent is already consumed, so the device flow can't be retried.
+                # A 503 is an outage, not the user denying access: mark it failed, not denied.
+                if e.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+                    if not await mark_device_failed(pending["device_code"], store):
+                        logger.warning("Device authorization expired while recording an IdP lookup failure")
+                elif not await mark_device_denied(pending["device_code"], store):
+                    logger.warning("Device authorization expired while recording missing proxy-ops denial")
+            raise
 
         if pending.get("flow_type") == "device":
             try:
