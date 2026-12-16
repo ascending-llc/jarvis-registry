@@ -8,7 +8,7 @@
 # they work together with the generic `/permissions/{resource_type}/{resource_id}` APIs.
 #
 # Roles:
-# - registry-admin: full access, including federation creation, update, sync, deletion and sharing
+# - registry-admin: full access, including federation management and admin-only skill sync source management
 # - registry-power-user: read federations, manage servers and agents and their ACLs
 # - registry-user: read federations, create/update/delete servers and agents
 # - registry-read-only: read federation/server/agent resources
@@ -34,6 +34,7 @@ group_mappings:
     - a2a-proxy-ops
     - skills-read
     - skills-write
+    - skill-sync-write
     - workflows-control
     - workflows-share
     - models-read
@@ -546,6 +547,10 @@ skills-write:
   - action: toggle_skill
     method: POST
     endpoint: /skills/{skill_id}/toggle
+
+skill-sync-write:
+  description: "Create, update, delete, and sync skill sync sources, and connect them to GitHub."
+  actions:
   - action: create_skill_sync_source
     method: POST
     endpoint: /skill-sync-sources
@@ -561,6 +566,13 @@ skills-write:
   - action: initiate_skill_sync_oauth
     method: GET
     endpoint: /skill-sync-sources/{source_id}/oauth/initiate
+  - action: skill_sync_oauth_callback
+    method: GET
+    endpoint: /skill-sync-sources/oauth/callback
+  # More specific than the generic acl-write rule, so it takes precedence for skill sync sources.
+  - action: share_skill_sync_source
+    method: PUT
+    endpoint: /permissions/skillSyncSource/{resource_id}
 
 models-read:
   description: "View registered model sources and the current default workflow, embedding, and skill-scan model selection."

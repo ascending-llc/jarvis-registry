@@ -686,7 +686,33 @@ class TestLogin:
             h.service.oauth_client.exchange_code_for_tokens = AsyncMock(
                 return_value=tokens or OAuthTokens(access_token="login-access", refresh_token="login-refresh")
             )
-        return await h.service.complete_oauth_flow(flow_id, "code-1", flow.state)
+        return await h.service.complete_oauth_flow(flow_id, "code-1", flow.state, user_id=USER)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("replace_state", "expected_error"),
+        [(False, "OAuth flow belongs to a different user"), (True, "Invalid state parameter")],
+    )
+    async def test_complete_rejects_different_user_before_exchange(
+        self, h: Harness, caplog: pytest.LogCaptureFixture, replace_state: bool, expected_error: str
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="registry_pkgs.oauth")
+        flow_id, auth_url, error = await h.service.initiate_oauth_flow(USER, h.server())
+        assert error is None and flow_id and auth_url
+        flow = await h.flow_manager.get_flow(flow_id)
+        assert flow is not None
+        state = h.flow_manager.encode_state(flow_id) if replace_state else flow.state
+        exchange = AsyncMock()
+        h.service.oauth_client.exchange_code_for_tokens = exchange
+
+        result = await h.service.complete_oauth_flow(flow_id, "private-code", state, user_id="user-2")
+
+        assert result == (False, expected_error)
+        exchange.assert_not_awaited()
+        assert not h.tokens.access and not h.tokens.refresh
+        assert await h.flow_manager.get_flow(flow_id) == flow
+        for secret in (auth_url, state, flow.state, "private-code"):
+            assert secret not in caplog.text
 
     @pytest.mark.asyncio
     async def test_complete_stores_tokens_with_flow_binding(self, h: Harness) -> None:
@@ -1359,13 +1385,13 @@ class TestMCPOAuthService:
     async def test_complete_failed_flow_rejects_retry_past_original_ttl(self, oauth_service) -> None:
         flow_id = "test_flow_id"
         state = "test_flow_id##security_token"
-        flow = Mock(state=state, status=OAuthFlowStatus.FAILED)
+        flow = Mock(state=state, status=OAuthFlowStatus.FAILED, user_id=USER)
         oauth_service.flow_manager.decode_state.return_value = {"flow_id": flow_id, "security_token": "security_token"}
         oauth_service.flow_manager.get_flow.return_value = flow
         oauth_service.flow_manager.is_flow_expired.return_value = True
         oauth_service.oauth_client.exchange_code_for_tokens = AsyncMock()
 
-        success, error = await oauth_service.complete_oauth_flow(flow_id, "test_code", state)
+        success, error = await oauth_service.complete_oauth_flow(flow_id, "test_code", state, user_id=USER)
 
         assert success is False
         assert error == "Flow expired"
@@ -1375,7 +1401,9 @@ class TestMCPOAuthService:
     @pytest.mark.asyncio
     async def test_complete_oauth_flow_invalid_state(self, oauth_service):
         oauth_service.flow_manager.decode_state = Mock(side_effect=ValueError("Invalid state"))
-        success, error = await oauth_service.complete_oauth_flow("test_flow_id", "test_code", "invalid_state")
+        success, error = await oauth_service.complete_oauth_flow(
+            "test_flow_id", "test_code", "invalid_state", user_id=USER
+        )
 
         assert not success
         assert "Invalid state format" in error
@@ -1734,7 +1762,7 @@ class TestEndpointBinding:
         h.service.oauth_client.exchange_code_for_tokens = AsyncMock(
             return_value=OAuthTokens(access_token="login-access", refresh_token="login-refresh")
         )
-        ok, complete_err = await h.service.complete_oauth_flow(flow_id, "code-1", flow.state)
+        ok, complete_err = await h.service.complete_oauth_flow(flow_id, "code-1", flow.state, user_id=USER)
         assert ok and complete_err is None
 
         expected_stored_fp = None if case == "missing_binding" else endpoint_binding(server_x)
@@ -1773,7 +1801,7 @@ class TestEndpointBinding:
         h.service.oauth_client.exchange_code_for_tokens = AsyncMock(
             return_value=OAuthTokens(access_token="dcr-login-access", refresh_token="dcr-login-refresh")
         )
-        ok, complete_err = await h.service.complete_oauth_flow(flow_id, "code-1", flow.state)
+        ok, complete_err = await h.service.complete_oauth_flow(flow_id, "code-1", flow.state, user_id=USER)
         assert ok and complete_err is None
         assert h.tokens.access[(USER, "atlassian")].metadata["endpointBinding"] == endpoint_binding(server_x)
 

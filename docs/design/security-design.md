@@ -49,7 +49,7 @@ Incoming Request
 - **JWT Bearer token** — signed HS256 or RS256 token issued by the auth server or a trusted IdP (Keycloak, Cognito, Entra ID). Verified via `verify_access_token()` / `decode_jwt()`.
 - **Session cookies** (`jarvis_registry_session` and `jarvis_registry_refresh` by default) — for browser users who went through the OAuth2 login flow. These cookie names are configurable via application settings, so deployed environments may use different names.
 
-On success, identity and group membership are stored in `request.state.user` as a `UserContextDict`. Public paths (health check, OAuth callbacks, login) are exempted and never reach the layers below.
+On success, identity and group membership are stored in `request.state.user` as a `UserContextDict`. Public paths include health checks and the Registry login redirect. The [MCP OAuth callback](mcp-oauth-callback-api.md) and [GitHub skill sync callback](skill-sync-source-api.md#8-oauth-callback) require a Registry session. A browser without a valid session goes through login before Registry checks the endpoint scope and flow owner.
 
 Identity provider setup: [Entra ID Implementation](entra-id-implementation.md) | [`docs/cognito.md`](../cognito.md)
 

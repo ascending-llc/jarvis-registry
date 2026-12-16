@@ -12,6 +12,7 @@ import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import { GITHUB_SYNC_NEEDS_AUTHORIZATION_MESSAGE, useExternalProviderSync } from '@/hooks/useExternalProviderSync';
 import { redirectToGithubAuthorization } from '@/services/externalProvider/githubAuthorization';
+import { getProviderWriteAccess } from '@/services/externalProvider/permissions';
 import type { ExternalProviderEntity } from '@/services/externalProvider/type';
 import UTILS from '@/utils';
 
@@ -33,7 +34,8 @@ const FederationCard: React.FC<FederationCardProps> = ({ externalProvider }) => 
   const isAws = provider.providerType === 'aws_agentcore';
   const isAzure = provider.providerType === 'azure_ai_foundry';
   const lastSync = provider.lastSync;
-  const canEdit = provider.permissions.EDIT && (isGithub || user?.scopes?.includes('federations-write') === true);
+  const { canWriteFederations, canWriteSkillSync } = getProviderWriteAccess(user?.scopes);
+  const canEdit = provider.permissions.EDIT && (isGithub ? canWriteSkillSync : canWriteFederations);
 
   const refreshProviders = useCallback(() => {
     void refreshFederationData();

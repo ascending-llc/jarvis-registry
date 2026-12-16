@@ -12,6 +12,16 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useGlobal } from '@/contexts/GlobalContext';
 import { useServer } from '@/contexts/ServerContext';
 import { useSemanticSearch } from '@/hooks/useSemanticSearch';
+import { getProviderWriteAccess } from '@/services/externalProvider/permissions';
+
+const GITHUB_CALLBACK_ERRORS = new Map([
+  ['invalid_callback', 'GitHub authorization callback is invalid or expired. Please connect GitHub again.'],
+  [
+    'account_mismatch',
+    'This GitHub authorization was started by a different Jarvis Registry account. Sign in as that account, or start the connection again.',
+  ],
+  ['login_required', 'Sign in to Jarvis Registry, then connect GitHub again.'],
+]);
 
 const RefreshGlyph: React.FC<{ className?: string }> = ({ className = '' }) => (
   <svg viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.8' className={className} aria-hidden='true'>
@@ -24,7 +34,7 @@ const Dashboard: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
-  const canRegisterExternal = user?.scopes?.includes('federations-write') || user?.scopes?.includes('skills-write');
+  const { canRegisterExternal } = getProviderWriteAccess(user?.scopes);
   const { showToast } = useGlobal();
   const {
     viewMode,
@@ -78,9 +88,10 @@ const Dashboard: React.FC = () => {
   }, [urlTab, setViewMode, setSearchTerm, setCommittedQuery]);
 
   useEffect(() => {
-    if (searchParams.get('error') !== 'invalid_callback') return;
+    const message = GITHUB_CALLBACK_ERRORS.get(searchParams.get('error') ?? '');
+    if (!message) return;
 
-    showToast('GitHub authorization callback is invalid or expired. Please connect GitHub again.', 'error');
+    showToast(message, 'error', { persistent: true });
     const nextSearchParams = new URLSearchParams(searchParams);
     nextSearchParams.delete('error');
     setSearchParams(nextSearchParams, { replace: true });

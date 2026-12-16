@@ -4,9 +4,10 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useS
 import { createPortal } from 'react-dom';
 
 type ToastType = 'success' | 'error' | 'info';
+type ToastOptions = { persistent?: boolean };
 
 interface GlobalContextType {
-  showToast: (message: string, type: ToastType) => void;
+  showToast: (message: string, type: ToastType, options?: ToastOptions) => void;
 }
 
 const GlobalContext = createContext<GlobalContextType | undefined>(undefined);
@@ -20,23 +21,22 @@ export const useGlobal = () => {
 };
 
 // Toast Component (Internal)
-interface ToastProps {
+interface ToastProps extends ToastOptions {
   message: string;
   type: ToastType;
   onClose: () => void;
 }
 
-const Toast: React.FC<ToastProps> = ({ message, type, onClose }) => {
+const Toast: React.FC<ToastProps> = ({ message, type, persistent, onClose }) => {
   useEffect(() => {
-    const timer = setTimeout(() => {
-      onClose();
-    }, 4000);
+    if (persistent) return;
+    const timer = setTimeout(onClose, 4000);
     return () => clearTimeout(timer);
-  }, [onClose, message]);
+  }, [onClose, message, persistent]);
 
   return createPortal(
     <div
-      className='fixed top-4 right-4 z-[100] max-w-full animate-slide-in-top'
+      className={`fixed top-4 right-4 z-[100] animate-slide-in-top ${persistent ? 'max-w-[min(28rem,calc(100vw-2rem))]' : 'max-w-full'}`}
       onClick={e => e.stopPropagation()}
       onMouseDown={e => e.stopPropagation()}
     >
@@ -57,8 +57,11 @@ const Toast: React.FC<ToastProps> = ({ message, type, onClose }) => {
           ) : (
             <ExclamationCircleIcon className='h-5 w-5 mr-3 flex-shrink-0' />
           )}
-          <p className='text-sm font-medium max-w-full truncate'>{message}</p>
+          <p className={`text-sm font-medium max-w-full ${persistent ? 'min-w-0 break-words' : 'truncate'}`}>
+            {message}
+          </p>
           <button
+            aria-label='Dismiss notification'
             onClick={e => {
               e.stopPropagation();
               onClose();
@@ -76,10 +79,10 @@ const Toast: React.FC<ToastProps> = ({ message, type, onClose }) => {
 };
 
 export const GlobalProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [toast, setToast] = useState<{ message: string; type: ToastType } | null>(null);
+  const [toast, setToast] = useState<Omit<ToastProps, 'onClose'> | null>(null);
 
-  const showToast = useCallback((message: string, type: ToastType) => {
-    setToast({ message, type });
+  const showToast = useCallback<GlobalContextType['showToast']>((message, type, options) => {
+    setToast({ message, type, ...options });
   }, []);
 
   const hideToast = useCallback(() => {
@@ -89,7 +92,7 @@ export const GlobalProvider: React.FC<{ children: ReactNode }> = ({ children }) 
   return (
     <GlobalContext.Provider value={{ showToast }}>
       {children}
-      {toast && <Toast message={toast.message} type={toast.type} onClose={hideToast} />}
+      {toast && <Toast {...toast} onClose={hideToast} />}
     </GlobalContext.Provider>
   );
 };

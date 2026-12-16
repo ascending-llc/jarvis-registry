@@ -2,7 +2,7 @@ import json
 import logging
 import secrets
 import time
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
@@ -80,6 +80,7 @@ from ....services.oauth.mcp_service import MCPService
 from ....services.server_access import get_viewable_server
 from ....services.server_service import ServerServiceV1
 from ....utils.schema_converter import convert_dict_keys_to_camel
+from ..oauth_callback_openapi import CALLBACK_OPENAPI, CALLBACK_STATE_DESCRIPTION, LOGIN_REDIRECT, callback_responses
 
 logger = logging.getLogger(__name__)
 
@@ -274,11 +275,24 @@ async def _build_downstream_client_redirect(
     return RedirectResponse(url=_append_query_params(ctx["redirect_uri"], code=b_code, state=ctx["state"]))
 
 
+def _is_account_mismatch(flow: OAuthFlow | None, user_id: str, server_path: str) -> bool:
+    if flow is None or flow.user_id == user_id:
+        return False
+    logger.warning(
+        "[MCP OAuth] Callback account mismatch: user_id=%s owner_id=%s flow_id=%s server_path=%s",
+        quote(user_id, safe=""),
+        quote(flow.user_id, safe=""),
+        quote(flow.flow_id, safe=":"),
+        quote(server_path, safe=""),
+    )
+    return True
+
+
 def _is_verified_pending_callback_flow(
     flow: OAuthFlow | None,
     state: str,
     flow_manager: FlowStateManager,
-) -> bool:
+) -> TypeGuard[OAuthFlow]:
     """Return whether ``flow`` is active and bound to the exact callback state."""
     if flow is None or flow.status != OAuthFlowStatus.PENDING or flow_manager.is_flow_expired(flow):
         return False
@@ -293,20 +307,21 @@ async def _relay_callback_error(
     client_error_description: str,
     *,
     flow_manager: FlowStateManager,
-    flow_id: str,
+    flow: OAuthFlow | None,
     callback_state: str,
 ) -> RedirectResponse:
     """Persist a verified Layer-A failure or atomically relay a verified Layer-B failure."""
-    flow = await flow_manager.get_flow(flow_id)
     if not _is_verified_pending_callback_flow(flow, callback_state, flow_manager):
         return _redirect_to_page(request, server_path, error_msg=page_error_msg)
 
     ctx = flow.metadata.mcp_client_context if flow.metadata else None
     if ctx is None:
-        await flow_manager.fail_flow(flow_id, page_error_msg)
+        await flow_manager.fail_flow(flow.flow_id, page_error_msg)
         return _redirect_to_page(request, server_path, error_msg=page_error_msg)
 
-    consumed_flow = await flow_manager.consume_flow(flow_id, callback_state)
+    consumed_flow = await flow_manager.consume_flow(flow.flow_id, callback_state)
+    if _is_account_mismatch(consumed_flow, flow.user_id, server_path):
+        return _redirect_to_page(request, server_path, error_msg="account_mismatch")
     consumed_ctx = _get_verified_mcp_client_context(consumed_flow, callback_state, flow_manager)
     if consumed_ctx is None:
         return _redirect_to_page(request, server_path, error_msg=page_error_msg)
@@ -343,35 +358,32 @@ async def _mark_completed_device_flow_approved(
     if not (flow and flow.metadata and flow.metadata.device_code):
         return
     if not await mark_device_approved(flow.metadata.device_code, flow.user_id, store):
-        logger.warning(
-            f"[MCP OAuth] Device authorization expired before the downstream OAuth callback "
-            f"completed: device_code={flow.metadata.device_code}"
-        )
+        logger.warning("[MCP OAuth] Device authorization expired before callback for flow_id=%s", flow.flow_id)
 
 
-@router.get("/{server_path}/oauth/callback")
+@router.get(
+    "/{server_path}/oauth/callback",
+    response_class=RedirectResponse,
+    status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+    responses=callback_responses(
+        "user-read",
+        found=f"{LOGIN_REDIRECT} A verified downstream flow may also relay an error to the client.",
+        result="Redirect to the Registry result page or the registered downstream client.",
+    ),
+    openapi_extra=CALLBACK_OPENAPI,
+)
 async def oauth_callback(
     server_path: str,
     request: Request,
+    user_context: CurrentUser,
     code: str | None = Query(None, description="OAuth authorization code"),
-    state: str | None = Query(None, description="State parameter (format: flow_id##security_token)"),
+    state: str | None = Query(None, description=CALLBACK_STATE_DESCRIPTION),
     error: str | None = Query(None, description="OAuth error message"),
     mcp_service: MCPService = Depends(get_mcp_service),
     redis_client: Redis = Depends(get_redis_client),
     store: DownstreamOAuthStoreProtocol = Depends(get_oauth_state_store),
 ) -> RedirectResponse:
-    """
-    OAuth callback handler
-
-    Notes: /:serverName/oauth/callback
-
-    Process:
-    1. Check for errors returned by OAuth provider
-    2. Validate required parameters (code, state)
-    3. Decode state to get flow_id and security_token
-    4. Complete OAuth flow (validation + token exchange)
-    5. Redirect to success/failure page
-    """
+    """Only the initiating Registry user may complete, retry or fail an OAuth flow."""
     try:
         if not state or not isinstance(state, str):
             logger.error("[MCP OAuth] Missing or invalid state parameter")
@@ -381,13 +393,20 @@ async def oauth_callback(
             flow_manager = mcp_service.oauth_service.flow_manager
             state_dict = flow_manager.decode_state(state)
             flow_id = state_dict["flow_id"]
-        except ValueError as e:
-            logger.error(f"[MCP OAuth] Failed to decode state: {e}")
+        except ValueError:
+            logger.error("[MCP OAuth] Failed to decode state")
             return _redirect_to_page(request, server_path, error_msg="invalid_state_format")
-        logger.info(f"[MCP OAuth] Callback received: server={server_path}, flow_id={flow_id}")
+        logger.info(
+            "[MCP OAuth] Callback received: server=%s, flow_id=%s", quote(server_path), quote(flow_id, safe=":")
+        )
+
+        user_id = str(user_context["user_id"])
+        flow = await flow_manager.get_flow(flow_id)
+        if _is_account_mismatch(flow, user_id, server_path):
+            return _redirect_to_page(request, server_path, error_msg="account_mismatch")
 
         if error:
-            logger.error(f"[MCP OAuth] OAuth error received from provider: {error}")
+            logger.error("[MCP OAuth] OAuth error received from provider for flow_id=%s", flow_id)
             return await _relay_callback_error(
                 request,
                 server_path,
@@ -395,7 +414,7 @@ async def oauth_callback(
                 error,
                 "Upstream OAuth provider returned an error",
                 flow_manager=flow_manager,
-                flow_id=flow_id,
+                flow=flow,
                 callback_state=state,
             )
         if not code or not isinstance(code, str):
@@ -407,21 +426,25 @@ async def oauth_callback(
                 "invalid_request",
                 "missing authorization code",
                 flow_manager=flow_manager,
-                flow_id=flow_id,
+                flow=flow,
                 callback_state=state,
             )
 
-        flow = await flow_manager.get_flow(flow_id)
         if flow and flow.status == OAuthFlowStatus.COMPLETED:
             logger.warning(f"[MCP OAuth] Flow already completed, preventing duplicate token exchange: {flow_id}")
             await _mark_completed_device_flow_approved(flow, store)
             return _redirect_to_page(request, server_path, flag="success")
 
         success, error_msg = await mcp_service.oauth_service.complete_oauth_flow(
-            flow_id=flow_id, authorization_code=code, state=state
+            flow_id=flow_id, authorization_code=code, state=state, user_id=user_id
         )
+        # The upstream exchange may have changed the flow before we relay an error or approve a device.
+        flow = await flow_manager.get_flow(flow_id)
+        if _is_account_mismatch(flow, user_id, server_path):
+            return _redirect_to_page(request, server_path, error_msg="account_mismatch")
+
         if not success:
-            logger.error(f"[MCP OAuth] Failed to complete OAuth flow: {error_msg}")
+            logger.error("[MCP OAuth] Failed to complete OAuth flow_id=%s", flow_id)
             return await _relay_callback_error(
                 request,
                 server_path,
@@ -429,19 +452,15 @@ async def oauth_callback(
                 "server_error",
                 "Downstream OAuth flow failed",
                 flow_manager=flow_manager,
-                flow_id=flow_id,
+                flow=flow,
                 callback_state=state,
             )
         logger.info(f"[MCP OAuth] OAuth flow completed successfully for {server_path}")
 
-        flow = await flow_manager.get_flow(flow_id)
-
-        # 5. Reconnect/notification are best effort; device-state finalization is required.
         client_branding = _client_branding_from_meta(state_dict.get("meta"))
 
         await _mark_completed_device_flow_approved(flow, store)
 
-        # 6. MCP-client-initiated flows redirect back to the client;
         downstream_redirect = await _build_downstream_client_redirect(flow, redis_client)
         if downstream_redirect is not None:
             logger.info(f"[MCP OAuth] Downstream MCP-client flow complete for {server_path}; redirecting to client")
@@ -450,7 +469,7 @@ async def oauth_callback(
         return _redirect_to_page(request, server_path, flag="success", client_branding=client_branding)
 
     except Exception as e:
-        logger.error(f"[MCP OAuth] OAuth callback error: {str(e)}", exc_info=True)
+        logger.error("[MCP OAuth] OAuth callback error for server=%s: %s", server_path, type(e).__name__)
         return _redirect_to_page(request, server_path, error_msg="callback_failed")
 
 
@@ -1340,5 +1359,5 @@ def _redirect_to_page(
     if client_branding is not None:
         redirect_url += f"&clientBranding={quote(client_branding)}"
 
-    logger.info(f"[OAuth Redirect] Redirecting to {flag} page: {redirect_url}")
+    logger.info("[OAuth Redirect] Redirecting to %s page for server=%s", flag, encoded_path)
     return RedirectResponse(url=redirect_url)

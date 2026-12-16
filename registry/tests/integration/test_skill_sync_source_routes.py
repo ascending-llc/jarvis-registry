@@ -1,14 +1,19 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from beanie import PydanticObjectId
+from fakeredis import FakeAsyncRedis
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from httpx2 import ASGITransport, AsyncClient, Response
 
 from registry.api.v1.skill_sync.skill_sync_source_routes import router
+from registry.app_factory import _configure_middleware
 from registry.auth.dependencies import get_current_user
+from registry.container import RegistryContainer
 from registry.core.config import settings
 from registry.deps import (
     get_acl_service,
@@ -19,8 +24,11 @@ from registry.deps import (
     get_skill_sync_token_service,
 )
 from registry.schemas.acl_schema import ResourcePermissions
-from registry.services.skill_sync_service import ConnectionCheckResult, SyncTriggerResult
+from registry.services.skill_sync_oauth_service import SkillSyncFlow
+from registry.services.skill_sync_service import ConnectionCheckResult, SkillSyncService, SyncTriggerResult
 from registry.services.skill_sync_source_crud_service import SkillSyncSourceCrudService
+from registry.services.skill_sync_token_service import SkillSyncTokenService
+from registry.utils.crypto_utils import encrypt_value
 from registry_pkgs.models.enums import (
     SkillSyncJobPhase,
     SkillSyncJobStatus,
@@ -39,8 +47,11 @@ from registry_pkgs.models.skill_sync_job import (
     SkillSyncSkillError,
 )
 from registry_pkgs.models.skill_sync_source import SkillSyncSourceStats
+from registry_pkgs.oauth.schemas import OAuthFlowStatus
+from tests.oauth_callback_support import sign_in
 
 USER_ID = "000000000000000000000111"
+OTHER_USER_ID = "000000000000000000000222"
 _VIEW_PERMS = ResourcePermissions(VIEW=True)
 
 
@@ -137,11 +148,10 @@ def skill_sync_route_context():
     token_service.is_connected = AsyncMock(return_value=False)
     oauth_service = MagicMock()
     oauth_service.create_authorization_url = AsyncMock()
-    oauth_service.resolve_source_id = AsyncMock()
+    oauth_service.resolve_flow = AsyncMock(return_value=SkillSyncFlow(source_id=str(source.id), user_id=USER_ID))
     oauth_service.resolve_completed_source_id = AsyncMock(return_value=None)
     oauth_service.exchange_callback = AsyncMock(return_value=USER_ID)
     oauth_service.create_authorization_url.return_value = "https://github.com/login/oauth/authorize?state=test"
-    oauth_service.resolve_source_id.return_value = str(source.id)
     acl_service = MagicMock()
     acl_service.check_user_permission = AsyncMock(return_value=_VIEW_PERMS)
     acl_service.get_accessible_resource_ids = AsyncMock(return_value=[str(source.id)])
@@ -434,6 +444,7 @@ def test_oauth_callback_uses_public_registry_url_for_redirect_uri(skill_sync_rou
     assert response.status_code == 307
     assert "status=connected" in response.headers["location"]
     assert ctx.oauth_service.exchange_callback.call_args.kwargs["redirect_uri"] == _EXPECTED_CALLBACK_URL
+    assert ctx.oauth_service.exchange_callback.await_args.kwargs["user_id"] == USER_ID
 
 
 def test_oauth_initiate_and_callback_send_identical_redirect_uri(skill_sync_route_context, proxied_client) -> None:
@@ -447,10 +458,98 @@ def test_oauth_initiate_and_callback_send_identical_redirect_uri(skill_sync_rout
     assert initiate_uri == callback_uri
 
 
+@pytest.mark.parametrize("params", [{"code": "private-code"}, {"error": "access_denied"}, {}])
+def test_oauth_callback_rejects_another_user_before_branching(
+    skill_sync_route_context: SimpleNamespace, params: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    ctx = skill_sync_route_context
+    ctx.oauth_service.resolve_flow.return_value = SkillSyncFlow(source_id=str(ctx.source.id), user_id=OTHER_USER_ID)
+    response = ctx.client.get(
+        "/skill-sync-sources/oauth/callback", params={"state": "private-state", **params}, follow_redirects=False
+    )
+
+    assert response.status_code == 307
+    assert response.headers["location"] == f"{settings.registry_client_url}/skill-sync-sources?error=account_mismatch"
+    ctx.oauth_service.resolve_completed_source_id.assert_not_awaited()
+    ctx.oauth_service.exchange_callback.assert_not_awaited()
+    ctx.source_service.get_source.assert_not_awaited()
+    registry_logs = "\n".join(record.getMessage() for record in caplog.records if record.name.startswith("registry."))
+    assert "GitHub OAuth account mismatch" in registry_logs
+    assert "private-code" not in registry_logs
+    assert "private-state" not in registry_logs
+
+
+class TestSkillSyncCallbackSession:
+    @pytest.fixture
+    def mock_rbac_for_tests(self) -> None:
+        """Use real scope checks for the callback instead of the suite-wide bypass."""
+
+    async def test_only_initiator_with_sync_scope_can_consume_flow(self) -> None:
+        source = _make_source(githubAppClientSecretEncrypted=encrypt_value("test-secret"))
+        container = RegistryContainer(
+            settings, db_client=MagicMock(), redis_client=FakeAsyncRedis(decode_responses=True)
+        )
+        container.skill_sync_source_crud_service = MagicMock(spec=SkillSyncSourceCrudService)
+        container.skill_sync_source_crud_service.get_source.return_value = source
+        container.skill_sync_service = MagicMock(spec=SkillSyncService)
+        container.skill_sync_token_service = MagicMock(spec=SkillSyncTokenService)
+        container.skill_sync_token_service.store_tokens.return_value = True
+        container.mcp_proxy_client = MagicMock(spec=AsyncClient)
+        container.mcp_proxy_client.post.return_value = Response(200, json={"access_token": "test"}, request=MagicMock())
+
+        app = FastAPI()
+        app.state.container = container
+        _configure_middleware(app)
+        app.include_router(router, prefix=f"/api/{settings.api_version}")
+        callback = str(app.url_path_for("skill_sync_oauth_callback"))
+        sources_url = f"{settings.registry_client_url}/skill-sync-sources"
+
+        async with (
+            container.redis_client,
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client,
+        ):
+            url = await container.skill_sync_oauth_service.create_authorization_url(
+                source=source, user_id=USER_ID, redirect_uri=f"{settings.registry_url}{callback}"
+            )
+            state = parse_qs(urlsplit(url).query)["state"][0]
+            flow_id = container.flow_state_manager.decode_state(state)["flow_id"]
+            params = {"state": state, "code": "test-code"}
+
+            anonymous = await client.get(callback, params=params)
+            assert anonymous.status_code == 302
+            assert urlsplit(anonymous.headers["location"]).path.endswith("/login")
+            sign_in(client, USER_ID, "skills-write")
+            assert (await client.get(callback, params=params)).status_code == 403
+
+            sign_in(client, OTHER_USER_ID, "skill-sync-write")
+            mismatch = await client.get(callback, params=params)
+            assert mismatch.status_code == 307
+            assert mismatch.headers["location"] == f"{sources_url}?error=account_mismatch"
+            flow = await container.flow_state_manager.get_flow(flow_id)
+            assert flow is not None and flow.status == OAuthFlowStatus.PENDING
+            container.skill_sync_source_crud_service.get_source.assert_not_awaited()
+            container.mcp_proxy_client.post.assert_not_awaited()
+            container.skill_sync_token_service.store_tokens.assert_not_awaited()
+
+            sign_in(client, USER_ID, "skill-sync-write")
+            connected = await client.get(callback, params=params)
+            assert connected.status_code == 307
+            assert connected.headers["location"] == f"{sources_url}/{source.id}?status=connected"
+            assert await container.flow_state_manager.get_flow(flow_id) is None
+            replay = await client.get(callback, params=params)
+            assert replay.headers["location"] == f"{sources_url}/{source.id}"
+            container.mcp_proxy_client.post.assert_awaited_once()
+            store = container.skill_sync_token_service.store_tokens
+            store.assert_awaited_once()
+            assert store.await_args.kwargs["user_id"] == USER_ID
+            assert store.await_args.kwargs["source_id"] == source.id
+            container.skill_sync_service.trigger_sync.assert_not_awaited()
+
+
 @pytest.mark.parametrize("params", [{"code": "new"}, {"error": "access_denied"}, {}])
 def test_oauth_completed_replay_redirects_without_exchanging_tokens(skill_sync_route_context, params) -> None:
     ctx = skill_sync_route_context
-    ctx.oauth_service.resolve_source_id.side_effect = ValueError("Consumed flow")
+    ctx.oauth_service.resolve_flow.side_effect = ValueError("Consumed flow")
     ctx.oauth_service.resolve_completed_source_id.return_value = str(ctx.source.id)
 
     response = ctx.client.get(
@@ -466,7 +565,7 @@ def test_oauth_completed_replay_redirects_without_exchanging_tokens(skill_sync_r
 
 def test_oauth_unknown_state_remains_invalid_callback(skill_sync_route_context) -> None:
     ctx = skill_sync_route_context
-    ctx.oauth_service.resolve_source_id.side_effect = ValueError("Unknown flow")
+    ctx.oauth_service.resolve_flow.side_effect = ValueError("Unknown flow")
 
     response = ctx.client.get("/skill-sync-sources/oauth/callback?code=new&state=garbage", follow_redirects=False)
 
@@ -483,14 +582,16 @@ def test_oauth_missing_state_does_not_read_completed_marker(skill_sync_route_con
 
     assert response.status_code == 307
     assert response.headers["location"] == f"{settings.registry_client_url}/skill-sync-sources?error=invalid_callback"
-    ctx.oauth_service.resolve_source_id.assert_not_awaited()
+    ctx.oauth_service.resolve_flow.assert_not_awaited()
     ctx.oauth_service.resolve_completed_source_id.assert_not_awaited()
     ctx.oauth_service.exchange_callback.assert_not_awaited()
 
 
-def test_oauth_failed_first_exchange_remains_auth_failed(skill_sync_route_context) -> None:
+def test_oauth_failed_first_exchange_remains_auth_failed(
+    skill_sync_route_context: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
     ctx = skill_sync_route_context
-    ctx.oauth_service.exchange_callback.side_effect = ValueError("Token exchange failed")
+    ctx.oauth_service.exchange_callback.side_effect = ValueError("Token exchange failed: private-code private-state")
 
     response = ctx.client.get("/skill-sync-sources/oauth/callback?code=bad&state=state", follow_redirects=False)
 
@@ -500,6 +601,9 @@ def test_oauth_failed_first_exchange_remains_auth_failed(skill_sync_route_contex
     )
     ctx.oauth_service.resolve_completed_source_id.assert_not_awaited()
     ctx.oauth_service.exchange_callback.assert_awaited_once()
+    assert f"GitHub OAuth callback failed for skill sync source {ctx.source.id}: ValueError" in caplog.text
+    assert "private-code" not in caplog.text
+    assert "private-state" not in caplog.text
 
 
 def test_oauth_callback_path_on_registered_app() -> None:
@@ -615,7 +719,7 @@ def test_oauth_callback_without_state_redirects_to_generic_error(skill_sync_rout
 
 def test_oauth_callback_unresolvable_state_redirects_to_generic_error(skill_sync_route_context) -> None:
     ctx = skill_sync_route_context
-    ctx.oauth_service.resolve_source_id.side_effect = ValueError("bad state")
+    ctx.oauth_service.resolve_flow.side_effect = ValueError("bad state")
     response = ctx.client.get(
         "/skill-sync-sources/oauth/callback?code=code&state=bogus",
         follow_redirects=False,

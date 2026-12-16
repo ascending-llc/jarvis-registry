@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from httpx2 import Response
 from starlette.testclient import TestClient
 from starlette.types import Receive, Scope, Send
+from tests.oauth_callback_support import full_length_callback
 
 from registry.constants import MAX_RETURN_PATH_LENGTH
 from registry.core.config import settings
@@ -19,6 +20,7 @@ _COOKIE = settings.session_cookie_name
 
 USER_A = "507f1f77bcf86cd799439011"
 USER_B = "507f1f77bcf86cd799439012"
+CALLBACK_PATHS = ("/api/v1/mcp/github/oauth/callback", "/api/v1/skill-sync-sources/oauth/callback")
 
 
 def _build_app() -> FastAPI:
@@ -27,6 +29,8 @@ def _build_app() -> FastAPI:
 
     @app.get("/api/identity")
     @app.get("/proxy/identity")
+    @app.get("/api/v1/mcp/{server_path}/oauth/callback")
+    @app.get("/api/v1/skill-sync-sources/oauth/callback")
     async def identity_ep(request: Request) -> JSONResponse:
         return JSONResponse(request.state.user)
 
@@ -547,10 +551,76 @@ def test_downstream_authorize_get_with_session_reaches_route(client):
     assert resp.status_code == 200
 
 
-def test_skill_sync_oauth_callback_is_public():
-    mw = UnifiedAuthMiddleware(FastAPI())
-    public_path = f"/api/{settings.api_version}/skill-sync-sources/oauth/callback"
-    assert mw._match_path(public_path, mw.public_paths_compiled) is True
+@pytest.mark.parametrize("path", CALLBACK_PATHS)
+@pytest.mark.parametrize("credential", ["none", "expired", "bearer"])
+def test_callback_requires_session_and_preserves_query(path: str, credential: str) -> None:
+    with TestClient(_build_app(), root_path="/gateway") as client:
+        if credential == "expired":
+            token = mint_crud_session_token(
+                settings.jwt_token_config, subject=USER_A, token_type="access_token", expires_in_seconds=-300
+            )
+            client.cookies.set(_COOKIE, token)
+        elif credential == "bearer":
+            client.headers["Authorization"] = f"Bearer {_managed_agent_token()}"
+
+        target = f"{path}?code=abc%2B123%3D&state=keep%26this%25"
+        response = client.get(f"/gateway{target}", follow_redirects=False)
+
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    assert location._replace(query="").geturl() == f"{settings.registry_client_url}/login"
+    assert parse_qs(location.query) == {"next": [target]}
+
+
+@pytest.mark.parametrize("root_path", ["", "/gateway"])
+def test_callback_preserves_encoded_server_path_and_raw_query(root_path: str) -> None:
+    target = "/api/v1/mcp/a%23b%3fc%25%26d/oauth/callback?code=x%2By&state=one%26two&extra=&extra=%23"
+    with TestClient(_build_app(), root_path=root_path) as client:
+        response = client.get(f"{root_path}{target}", follow_redirects=False)
+
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    assert location._replace(query="").geturl() == f"{settings.registry_client_url}/login"
+    assert parse_qs(location.query) == {"next": [target]}
+
+
+@pytest.mark.parametrize("raw_path", [None, b"//other.example/callback"])
+def test_callback_rebuilds_missing_or_inconsistent_raw_path(raw_path: bytes | None) -> None:
+    path = "/api/v1/mcp/a#b?c%/oauth/callback"
+    request = Request({"type": "http", "path": path, "raw_path": raw_path, "query_string": b"state=a%2Bb"})
+    response = UnifiedAuthMiddleware(FastAPI())._build_soft_auth_response(request, path)
+
+    assert parse_qs(urlsplit(response.headers["location"]).query) == {
+        "next": ["/api/v1/mcp/a%23b%3Fc%25/oauth/callback?state=a%2Bb"]
+    }
+
+
+@pytest.mark.parametrize("path", CALLBACK_PATHS)
+def test_callback_with_session_skips_login_even_with_long_query(client: TestClient, path: str) -> None:
+    client.cookies.set(_COOKIE, _crud_cookie_token())
+    response = client.get(path, params={"state": "x" * MAX_RETURN_PATH_LENGTH}, follow_redirects=False)
+
+    assert response.status_code == 200
+    assert response.json()["user_id"] == USER_A
+
+
+@pytest.mark.parametrize(
+    ("path", "error_page"),
+    [
+        ("/api/v1/mcp/a&b/oauth/callback", "/oauth-callback?type=error&serverPath=a%26b&error=login_required"),
+        ("/api/v1/mcp/a%23b/oauth/callback", "/oauth-callback?type=error&serverPath=a%23b&error=login_required"),
+        ("/api/v1/skill-sync-sources/oauth/callback", "/skill-sync-sources?error=login_required"),
+    ],
+)
+def test_callback_return_path_length_boundary(client: TestClient, path: str, error_page: str) -> None:
+    target = full_length_callback(path)
+    allowed = client.get(target, follow_redirects=False)
+    assert allowed.status_code == 302
+    assert parse_qs(urlsplit(allowed.headers["location"]).query) == {"next": [target]}
+
+    oversized = client.get(target + "x", follow_redirects=False)
+    assert oversized.status_code == 302
+    assert oversized.headers["location"] == f"{settings.registry_client_url}{error_page}"
 
 
 def test_skill_sync_oauth_initiate_is_not_public():

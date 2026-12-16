@@ -30,6 +30,16 @@ DISABLE_DOTENV_ENV_VAR = "JARVIS_DISABLE_DOTENV"
 GOOGLE_CUSTOMER_ID_PATTERN = re.compile(r"C[0-9A-Za-z]+")
 
 
+def _strip_access_log_query(record: logging.LogRecord) -> bool:
+    """Drop the entire query because login redirects can nest OAuth credentials in next or state."""
+    args = record.args
+    # Uvicorn passes (client, method, request target, HTTP version, status) to its access formatter.
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str) and "?" in args[2]:
+        client, method, target, version, status = args
+        record.args = (client, method, target.partition("?")[0], version, status)
+    return True
+
+
 class ChunkingConfig(BaseModel):
     max_chunk_size: int = Field(default=2048, description="Maximum size of text chunks for vectorization")
     chunk_overlap: int = Field(default=200, description="Overlap size between consecutive chunks")
@@ -598,6 +608,7 @@ class JarvisBaseSettings(MongoSettings):
         Call this once at application startup, e.g. `settings.configure_logging("registry")`.
         """
         numeric_level = getattr(logging, self.log_level.upper(), logging.INFO)
+        logging.getLogger("uvicorn.access").addFilter(_strip_access_log_query)
 
         service_logger = logging.getLogger(package_name)
         service_logger.propagate = False

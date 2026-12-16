@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import secrets
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 import httpx2
@@ -25,6 +26,11 @@ _COMPLETED_FLOW_MARKER_TTL_SECONDS = 86400
 
 def _hash_state(state: str) -> str:
     return hashlib.sha256(state.encode()).hexdigest()
+
+
+class SkillSyncFlow(NamedTuple):
+    source_id: str
+    user_id: str
 
 
 class SkillSyncOAuthService:
@@ -86,12 +92,12 @@ class SkillSyncOAuthService:
         await self._flow_state_manager.create_flow(flow_id, str(source.id), user_id, code_verifier, metadata)
         return authorization_url
 
-    async def resolve_source_id(self, state: str) -> str:
-        decoded = self._flow_state_manager.decode_state(state)
-        flow = await self._flow_state_manager.get_flow(decoded["flow_id"])
+    async def resolve_flow(self, state: str) -> SkillSyncFlow:
+        flow_id = self._flow_state_manager.decode_state(state)["flow_id"]
+        flow = await self._flow_state_manager.get_flow(flow_id)
         if flow is None or not secrets.compare_digest(flow.state, state):
             raise ValueError("OAuth state does not reference a known flow")
-        return flow.server_id
+        return SkillSyncFlow(source_id=flow.server_id, user_id=flow.user_id)
 
     def _completed_marker_key(self, flow_id: str) -> str:
         return _COMPLETED_FLOW_MARKER_KEY.format(prefix=self._redis_key_prefix, flow_id=flow_id)
@@ -120,6 +126,7 @@ class SkillSyncOAuthService:
         self,
         *,
         source: SkillSyncSource,
+        user_id: str,
         code: str,
         state: str,
         redirect_uri: str,
@@ -128,6 +135,9 @@ class SkillSyncOAuthService:
         flow = await self._flow_state_manager.consume_flow(decoded["flow_id"], state)
         if flow is None:
             raise ValueError("OAuth state is invalid or expired")
+        if flow.user_id != user_id:
+            raise ValueError("OAuth flow belongs to a different user")
+
         response = await self._http_client.post(
             _GITHUB_TOKEN_URL,
             headers={"Accept": "application/json"},

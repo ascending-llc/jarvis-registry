@@ -678,7 +678,7 @@ class MCPOAuthService:
                 flow_metadata=flow_metadata, code_challenge=code_challenge, flow_id=flow_id
             )
 
-            logger.info(f"Initiated OAuth flow: {flow_id} for {user_id}/{server_id}, auth_url: {auth_url}")
+            logger.info("Initiated OAuth flow: %s for %s/%s", flow_id, user_id, server_id)
             return flow_id, auth_url, None
 
         except (
@@ -704,18 +704,16 @@ class MCPOAuthService:
             endpoint_binding=flow_metadata.endpoint_binding,
         )
 
-    async def complete_oauth_flow(self, flow_id: str, authorization_code: str, state: str) -> tuple[bool, str | None]:
-        """
-        Complete OAuth flow
-
-        Notes: MCPOAuthHandler.completeOAuthFlow()
-        """
+    async def complete_oauth_flow(
+        self, flow_id: str, authorization_code: str, state: str, *, user_id: str
+    ) -> tuple[bool, str | None]:
+        """Exchange an authorization code only for the initiating Registry user."""
         try:
             # 1. Decode state parameter to get flow_id
             try:
                 decoded_flow_id = self.flow_manager.decode_state(state)["flow_id"]
-            except ValueError as e:
-                logger.error(f"Failed to decode state: {e}")
+            except ValueError:
+                logger.error("Failed to decode OAuth state")
                 return False, "Invalid state format"
 
             # 2. Verify flow_id consistency
@@ -730,10 +728,11 @@ class MCPOAuthService:
 
             # 4. Verify state (should match exactly, including security token)
             if flow.state != state:
-                logger.error(f"State mismatch: flow.state={flow.state}, received state={state}")
+                logger.error("State mismatch for OAuth flow_id=%s", flow_id)
                 return False, "Invalid state parameter"
 
-            logger.info(f"State validation passed for flow {flow_id} (with security token)")
+            if flow.user_id != user_id:
+                return False, "OAuth flow belongs to a different user"
 
             # Check if flow has expired
             flow_manager = self.flow_manager
@@ -769,7 +768,7 @@ class MCPOAuthService:
             return True, None
 
         except Exception as e:
-            logger.error(f"Failed to complete OAuth flow: {e}", exc_info=True)
+            logger.error("Failed to complete OAuth flow_id=%s: %s", flow_id, type(e).__name__)
             return False, str(e)
 
     async def _store_login_tokens(

@@ -172,7 +172,6 @@ class OAuthClient:
             **params,
         )
 
-        logger.debug(f"Built authorization URL: {authorization_url}")
         return authorization_url
 
     async def exchange_code_for_tokens(

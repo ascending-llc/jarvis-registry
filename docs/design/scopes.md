@@ -48,6 +48,9 @@ Each scope maps to one or more API endpoints. `ScopePermissionMiddleware` compil
 | `federations-read` | List/get federations |
 | `federations-write` | Manage and sync federations (admin only) |
 | `federations-share` | Manage ACLs on federations (admin only) |
+| `skills-read` | Read skills, accessible sync sources and their jobs |
+| `skills-write` | Create, edit, scan, toggle and delete individual skills |
+| `skill-sync-write` | Manage [GitHub sync sources](skill-sync-source-api.md#access-control), test connections, sync, share and complete GitHub OAuth (admin only) |
 | `servers-share` | Manage ACL on MCP server resources |
 | `agents-share` | Manage ACL on A2A agent resources |
 | `acl-read` | Search principals, read resource permissions |

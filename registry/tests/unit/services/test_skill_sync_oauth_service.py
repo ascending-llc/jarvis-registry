@@ -9,7 +9,7 @@ from fakeredis import FakeAsyncRedis
 from httpx2 import Response
 from redis.exceptions import RedisError
 
-from registry.services.skill_sync_oauth_service import SkillSyncOAuthService
+from registry.services.skill_sync_oauth_service import SkillSyncFlow, SkillSyncOAuthService
 from registry.utils.crypto_utils import encrypt_value
 from registry_pkgs.oauth.flow_state_manager import FlowStateManager
 
@@ -49,10 +49,10 @@ async def test_authorization_url_uses_pkce_and_persists_flow() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_source_id_returns_flow_server_id() -> None:
+async def test_resolve_flow_returns_source_and_user_without_consuming() -> None:
     flow_manager = MagicMock(spec=FlowStateManager)
     flow_manager.decode_state.return_value = {"flow_id": "flow", "security_token": "token"}
-    flow_manager.get_flow.return_value = SimpleNamespace(server_id="source-123", state="state")
+    flow_manager.get_flow.return_value = SimpleNamespace(server_id="source-123", user_id="user-1", state="state")
     service = SkillSyncOAuthService(
         flow_state_manager=flow_manager,
         redis_client=FakeAsyncRedis(decode_responses=True),
@@ -61,12 +61,13 @@ async def test_resolve_source_id_returns_flow_server_id() -> None:
         http_client=MagicMock(),
     )
 
-    assert await service.resolve_source_id("state") == "source-123"
-    flow_manager.get_flow.assert_called_once_with("flow")
+    assert await service.resolve_flow("state") == SkillSyncFlow(source_id="source-123", user_id="user-1")
+    flow_manager.get_flow.assert_awaited_once_with("flow")
+    flow_manager.consume_flow.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_resolve_source_id_raises_when_flow_missing() -> None:
+async def test_resolve_flow_raises_when_flow_missing() -> None:
     flow_manager = MagicMock(spec=FlowStateManager)
     flow_manager.decode_state.return_value = {"flow_id": "flow", "security_token": "token"}
     flow_manager.get_flow.return_value = None
@@ -79,11 +80,11 @@ async def test_resolve_source_id_raises_when_flow_missing() -> None:
     )
 
     with pytest.raises(ValueError):
-        await service.resolve_source_id("state")
+        await service.resolve_flow("state")
 
 
 @pytest.mark.asyncio
-async def test_resolve_source_id_raises_when_state_does_not_match_flow() -> None:
+async def test_resolve_flow_raises_when_state_does_not_match_flow() -> None:
     flow_manager = MagicMock(spec=FlowStateManager)
     flow_manager.decode_state.return_value = {"flow_id": "flow", "security_token": "token"}
     flow_manager.get_flow.return_value = SimpleNamespace(server_id="source-123", state="the-real-state")
@@ -96,11 +97,11 @@ async def test_resolve_source_id_raises_when_state_does_not_match_flow() -> None
     )
 
     with pytest.raises(ValueError):
-        await service.resolve_source_id("a-forged-state")
+        await service.resolve_flow("a-forged-state")
 
 
 @pytest.mark.asyncio
-async def test_resolve_source_id_propagates_malformed_state() -> None:
+async def test_resolve_flow_propagates_malformed_state() -> None:
     flow_manager = MagicMock(spec=FlowStateManager)
     flow_manager.decode_state.side_effect = ValueError("bad state")
     service = SkillSyncOAuthService(
@@ -112,7 +113,7 @@ async def test_resolve_source_id_propagates_malformed_state() -> None:
     )
 
     with pytest.raises(ValueError):
-        await service.resolve_source_id("state")
+        await service.resolve_flow("state")
 
 
 @pytest.mark.asyncio
@@ -144,6 +145,7 @@ async def test_callback_consumes_state_and_stores_tokens() -> None:
 
     user_id = await service.exchange_callback(
         source=source,
+        user_id="000000000000000000000001",
         code="code",
         state="state",
         redirect_uri="https://registry.example/callback",
@@ -189,10 +191,25 @@ def callback_context() -> SimpleNamespace:
     )
 
 
-async def _exchange(ctx: SimpleNamespace) -> str:
+async def _exchange(ctx: SimpleNamespace, *, user_id: str = "user-1") -> str:
     return await ctx.service.exchange_callback(
-        source=ctx.source, code="code", state=ctx.state, redirect_uri="https://registry.example/callback"
+        source=ctx.source,
+        user_id=user_id,
+        code="code",
+        state=ctx.state,
+        redirect_uri="https://registry.example/callback",
     )
+
+
+async def test_callback_rechecks_owner_after_consume_before_exchange(callback_context: SimpleNamespace) -> None:
+    ctx = callback_context
+    with pytest.raises(ValueError, match="OAuth flow belongs to a different user"):
+        await _exchange(ctx, user_id="user-2")
+
+    ctx.flow_manager.consume_flow.assert_awaited_once_with("flow", ctx.state)
+    ctx.http_client.post.assert_not_awaited()
+    ctx.token_service.store_tokens.assert_not_awaited()
+    assert await ctx.redis_client.get(ctx.marker_key) is None
 
 
 async def test_callback_records_completed_marker_after_storing_tokens(callback_context: SimpleNamespace) -> None:

@@ -31,6 +31,10 @@
 /api/v1/skill-sync-sources
 ```
 
+Reading a source or job requires `skills-read`. Creating, managing, syncing and connecting sources
+requires `skill-sync-write`, granted only to `jarvis-registry-admin`. See [Access Control](#access-control)
+for the additional permissions on individual sources.
+
 ---
 
 ## API Endpoints
@@ -443,7 +447,7 @@ Or when re-authorization is needed:
 
 This endpoint:
 1. Generate PKCE `code_verifier` + `code_challenge` (S256 via authlib)
-2. Store OAuth flow state in FlowStateManager (Redis or memory fallback)
+2. Store the initiating Registry user ID, source ID and flow state in Redis
 3. Redirect (`307`) to `https://github.com/login/oauth/authorize` with PKCE parameters
 
 **Response**: `307 Temporary Redirect`
@@ -460,36 +464,41 @@ This endpoint:
 
 **Endpoint**: `GET /api/v1/skill-sync-sources/oauth/callback`
 
-This is the GitHub OAuth redirect target. It is a **single constant URL for the whole deployment** — the
-`source_id` is no longer in the path; it is recovered from the `state` parameter. It is **unauthenticated**
-(GitHub redirects do not carry session cookies).
+GitHub redirects the browser to a single callback URL shared by all sources. The browser must
+have a valid Registry session cookie (default `jarvis_registry_session`) with `skill-sync-write`.
+The callback uses the saved flow to identify the source and the Registry user who started it.
 
 **Query Parameters** (set by GitHub):
 ```typescript
 {
   code?: string;    // Authorization code
-  state?: string;   // CSRF state token
+  state?: string;   // Opaque value returned from the authorization request
   error?: string;   // Error from GitHub (e.g., "access_denied")
 }
 ```
 
-**Behavior**:
-- Resolves `source_id` from `state` first. If `state` is missing or does not resolve to a known flow
-  (expired, already consumed, malformed) → redirects to the generic list page with `error=invalid_callback`
-  (there is no source to attribute the error to).
-- Once the source is resolved: if `error` is present or `code` is missing → redirects to that source's page
-  with `error=auth_failed`.
-- If source not found (404) → redirects to that source's page with `error=auth_failed`
-- Otherwise, validates state token and consumes the stored flow from FlowStateManager
-- Exchanges `code` for tokens at `https://github.com/login/oauth/access_token` with `code_verifier`
-- Stores encrypted tokens (access + refresh) in MongoDB `tokens`
-- **Stores the token only — it does NOT auto-trigger a sync.** The frontend then explicitly drives
-  test-connect (`POST /{source_id}/sync {dryRun:true}`) and, when ready, the real sync.
+1. Without a valid session, Registry sends the browser through login. The URL-encoded `next`
+   parameter preserves the entire relative callback path and query, including `code` and `state`.
+   If that path and query exceed 2048 characters before encoding, the user must reconnect.
+2. After the scope check, Registry verifies the full `state` against the saved flow. It compares
+   the session user ID with the initiating user ID before processing an error or missing code.
+   An account mismatch leaves the flow intact and returns to the list without a source ID.
+3. For a matching account and a valid code, Registry reads the source, atomically consumes the
+   pending flow and rechecks the owner. It exchanges the code with GitHub using PKCE and stores
+   encrypted tokens for that user and source. The callback never starts a sync.
 
-**Response**: `307 Temporary Redirect`
-- Success: `Location: {registry_client_url}/skill-sync-sources/{source_id}?status=connected`
-- Resolved-source error: `Location: {registry_client_url}/skill-sync-sources/{source_id}?error=auth_failed`
-- Unresolvable state: `Location: {registry_client_url}/skill-sync-sources?error=invalid_callback`
+All redirect destinations below are relative to `registry_client_url`.
+
+| Status | Condition | Destination or response |
+|---|---|---|
+| 302 | Session absent or expired | `/login?next=<encoded callback path and query>` |
+| 302 | Login needed and return path too long | `/skill-sync-sources?error=login_required` |
+| 403 | Session lacks `skill-sync-write` | JSON permission error before flow lookup |
+| 307 | Another Registry account started the flow | `/skill-sync-sources?error=account_mismatch` |
+| 307 | Missing or unrecognized state without a completion marker | `/skill-sync-sources?error=invalid_callback` |
+| 307 | Repeat callback matching a completion marker | `/skill-sync-sources/{source_id}` without another exchange |
+| 307 | GitHub error, missing code, missing source or exchange failure | `/skill-sync-sources/{source_id}?error=auth_failed` |
+| 307 | Tokens saved | `/skill-sync-sources/{source_id}?status=connected` |
 
 ---
 
@@ -558,19 +567,23 @@ Skill sync sources use the same ACL system as MCP Servers, A2A Agents, and Workf
 | Seed roles | `skill_sync_source_viewer` (permBits=1), `skill_sync_source_editor` (permBits=3), `skill_sync_source_owner` (permBits=15) |
 | On create | Creator is automatically granted OWNER permission (atomic MongoDB transaction) |
 
-**Per-endpoint permission requirements**:
+Each request must pass both the endpoint scope check and any applicable resource check.
+An existing EDIT or OWNER grant alone cannot authorize a write. `skills-write` continues to
+control individual skill operations. After upgrading, administrators with an older session
+must sign out and back in to receive `skill-sync-write`.
 
-| Endpoint | Required Permission |
-|----------|-------------------|
-| `POST /` (create) | Authenticated user (any) |
-| `GET /` (list) | VIEW (ACL-filtered) |
-| `GET /{id}` (detail) | VIEW |
-| `PUT /{id}` (update) | EDIT |
-| `DELETE /{id}` | DELETE |
-| `POST /{id}/sync` | EDIT |
-| `GET /{id}/oauth/initiate` | EDIT |
-| `GET /oauth/callback` | None (unauthenticated, GitHub redirect) |
-| `GET /{id}/jobs/{job_id}` | VIEW |
+| Endpoint | Required scope | Additional check |
+|---|---|---|
+| `POST /` (create) | `skill-sync-write` | Creator receives OWNER |
+| `GET /` (list) | `skills-read` | VIEW (ACL-filtered) |
+| `GET /{id}` (detail) | `skills-read` | VIEW |
+| `PUT /{id}` (update) | `skill-sync-write` | EDIT |
+| `DELETE /{id}` | `skill-sync-write` | DELETE |
+| `POST /{id}/sync` (including dry runs) | `skill-sync-write` | EDIT |
+| `GET /{id}/oauth/initiate` | `skill-sync-write` | EDIT |
+| `GET /oauth/callback` | `skill-sync-write` | Session user matches the active flow owner |
+| `PUT /api/v1/permissions/skillSyncSource/{id}` (share) | `skill-sync-write` (not `acl-write`) | SHARE |
+| `GET /{id}/jobs/{job_id}` | `skills-read` | VIEW |
 
 ---
 
@@ -743,19 +756,19 @@ QUEUED → DOWNLOADING → EXTRACTING → DISCOVERING → APPLYING → COMPLETED
 ### Flow Sequence
 
 ```
-1. User clicks "Connect GitHub"
+1. An administrator with EDIT clicks "Connect GitHub"
    → GET /api/v1/skill-sync-sources/{source_id}/oauth/initiate
 
 2. Server generates PKCE parameters:
    - code_verifier = secrets.token_urlsafe(32)
    - code_challenge = create_s256_code_challenge(code_verifier)  # via authlib
-   - Stores flow state in FlowStateManager (Redis / memory fallback)
+   - Stores the flow in Redis with the Registry user ID and source ID
 
 3. Server redirects (307) to GitHub:
    → https://github.com/login/oauth/authorize
      ?client_id={githubAppClientId}
      &redirect_uri={callback_url}
-     &state={encrypted_flow_state}
+     &state={state}
      &code_challenge={code_challenge}
      &code_challenge_method=S256
 
@@ -766,17 +779,22 @@ QUEUED → DOWNLOADING → EXTRACTING → DISCOVERING → APPLYING → COMPLETED
      ?code={authorization_code}
      &state={state}   # source_id is resolved from state
 
-6. Server exchanges code for tokens:
+6. Registry resumes login if needed and checks the scope and flow owner
+   → login_required if the login return path is too long
+   → 403 if the session lacks skill-sync-write
+   → account_mismatch if the account differs from the initiating user
+
+7. Registry consumes the flow, verifies its owner again and exchanges the code
    → POST https://github.com/login/oauth/access_token
      client_id, client_secret, code, redirect_uri, code_verifier
 
-7. Server stores encrypted tokens (AES-CBC) in MongoDB Token collection
+8. Server stores encrypted tokens (AES-CBC) in MongoDB Token collection
    (token only — no sync is auto-triggered)
 
-8. Server redirects to frontend:
+9. Server redirects to frontend:
    → {registry_client_url}/skill-sync-sources/{source_id}?status=connected
 
-9. Frontend then drives test-connect and sync explicitly:
+10. Frontend validates the connection and resumes a requested sync only after a successful test
    → POST /skill-sync-sources/{source_id}/sync { dryRun: true }   # validate config
    → POST /skill-sync-sources/{source_id}/sync { dryRun: false }  # real sync
 ```
@@ -791,11 +809,11 @@ never auto-triggers a sync — so the frontend decides when to test and when to 
 - This is a **full-page browser navigation**, not a `fetch`/XHR — `oauth/initiate` responds `307` to
   `github.com`, which a fetch cannot follow across origins:
   `window.location.href = "/api/v1/skill-sync-sources/{source_id}/oauth/initiate"`
-- After the user authorizes, GitHub → callback → the browser lands back on
-  `{registry_client_url}/skill-sync-sources/{source_id}?status=connected`. Read that `status`/`error`
-  query param to show a toast; then proceed to Step 2.
-- Callback error params the frontend should handle: `error=auth_failed` (on the source page) and
-  `error=invalid_callback` (on the generic list page, when the state could not be resolved).
+- On `status=connected`, clear the callback parameters and consume the saved intent once.
+  Only continue to Step 2 with `skill-sync-write` and EDIT. Resume Step 3 only for a saved sync intent.
+- Show `auth_failed` on the source page. On the external providers list, display a message for
+  `invalid_callback`, `account_mismatch` or `login_required` and remove the handled `error`
+  parameter while preserving other parameters. Stop there on any callback error.
 
 **Step 2 — Test connection** (`POST /{source_id}/sync` with `{ "dryRun": true }`)
 
@@ -821,6 +839,8 @@ never auto-triggers a sync — so the frontend decides when to test and when to 
 | real-sync `job` | Sync enqueued | Poll `GET /{source_id}/jobs/{job_id}` |
 | `?status=connected` (callback) | Token stored, no sync started | Toast, then Step 2 |
 | `?error=auth_failed` / `?error=invalid_callback` | OAuth callback failed | Show error |
+| `?error=account_mismatch` | A different Registry account started the connection | Sign in as that account or start a new connection |
+| `?error=login_required` | The original callback could not be resumed after login | Sign in to Registry and connect GitHub again |
 
 ### Token Prefix Reference
 

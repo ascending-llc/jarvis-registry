@@ -8,7 +8,10 @@ Tests:
 Note: All OAuth endpoints are served under /auth prefix when AUTH_SERVER_API_PREFIX=/auth.
 """
 
+import base64
+import hashlib
 import html
+import json
 import logging
 import time
 from http.cookies import SimpleCookie
@@ -57,6 +60,8 @@ from tests.support.oauth_state_store import (
 )
 
 API_PREFIX = "/auth"
+REGISTRY_MAX_RETURN_PATH_LENGTH = 2048
+COOKIE_NAME_VALUE_LIMIT = 4096
 
 OAUTH2_CONFIG = {
     "providers": {
@@ -511,6 +516,55 @@ def test_removed_providers_are_rejected_by_path_validation(test_client: TestClie
     response = test_client.get(f"{API_PREFIX}{path}", follow_redirects=False)
 
     assert response.status_code == 422
+
+
+@pytest.mark.integration
+@pytest.mark.oauth_flow
+def test_registry_login_round_trips_a_full_length_callback(test_client: TestClient) -> None:
+    _configure_oauth2(test_client)
+    _configure_identity_service(test_client)
+    provider = _mock_entra_provider({"groups": ["jarvis-registry-admin"]})
+    test_client.app.dependency_overrides[get_auth_provider] = lambda: provider
+
+    # A repeated filler string would compress away in the signed cookie.
+    code = base64.urlsafe_b64encode(hashlib.shake_256(b"test-code").digest(REGISTRY_MAX_RETURN_PATH_LENGTH)).decode()
+    target = f"/api/v1/mcp/demo/oauth/callback?state=test%2Bstate&code={code}"[:REGISTRY_MAX_RETURN_PATH_LENGTH]
+    payload = json.dumps({"nonce": "registry-login-nonce", "next": target})
+    client_state = base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+    redirect_uri = f"{settings.registry_url}/redirect"
+    login = test_client.get(
+        f"{API_PREFIX}/oauth2/login/entra",
+        params={
+            "client_id": settings.registry_app_name,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "code_challenge": "registry-challenge",
+            "code_challenge_method": "S256",
+            "resource": settings.registry_url,
+            "state": client_state,
+        },
+        follow_redirects=False,
+    )
+    assert login.status_code == 302
+    cookie = settings.oauth2_temp_session_cookie_name
+    assert len(cookie) + len(login.cookies[cookie]) <= COOKIE_NAME_VALUE_LIMIT
+    provider_state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    assert len(provider_state) <= 64
+
+    callback = f"{API_PREFIX}/oauth2/callback/entra"
+    with patch(
+        "auth_server.routes.oauth_flow.exchange_code_for_token", return_value={"access_token": "test"}
+    ) as exchange:
+        invalid = test_client.get(callback, params={"code": "test", "state": client_state}, follow_redirects=False)
+        assert invalid.status_code == 400
+        exchange.assert_not_awaited()
+        result = test_client.get(callback, params={"code": "test", "state": provider_state}, follow_redirects=False)
+
+    assert result.status_code == 302
+    destination = urlsplit(result.headers["location"])
+    assert destination._replace(query="").geturl() == redirect_uri
+    assert parse_qs(destination.query)["state"] == [client_state]
+    exchange.assert_awaited_once()
 
 
 @pytest.mark.integration

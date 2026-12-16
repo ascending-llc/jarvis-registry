@@ -21,6 +21,7 @@ import {
   consumeGithubOauthIntent,
   type GithubOauthIntent,
 } from '@/services/externalProvider/oauthIntent';
+import { getProviderWriteAccess } from '@/services/externalProvider/permissions';
 import { getSkillSyncSourceCallbackUrl } from '@/services/externalProvider/sync';
 import type { Federation } from '@/services/federation/type';
 import type { SkillSyncSourceDetail } from '@/services/skillSyncSource/type';
@@ -92,9 +93,8 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
-  const canWriteFederations = user?.scopes?.includes('federations-write') === true;
+  const { canWriteFederations, canWriteSkillSync, canRegisterExternal } = getProviderWriteAccess(user?.scopes);
   const canShareFederations = user?.scopes?.includes('federations-share') === true;
-  const canWriteSkills = user?.scopes?.includes('skills-write') === true;
   const initialForm = canWriteFederations ? INIT_DATA : INIT_GITHUB_DATA;
   const { showToast } = useGlobal();
   const { refreshFederationData, handleFederationUpdate } = useServer();
@@ -120,14 +120,14 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
   const isEditMode = Boolean(id);
   const activeProvider = isGithubSource ? skillSyncSource : federation;
   const permissions = activeProvider?.id === id ? activeProvider.permissions : undefined;
-  const canManageProvider = isGithubSource || canWriteFederations;
+  const canManageProvider = isGithubSource ? canWriteSkillSync : canWriteFederations;
   const canEditProvider = canManageProvider && !!permissions?.EDIT;
   const canDeleteProvider = canManageProvider && !!permissions?.DELETE;
-  const canShareProvider = (isGithubSource || canShareFederations) && !!permissions?.SHARE;
+  const canShareProvider = (isGithubSource ? canWriteSkillSync : canShareFederations) && !!permissions?.SHARE;
   const viewRequested = searchParams.get('isReadOnly') === 'true';
   const isReadOnly = viewRequested || (isEditMode && !canEditProvider);
   const isGithubForm = formData.providerType === 'github';
-  const canSave = !isReadOnly && (isEditMode || (isGithubForm ? canWriteSkills : canWriteFederations));
+  const canSave = !isReadOnly && (isEditMode || (isGithubForm ? canWriteSkillSync : canWriteFederations));
   const githubCallbackUrl = getSkillSyncSourceCallbackUrl();
   const hasUnsavedGithubChanges =
     isGithubSource && skillSyncSource !== null && hasGithubFormChanges(skillSyncSource, formData);
@@ -467,6 +467,8 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
     if (oauthStatus !== 'connected') return;
 
     const intent = consumeGithubOauthIntent(id);
+    if (!canEditProvider) return;
+
     showToast('GitHub connected. Validating the connection now.', 'info');
     void (async () => {
       const detailGeneration = detailRequestGenerationRef.current;
@@ -477,6 +479,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
       if (detailGeneration === detailRequestGenerationRef.current) await getDetail();
     })();
   }, [
+    canEditProvider,
     getDetail,
     id,
     isGithubSource,
@@ -567,7 +570,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
     }
   };
 
-  if (!isEditMode && !canWriteFederations && !canWriteSkills) {
+  if (!isEditMode && !canRegisterExternal) {
     return <Navigate to={EXTERNAL_PROVIDERS_LIST_PATH} replace />;
   }
 
@@ -639,7 +642,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
                 {isGithubSource && skillSyncSource && (
                   <GithubAuthorizationPanel
                     connected={skillSyncSource.authorization.connected}
-                    canConnect={skillSyncSource.permissions.EDIT}
+                    canConnect={canEditProvider}
                     connectDisabledReason={
                       !isReadOnly && hasUnsavedGithubChanges ? 'Save changes before connecting' : undefined
                     }
@@ -653,7 +656,7 @@ function ProviderForm({ id, isGithubSource }: { id: string | null; isGithubSourc
                   isEditMode={isEditMode}
                   isReadOnly={isReadOnly}
                   canWriteFederations={canWriteFederations}
-                  canWriteSkills={canWriteSkills}
+                  canWriteSkillSync={canWriteSkillSync}
                   hasGithubClientSecret={skillSyncSource?.hasClientSecret}
                   githubCallbackUrl={githubCallbackUrl}
                   onCopyGithubCallbackUrl={() => void handleCopyGithubCallbackUrl()}

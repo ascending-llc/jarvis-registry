@@ -2,9 +2,11 @@
 
 import base64
 import json
+import logging
 import time
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI, Request
@@ -33,6 +35,7 @@ from registry_pkgs.directory import (
     CurrentAuthorization,
     UserNoLongerAuthorizedError,
 )
+from tests.oauth_callback_support import full_length_callback
 
 
 def _encode_state(data: object) -> str:
@@ -202,6 +205,29 @@ async def _successful_callback(
         )
 
     return response
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/v1/mcp/github/oauth/callback", "/api/v1/skill-sync-sources/oauth/callback"])
+async def test_login_resumes_oauth_callback_without_logging_state(
+    path: str, mock_request: Mock, mock_settings: Mock, mock_user: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    target = full_length_callback(path)
+    with caplog.at_level(logging.INFO, logger="registry.api.redirect_routes"):
+        login = await oauth2_login_redirect("entra", next_path=target)
+    location = login.headers["location"]
+    state = parse_qs(urlsplit(location).query)["state"][0]
+    assert state not in caplog.text
+    assert location not in caplog.text
+    assert "callback-state" not in caplog.text
+    assert "example%2Bcode" not in caplog.text
+
+    nonce = _cookies_from_response(login)[mock_settings.oauth2_state_nonce_cookie_name].value
+    response = await _successful_callback(
+        mock_request=mock_request, mock_user=mock_user, state=state, state_nonce=nonce
+    )
+    assert response.headers["location"] == f"{mock_settings.registry_client_url}{target}"
 
 
 @pytest.mark.unit

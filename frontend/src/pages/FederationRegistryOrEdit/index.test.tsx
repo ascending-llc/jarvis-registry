@@ -4,7 +4,7 @@ import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import FederationCard from '@/components/FederationCard';
-import { saveGithubOauthIntent } from '@/services/externalProvider/oauthIntent';
+import { consumeGithubOauthIntent, saveGithubOauthIntent } from '@/services/externalProvider/oauthIntent';
 import type { Federation } from '@/services/federation/type';
 import type { SkillSyncSourceDetail } from '@/services/skillSyncSource/type';
 import { CONCURRENT_MODIFICATION_ERROR, CONCURRENT_MODIFICATION_MESSAGE } from '@/utils/concurrentModification';
@@ -15,7 +15,7 @@ const EXTERNAL_PROVIDERS_LIST_PATH = '/?tab=external';
 const conflict = { httpStatus: 409, detail: { error: CONCURRENT_MODIFICATION_ERROR } };
 
 const mocks = vi.hoisted(() => ({
-  scopes: ['skills-write'],
+  scopes: ['skill-sync-write'],
   navigate: vi.fn(),
   showToast: vi.fn(),
   refreshFederationData: vi.fn(),
@@ -143,7 +143,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
-  mocks.scopes = ['skills-write'];
+  mocks.scopes = ['skill-sync-write'];
   sessionStorage.clear();
 });
 
@@ -484,7 +484,38 @@ describe('external provider access', () => {
     expect(screen.queryByRole('button', { name: 'Share external provider' })).toBeNull();
   });
 
-  test('a skills writer sees only GitHub when returning from cloud details and can create a source', async () => {
+  test.each([
+    { scopes: ['skills-write'], hasWriteAcl: true },
+    { scopes: ['federations-write'], hasWriteAcl: true },
+    { scopes: ['skill-sync-write'], hasWriteAcl: false },
+  ])('GitHub writes require both scope and ACL ($scopes, write ACL $hasWriteAcl)', async ({ scopes, hasWriteAcl }) => {
+    mocks.scopes = scopes;
+    const source = {
+      ...githubSource,
+      permissions: { ...githubSource.permissions, EDIT: hasWriteAcl, DELETE: hasWriteAcl },
+    };
+    mocks.getSkillSyncSource.mockResolvedValue(source);
+    saveGithubOauthIntent(source.id, 'sync');
+    renderAt('/federation-edit?id=src-1&provider=github&status=connected');
+
+    expect((await descriptionInput()).hasAttribute('disabled')).toBe(true);
+    // Sharing a GitHub source needs skill-sync-write as well as the SHARE ACL.
+    expect(screen.queryByRole('button', { name: 'Share external provider' }) !== null).toBe(
+      scopes.includes('skill-sync-write'),
+    );
+    for (const name of ['Update', 'Sync', 'Test Connection', 'Delete external provider', 'Reconnect GitHub']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+    expect(consumeGithubOauthIntent(source.id)).toBeNull();
+    expect(mocks.syncSkillSyncSource).not.toHaveBeenCalled();
+    expect(mocks.syncHook.startSync).not.toHaveBeenCalled();
+
+    render(<FederationCard externalProvider={{ backendKind: 'skill-sync-source', data: source }} />);
+    expect(screen.queryByRole('button', { name: 'Edit external provider' })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Sync external provider' }).disabled).toBe(true);
+  });
+
+  test('a skill sync writer sees only GitHub when returning from cloud details and can create a source', async () => {
     mocks.getFederation.mockResolvedValue(awsFederation);
     render(
       <MemoryRouter
@@ -517,17 +548,23 @@ describe('external provider access', () => {
     );
   });
 
-  test('the create form defaults to AWS when the user can write federations', async () => {
-    mocks.scopes = ['skills-write', 'federations-write'];
+  test.each([
+    { scopes: ['federations-write'], github: false },
+    { scopes: ['skill-sync-write', 'federations-write'], github: true },
+  ])('the create form defaults to AWS with $scopes', async ({ scopes, github }) => {
+    mocks.scopes = scopes;
     renderAt('/federation-registry');
 
     expect(await screen.findByLabelText(/^Region/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /Azure AI Foundry/ })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /GitHub.*Sync skills/ })).toBeTruthy();
+    expect(Boolean(screen.queryByRole('button', { name: /GitHub.*Sync skills/ }))).toBe(github);
   });
 
-  test('a user without either write scope is returned to the provider list from a create link', async () => {
-    mocks.scopes = [];
+  test.each([
+    { scopes: [] },
+    { scopes: ['skills-write'] },
+  ])('a create link with $scopes returns to the provider list', async ({ scopes }) => {
+    mocks.scopes = scopes;
     render(
       <MemoryRouter
         initialEntries={['/federation-registry']}
