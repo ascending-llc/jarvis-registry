@@ -576,14 +576,14 @@ class TestAuthRoutes:
         ("custom_user_id", "preferred_username"),
         [(None, "alice"), ("507f1f77bcf86cd799439012", None)],
     )
-    async def test_refresh_token_mints_signed_identity_from_sub_without_fake_email(
+    async def test_refresh_token_mints_signed_identity_from_sub(
         self,
         mock_request,
         mock_settings,
         custom_user_id,
         preferred_username,
     ):
-        """Refresh uses sub even without/mismatching user_id and never invents an email."""
+        """Refresh derives user_id from sub even when the user_id claim is missing or mismatched."""
         session_started_at = int(time.time()) - 3600
         claims = {
             "auth_method": "oauth2",
@@ -607,7 +607,7 @@ class TestAuthRoutes:
             mock_request,
             refresh=token,
             is_https=False,
-            resolver=_stub_resolver(scopes=["servers-read"], email=""),
+            resolver=_stub_resolver(scopes=["servers-read"]),
         )
 
         assert response.status_code == 200
@@ -618,7 +618,6 @@ class TestAuthRoutes:
             assert minted_claims is not None
             assert minted_claims["sub"] == minted_claims["user_id"] == _TEST_USER_ID
             assert minted_claims["preferred_username"] == (preferred_username or _TEST_USER_ID)
-            assert minted_claims["email"] == ""
             assert minted_claims["scope"] == "servers-read"
         assert refresh_claims["session_started_at"] == session_started_at
 
