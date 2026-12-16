@@ -2,7 +2,6 @@
   "jarvis-demo": {
     "environment": "demo",
     "bucket": "jarvis-demo-bucket-f9e80583",
-    "aws_deploy_role": "DEMO_DEPLOY_ROLE_ARN",
     "eks_cluster_name": "ascending-s-api-cluster"
   }
 }

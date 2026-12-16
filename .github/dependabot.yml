@@ -3,12 +3,17 @@
 # cooldown: Dependabot waits this many days after a release before it proposes it, which gives the
 # community time to spot a compromised release.
 #
-# Review a bump to deploy.yaml, tag_build_images.yaml, create_release.yaml, release_changelog.yaml,
-# gitnexus-index.yml or docs.yml with extra care: no PR check runs those workflows.
+# docs.yml and gitnexus-index.yml are excluded: they publish on every push to main and no PR check
+# runs them, so a bump could not be tested before it ran with their credentials. Bump them by hand.
+# The manual workflows (deploy, tag_build_images, create_release, release_changelog) are included but
+# are not run by PR checks either, so run them once after merging a bump that touches them.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: "/"
+    exclude-paths:
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/gitnexus-index.yml"
     schedule:
       interval: weekly
     cooldown:
