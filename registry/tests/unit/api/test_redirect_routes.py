@@ -2,12 +2,14 @@
 
 import base64
 import json
+import time
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.responses import RedirectResponse
+from fastapi.testclient import TestClient
 
 from registry.api.redirect_routes import (
     MAX_RETURN_PATH_LENGTH,
@@ -16,7 +18,20 @@ from registry.api.redirect_routes import (
     _sanitize_return_path,
     oauth2_callback,
     oauth2_login_redirect,
+    router,
     settings,
+)
+from registry.deps import get_authorization_resolver
+from registry.utils.crypto_utils import (
+    generate_refresh_token,
+    verify_access_token,
+    verify_refresh_token,
+)
+from registry_pkgs.core.scopes import map_groups_to_scopes
+from registry_pkgs.directory import (
+    AuthorizationLookupUnavailableError,
+    CurrentAuthorization,
+    UserNoLongerAuthorizedError,
 )
 
 
@@ -292,3 +307,232 @@ async def test_oauth2_callback_clears_login_cookies_on_early_valid_state_errors(
     assert expected_error in response.headers["location"]
     assert cookies[settings.oauth2_code_verifier_cookie_name]["max-age"] == "0"
     assert cookies[settings.oauth2_state_nonce_cookie_name]["max-age"] == "0"
+
+
+_REFRESH_USER_ID = "000000000000000000000001"
+
+
+def _make_user(*, role: str = "USER", email: str = "user@example.com") -> Mock:
+    user = Mock()
+    user.role = role
+    user.email = email
+    return user
+
+
+def _build_refresh_client(resolver: Mock, refresh_jwt: str) -> TestClient:
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_authorization_resolver] = lambda: resolver
+    return TestClient(app, cookies={settings.refresh_cookie_name: refresh_jwt})
+
+
+def _mint_refresh_cookie(
+    *,
+    user_id: str = _REFRESH_USER_ID,
+    username: str = "alice",
+    auth_method: str = "oauth2",
+    provider: str = "entra",
+    groups: list[str] | None = None,
+    scopes: list[str] | None = None,
+    role: str = "user",
+    email: str = "old@example.com",
+    session_started_at: int | None = None,
+) -> str:
+    return generate_refresh_token(
+        user_id=user_id,
+        username=username,
+        auth_method=auth_method,
+        provider=provider,
+        groups=["jarvis-registry-admin"] if groups is None else groups,
+        scopes=map_groups_to_scopes(["jarvis-registry-admin"]) if scopes is None else scopes,
+        role=role,
+        email=email,
+        session_started_at=int(time.time()) - 3600 if session_started_at is None else session_started_at,
+    )
+
+
+def _cookies_from_test_response(response) -> SimpleCookie:
+    cookies = SimpleCookie()
+    for header in response.headers.get_list("set-cookie"):
+        cookies.load(header)
+    return cookies
+
+
+def _assert_auth_cookies_cleared(response) -> None:
+    cookies = _cookies_from_test_response(response)
+    for cookie_name in (
+        settings.session_cookie_name,
+        settings.refresh_cookie_name,
+        settings.csrf_cookie_name,
+    ):
+        assert cookie_name in cookies
+        assert cookies[cookie_name].value == ""
+        assert cookies[cookie_name]["max-age"] == "0"
+
+
+@pytest.mark.unit
+def test_refresh_demoted_user_drops_removed_admin_scopes() -> None:
+    user_scopes = map_groups_to_scopes(["jarvis-registry-user"])
+    resolver = Mock()
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=_make_user(role="USER", email="alice@example.com"),
+            scope_groups=["jarvis-registry-user"],
+            scopes=user_scopes,
+        )
+    )
+    refresh_jwt = _mint_refresh_cookie(
+        groups=["jarvis-registry-admin"],
+        scopes=map_groups_to_scopes(["jarvis-registry-admin"]),
+    )
+    client = _build_refresh_client(resolver, refresh_jwt)
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 200
+    resolver.resolve.assert_awaited_once_with(_REFRESH_USER_ID)
+    cookies = _cookies_from_test_response(resp)
+    access_claims = verify_access_token(cookies[settings.session_cookie_name].value)
+    refresh_claims = verify_refresh_token(cookies[settings.refresh_cookie_name].value)
+    assert access_claims is not None
+    assert refresh_claims is not None
+
+    expected_scopes = set(user_scopes) - {"mcp-proxy-ops", "a2a-proxy-ops"}
+    for claims in (access_claims, refresh_claims):
+        granted = set(claims["scope"].split())
+        assert granted == expected_scopes
+        assert claims["groups"] == ["jarvis-registry-user"]
+        assert "acl-write" not in granted
+        assert "system-ops" not in granted
+        assert "federations-write" not in granted
+
+
+@pytest.mark.unit
+def test_refresh_promoted_user_widens_scopes_excluding_proxy_ops() -> None:
+    admin_scopes = map_groups_to_scopes(["jarvis-registry-admin"])
+    resolver = Mock()
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=_make_user(role="ADMIN", email="alice@example.com"),
+            scope_groups=["jarvis-registry-admin"],
+            scopes=admin_scopes,
+        )
+    )
+    refresh_jwt = _mint_refresh_cookie(
+        groups=["jarvis-registry-user"],
+        scopes=map_groups_to_scopes(["jarvis-registry-user"]),
+    )
+    client = _build_refresh_client(resolver, refresh_jwt)
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 200
+    cookies = _cookies_from_test_response(resp)
+    access_claims = verify_access_token(cookies[settings.session_cookie_name].value)
+    assert access_claims is not None
+
+    granted = set(access_claims["scope"].split())
+    assert granted == set(admin_scopes) - {"mcp-proxy-ops", "a2a-proxy-ops"}
+    assert {"acl-write", "system-ops", "federations-write"}.issubset(granted)
+    assert "mcp-proxy-ops" not in granted
+    assert "a2a-proxy-ops" not in granted
+    assert access_claims["groups"] == ["jarvis-registry-admin"]
+
+
+@pytest.mark.unit
+def test_refresh_deleted_user_returns_401_and_clears_cookies() -> None:
+    resolver = Mock()
+    resolver.resolve = AsyncMock(side_effect=UserNoLongerAuthorizedError("User not found"))
+    client = _build_refresh_client(resolver, _mint_refresh_cookie())
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Session expired, please log in again"}
+    _assert_auth_cookies_cleared(resp)
+
+
+@pytest.mark.unit
+def test_refresh_lookup_unavailable_returns_503_without_clearing_cookies() -> None:
+    resolver = Mock()
+    resolver.resolve = AsyncMock(side_effect=AuthorizationLookupUnavailableError("IdP timeout"))
+    client = _build_refresh_client(resolver, _mint_refresh_cookie())
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "Identity provider is temporarily unavailable"}
+    assert resp.headers.get_list("set-cookie") == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("resolved_scopes", [[], ["mcp-proxy-ops", "a2a-proxy-ops"]])
+def test_refresh_zero_scopes_returns_401_and_clears_cookies(resolved_scopes: list[str]) -> None:
+    resolver = Mock()
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=_make_user(),
+            scope_groups=[],
+            scopes=resolved_scopes,
+        )
+    )
+    client = _build_refresh_client(resolver, _mint_refresh_cookie())
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "No permissions are currently assigned to this account"}
+    _assert_auth_cookies_cleared(resp)
+
+
+@pytest.mark.unit
+def test_refresh_updates_role_and_email_from_user_document() -> None:
+    fixed_start = int(time.time()) - 7200
+    resolver = Mock()
+    resolver.resolve = AsyncMock(
+        return_value=CurrentAuthorization(
+            user=_make_user(role="ADMIN", email="fresh@example.com"),
+            scope_groups=["jarvis-registry-user"],
+            scopes=map_groups_to_scopes(["jarvis-registry-user"]),
+        )
+    )
+    refresh_jwt = _mint_refresh_cookie(
+        username="alice",
+        auth_method="oauth2",
+        provider="entra",
+        role="user",
+        email="stale@example.com",
+        session_started_at=fixed_start,
+    )
+    client = _build_refresh_client(resolver, refresh_jwt)
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 200
+    cookies = _cookies_from_test_response(resp)
+    access_claims = verify_access_token(cookies[settings.session_cookie_name].value)
+    refresh_claims = verify_refresh_token(cookies[settings.refresh_cookie_name].value)
+    assert access_claims is not None
+    assert refresh_claims is not None
+    for claims in (access_claims, refresh_claims):
+        assert claims["role"] == "ADMIN"
+        assert claims["email"] == "fresh@example.com"
+        assert claims["preferred_username"] == "alice"
+        assert claims["auth_method"] == "oauth2"
+        assert claims["provider"] == "entra"
+    assert refresh_claims["session_started_at"] == fixed_start
+
+
+@pytest.mark.unit
+def test_refresh_after_absolute_session_cap_returns_401_without_calling_resolver() -> None:
+    resolver = Mock()
+    resolver.resolve = AsyncMock()
+    expired_start = int(time.time()) - (15 * 86400)
+    client = _build_refresh_client(resolver, _mint_refresh_cookie(session_started_at=expired_start))
+
+    resp = client.post("/redirect/refresh")
+
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Session expired, please log in again"}
+    _assert_auth_cookies_cleared(resp)
+    resolver.resolve.assert_not_awaited()
