@@ -114,6 +114,7 @@ For execution failures, read the actual error:
 
 - A stale or missing server/agent ID requires rediscovery before another execution attempt. Never repeat a known stale ID.
 - A disabled tool must not be retried. Choose another matching discovered candidate or report that the tool is unavailable.
+- A disabled server must not be retried. Choose another matching discovered candidate or report that the server is unavailable.
 - An authentication or consent failure requires surfacing the supplied authorization instructions and waiting for the user to complete them. Do not repeatedly rediscover or execute to bypass authorization.
 - A transient invocation failure may permit a retry or another matching discovered candidate, within the user's authorization. Do not replay actions with uncertain side effects blindly.
 

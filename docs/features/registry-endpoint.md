@@ -110,7 +110,7 @@ That enables:
 
 Direct routes still check the applicable server or agent resource permissions. Review the telemetry configured for that route rather than assuming it emits every field needed for an investigation.
 
-The MCP direct-connect proxy does **not** enforce the Registry's server-wide `disabledTools` list. That list hides disabled tools from `discover_servers` and rejects them through `execute_tool`; it is not a per-user tool permission. See [MCP Tool Enablement API](../design/mcp-tool-enablement-api.md) before treating gateway and direct-proxy routes as equivalent.
+The MCP direct-connect proxy refuses `tools/call` for any tool in the Registry's server-wide `disabledTools` list before forwarding, while its handshake `tools/list` still passes the downstream list through unfiltered. That list hides disabled tools from `discover_servers` and rejects them on both `execute_tool` and direct-proxy `tools/call`; it is not a per-user tool permission. See [MCP Tool Enablement API](../design/mcp-tool-enablement-api.md) for the full contract.
 
 ---
 
