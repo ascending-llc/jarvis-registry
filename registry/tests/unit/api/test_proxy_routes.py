@@ -49,6 +49,7 @@ from registry_pkgs.core.exceptions import (
 from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models.a2a_agent import NoSupportedTransportError
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode, McpAuthMode
+from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
 from registry_pkgs.testing.federation_metadata import make_azure_foundry_metadata
 
 VALID_OBJECT_ID = "507f1f77bcf86cd799439011"
@@ -64,17 +65,19 @@ _AUTH_CONTEXT = {
 
 def _make_server(
     *,
-    enabled: bool = True,
+    enabled: object = True,
     auth_mode: McpAuthMode = McpAuthMode.NONE,
     transport: str = "streamable-http",
     disabled_tools: list[str] | None = None,
 ):
+    config: dict[str, Any] = {"enabled": enabled, "type": transport, "url": "https://example.com/mcp"}
     return SimpleNamespace(
         id=PydanticObjectId(),
         mcp_auth_mode=auth_mode,
         path="/github",
         serverName="github",
-        config={"enabled": enabled, "type": transport, "url": "https://example.com/mcp"},
+        config=config,
+        is_enabled=ExtendedMCPServer.is_enabled.fget(SimpleNamespace(config=config)),
         registryDisabledTools=disabled_tools or [],
         is_tool_disabled=lambda tool_name: tool_name in (disabled_tools or []),
     )
@@ -706,6 +709,34 @@ async def test_post_proxy_headless_agent_bypasses_server_consent(monkeypatch):
     pending_store.save.assert_not_awaited()
 
 
+async def test_post_proxy_refuses_non_bool_enabled_string(monkeypatch):
+    monkeypatch.setattr(
+        "registry.api.proxy_routes._parse_json_rpc_body",
+        AsyncMock(return_value={"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": {"name": "search"}}),
+    )
+    forward = AsyncMock()
+    monkeypatch.setattr(proxy_routes, "proxy_to_mcp_server", forward)
+
+    resp = await dynamic_mcp_post_proxy(
+        request=_post_request(VALID_OBJECT_ID),
+        user_id=VALID_OBJECT_ID,
+        server_path="github",
+        auth_context=_AUTH_CONTEXT,
+        server_service=_server_service(_make_server(enabled="true")),
+        oauth_service=Mock(),
+        proxy_client=Mock(),
+        acl_service=_acl_service(),
+        consent_store=_consent_store(has_server_consent=True),
+        pending_store=Mock(spec=PendingConsentStore),
+    )
+
+    body = json.loads(resp.body)
+    assert resp.status_code == 200
+    assert body["result"]["isError"] is True
+    assert "is disabled" in body["result"]["content"][0]["text"]
+    forward.assert_not_awaited()
+
+
 async def test_post_proxy_headless_agent_still_enforces_acl(monkeypatch):
     monkeypatch.setattr(
         "registry.api.proxy_routes._parse_json_rpc_body",
@@ -757,6 +788,23 @@ async def test_get_proxy_acl_allowed_continues():
         server_path="github",
         auth_context=_AUTH_CONTEXT,
         server_service=_server_service(_make_server(enabled=False)),
+        oauth_service=Mock(),
+        proxy_client=Mock(),
+        acl_service=_acl_service(),
+    )
+
+    body = json.loads(resp.body)
+    assert resp.status_code == 404
+    assert "disabled" in body["detail"].lower()
+
+
+async def test_get_proxy_refuses_non_bool_enabled_string():
+    resp = await dynamic_mcp_get_proxy(
+        request=_get_request(VALID_OBJECT_ID),
+        user_id=VALID_OBJECT_ID,
+        server_path="github",
+        auth_context=_AUTH_CONTEXT,
+        server_service=_server_service(_make_server(enabled="true")),
         oauth_service=Mock(),
         proxy_client=Mock(),
         acl_service=_acl_service(),
