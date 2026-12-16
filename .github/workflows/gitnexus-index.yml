@@ -23,12 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
 
@@ -41,7 +41,7 @@ jobs:
         run: echo "version=1.6.4-rc.77" >> "$GITHUB_OUTPUT"
 
       - name: Cache npm and gitnexus tree-sitter grammars
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.npm
@@ -52,7 +52,7 @@ jobs:
         run: npx -y gitnexus@${{ steps.gitnexus.outputs.version }} analyze --force --embeddings --skip-agents-md
 
       - name: Assume IAM role
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.SAAS_AWS_DEPLOY_ROLE_ARN }}
           role-session-name: gitnexus-index-session

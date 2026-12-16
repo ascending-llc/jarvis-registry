@@ -1,0 +1,20 @@
+# Proposes version bumps for the GitHub Actions pinned to commit SHAs in .github/workflows.
+#
+# cooldown: Dependabot waits this many days after a release before it proposes it, which gives the
+# community time to spot a compromised release.
+#
+# Review a bump to deploy.yaml, tag_build_images.yaml, create_release.yaml, release_changelog.yaml,
+# gitnexus-index.yml or docs.yml with extra care: no PR check runs those workflows.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # Paused while HashiCorp rotates the signing and release credentials exposed in its CI incident
+    # (security bulletin HCSEC-2026-64, Dec 2026); HashiCorp advises against automatic upgrades
+    # until then. Remove this once HashiCorp says the rotation is complete.
+    ignore:
+      - dependency-name: "hashicorp/*"
