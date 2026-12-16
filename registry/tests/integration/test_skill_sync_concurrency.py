@@ -611,6 +611,7 @@ async def test_problem_4_stale_token_refresh_and_oauth_callback_store_no_tokens(
         with pytest.raises(ValueError, match="configuration changed during authorization"):
             await oauth_service.exchange_callback(
                 source=source,
+                user_id=user_id,
                 code="code",
                 state=state,
                 redirect_uri="https://registry.example/callback",

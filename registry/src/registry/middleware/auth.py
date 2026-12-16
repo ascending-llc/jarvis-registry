@@ -1,6 +1,6 @@
 import logging
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -55,29 +55,20 @@ def _required_bearer_scope(path: str) -> str:
     return "mcp-proxy-ops"
 
 
+def _mcp_login_required_path(match: re.Match[str]) -> str:
+    query = urlencode({"type": "error", "serverPath": match["server_path"], "error": "login_required"})
+    return f"/oauth-callback?{query}"
+
+
+def _skill_sync_login_required_path(_: re.Match[str]) -> str:
+    return "/skill-sync-sources?error=login_required"
+
+
 class UnifiedAuthMiddleware:
-    """
-    A unified authentication middleware that encapsulates the functionality of `enhanced_auth` and `nginx_proxied_auth`.
+    """Authenticate requests and populate request.state for downstream permission checks.
 
-    It automatically attempts all authentication methods and stores the results in `request.state`.
-
-    Path Matching Logic:
-    --------------------
-    1. public_paths_compiled: Paths that are PUBLICLY accessible (no authentication required)
-       - These act as EXCEPTIONS to authenticated paths via double-check logic
-       - Use specific patterns to carve out public endpoints from broader authenticated patterns
-       - Example: "/api/{versions}/mcp/{server_name}/oauth/callback" is public despite matching broader MCP pattern
-
-    How to Define Paths:
-    --------------------
-    public_paths_compiled:
-      - Define SPECIFIC patterns that should be accessible without auth
-      - These override authenticated patterns via double-check
-      - Use more specific paths to carve out exceptions
-      - Examples:
-        * "/api/{versions}/mcp/{server_name}/oauth/callback" - Specific OAuth callback (public)
-        * "/.well-known/{path:path}" - OAuth discovery endpoints (must be public per RFC)
-        * "/health" - Health check endpoint (public)
+    Public endpoints such as discovery and health checks bypass authentication. Browser
+    OAuth callbacks and downstream authorization require a session and can resume after login.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -95,8 +86,6 @@ class UnifiedAuthMiddleware:
                 "/redirect/{provider}",
                 "/api/auth/providers",
                 "/api/auth/config",
-                f"/api/{settings.api_version}/mcp/{{server_name}}/oauth/callback",  # OAuth callback is public
-                f"/api/{settings.api_version}/skill-sync-sources/oauth/callback",
                 f"/api/{settings.api_version}/mcp/downstream/oauth/device/{{user_id}}/{{server_path:path}}",
                 f"/api/{settings.api_version}/mcp/downstream/oauth/token/{{user_id}}/{{server_path:path}}",
                 f"/api/{settings.api_version}/mcp/consent/device/resolve",
@@ -105,8 +94,15 @@ class UnifiedAuthMiddleware:
                 "/.well-known/{path:path}",  # OAuth discovery endpoints must be public
             ]
         )
+        self._callback_error_paths = {
+            f"/api/{settings.api_version}/mcp/{{server_path}}/oauth/callback": _mcp_login_required_path,
+            f"/api/{settings.api_version}/skill-sync-sources/oauth/callback": _skill_sync_login_required_path,
+        }
         self.soft_auth_paths_compiled = self._compile_patterns(
-            [f"/api/{settings.api_version}/mcp/downstream/oauth/authorize/{{user_id}}/{{server_path:path}}"]
+            [
+                *self._callback_error_paths,
+                f"/api/{settings.api_version}/mcp/downstream/oauth/authorize/{{user_id}}/{{server_path:path}}",
+            ]
         )
 
         logger.info(f"Auth middleware initialized with Starlette routing: {len(self.public_paths_compiled)} public.")
@@ -119,14 +115,19 @@ class UnifiedAuthMiddleware:
         """Single source of truth for the proxy/non-proxy split."""
         return path.startswith("/proxy/")
 
-    def _is_downstream_authorize_route(self, request: Request, path: str) -> bool:
-        """Return whether this GET authorize entrypoint is eligible for soft authentication."""
+    def _is_soft_auth_route(self, request: Request, path: str) -> bool:
         return request.method == "GET" and self._match_path(path, self.soft_auth_paths_compiled)
 
     def _build_soft_auth_response(self, request: Request, path: str) -> Response:
         """Build a login redirect, or reject a return target too large to round-trip safely."""
         next_path = f"{path}?{request.url.query}" if request.url.query else path
         if len(next_path) > MAX_RETURN_PATH_LENGTH:
+            # A browser callback cannot resume without the full query. Offer a fresh
+            # connection on the frontend, without forwarding any callback parameters.
+            for pattern, regex, *_ in self.soft_auth_paths_compiled:
+                error_path = self._callback_error_paths.get(pattern)
+                if error_path and (match := regex.match(path)):
+                    return RedirectResponse(f"{settings.registry_client_url}{error_path(match)}", status_code=302)
             return JSONResponse(
                 status_code=status.HTTP_414_URI_TOO_LONG,
                 content={"detail": OAUTH_AUTHORIZE_RETURN_URL_TOO_LONG_DETAIL},
@@ -257,7 +258,7 @@ class UnifiedAuthMiddleware:
                 return user_context
             raise AuthenticationError("Managed-agent Bearer token required for proxy routes")
 
-        if self._is_downstream_authorize_route(request, path):
+        if self._is_soft_auth_route(request, path):
             user_context = await self._try_session_auth(request)
             if user_context:
                 return user_context

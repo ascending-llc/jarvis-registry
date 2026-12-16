@@ -840,11 +840,10 @@ async def oauth2_login(
             }
             return RedirectResponse(f"{error_url}?{urlencode(params)}", 302)
 
-        internal_state_data = {"nonce": secrets.token_urlsafe(24), "client_state": state}
-        internal_state = base64.urlsafe_b64encode(json.dumps(internal_state_data).encode("utf-8")).decode().rstrip("=")
-
+        # Client state may contain an upstream OAuth callback. Keep it in the signed
+        # session and send only an independent nonce to the identity provider.
         session_data = {
-            "state": internal_state,
+            "state": secrets.token_urlsafe(32),
             "client_state": state,
             "provider": provider,
             "redirect_uri": redirect_uri,
@@ -1133,10 +1132,7 @@ async def oauth2_callback(
         session_device_code = session_data.get("device_code")
         device_code = session_device_code if is_device_flow and isinstance(session_device_code, str) else None
 
-        # Decode internal state from temp session to compare client_state
-        internal_state = session_data.get("state")
-
-        if state != internal_state:
+        if state != session_data.get("state"):
             return JSONResponse({"detail": "Invalid state parameter"}, 400)
 
         if provider != session_data.get("provider"):

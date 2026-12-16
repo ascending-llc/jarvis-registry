@@ -43,7 +43,7 @@ Use a nonproduction Registry, an approved private GitHub test repository, and th
 
 | Identity | Access for this exercise |
 | --- | --- |
-| Owner | Creates and manages the GitHub source, imports the skill, and manages sharing |
+| Owner | A Registry administrator with `skill-sync-write` who creates and manages the GitHub source, imports the skill, and manages sharing |
 | Developer A | Has a direct Viewer grant on the imported skill |
 | Developer B | Has no direct, group, or public grant on that skill |
 

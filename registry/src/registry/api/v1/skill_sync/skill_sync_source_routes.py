@@ -1,6 +1,6 @@
 import logging
 import math
-from urllib.parse import urlencode
+import secrets
 
 from beanie import PydanticObjectId
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
@@ -57,6 +57,7 @@ from ....services.skill_sync_oauth_service import SkillSyncOAuthService
 from ....services.skill_sync_service import SkillSyncService
 from ....services.skill_sync_source_crud_service import SkillSyncSourceCrudService
 from ....services.skill_sync_token_service import SkillSyncTokenService
+from ..oauth_callback_openapi import CALLBACK_OPENAPI, CALLBACK_STATE_DESCRIPTION, callback_responses
 
 logger = logging.getLogger(__name__)
 
@@ -520,51 +521,66 @@ async def initiate_skill_sync_oauth(
         ) from exc
 
 
-@router.get("/oauth/callback", name=_OAUTH_CALLBACK_ROUTE_NAME)
+@router.get(
+    "/oauth/callback",
+    name=_OAUTH_CALLBACK_ROUTE_NAME,
+    response_class=RedirectResponse,
+    status_code=http_status.HTTP_307_TEMPORARY_REDIRECT,
+    responses=callback_responses("skill-sync-write", result="Redirect to the sync source or the source list."),
+    openapi_extra=CALLBACK_OPENAPI,
+)
 async def skill_sync_oauth_callback(
     request: Request,
+    user_context: CurrentUser,
     code: str | None = Query(default=None),
-    state: str | None = Query(default=None),
+    state: str | None = Query(default=None, description=CALLBACK_STATE_DESCRIPTION),
     error: str | None = Query(default=None),
     source_service: SkillSyncSourceCrudService = Depends(get_skill_sync_source_crud_service),
     oauth_service: SkillSyncOAuthService = Depends(get_skill_sync_oauth_service),
-):
-    generic_error_redirect = (
-        f"{settings.registry_client_url}/skill-sync-sources?{urlencode({'error': 'invalid_callback'})}"
-    )
-    resolved_source_id: str | None = None
-    if state:
-        try:
-            resolved_source_id = await oauth_service.resolve_source_id(state)
-        except ValueError:
-            completed_source_id = await oauth_service.resolve_completed_source_id(state)
-            if completed_source_id is not None:
-                return RedirectResponse(f"{settings.registry_client_url}/skill-sync-sources/{completed_source_id}")
+) -> RedirectResponse:
+    sources_url = f"{settings.registry_client_url}/skill-sync-sources"
+    invalid_callback = f"{sources_url}?error=invalid_callback"
+    if not state:
+        return RedirectResponse(invalid_callback)
 
-    if resolved_source_id is None:
-        return RedirectResponse(generic_error_redirect)
+    try:
+        flow = await oauth_service.resolve_flow(state)
+    except ValueError:
+        completed_source_id = await oauth_service.resolve_completed_source_id(state)
+        if completed_source_id is not None:
+            return RedirectResponse(f"{sources_url}/{completed_source_id}")
+        return RedirectResponse(invalid_callback)
 
-    error_redirect = (
-        f"{settings.registry_client_url}/skill-sync-sources/{resolved_source_id}?{urlencode({'error': 'auth_failed'})}"
-    )
+    user_id = str(user_context["user_id"])
+    if not secrets.compare_digest(flow.user_id, user_id):
+        logger.warning(
+            "GitHub OAuth account mismatch for source %s: flow user %s, session user %s",
+            flow.source_id,
+            flow.user_id,
+            user_id,
+        )
+        return RedirectResponse(f"{sources_url}?error=account_mismatch")
+
+    source_url = f"{sources_url}/{flow.source_id}"
+    error_redirect = f"{source_url}?error=auth_failed"
     if error or not code:
         return RedirectResponse(error_redirect)
     try:
-        source = await _required_source(resolved_source_id, source_service)
+        source = await _required_source(flow.source_id, source_service)
         redirect_uri = _skill_sync_oauth_callback_url(request)
         # Store the token only; the frontend then drives dryRun (test-connect) and sync explicitly.
         await oauth_service.exchange_callback(
             source=source,
+            user_id=user_id,
             code=code,
             state=state,
             redirect_uri=redirect_uri,
         )
-        success_redirect = f"{settings.registry_client_url}/skill-sync-sources/{resolved_source_id}?{urlencode({'status': 'connected'})}"
-        return RedirectResponse(success_redirect)
+        return RedirectResponse(f"{source_url}?status=connected")
     except HTTPException:
         return RedirectResponse(error_redirect)
-    except Exception:
-        logger.exception("GitHub OAuth callback failed for skill sync source %s", resolved_source_id)
+    except Exception as exc:
+        logger.error("GitHub OAuth callback failed for skill sync source %s: %s", flow.source_id, type(exc).__name__)
         return RedirectResponse(error_redirect)
 
 

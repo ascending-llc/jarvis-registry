@@ -6,6 +6,14 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AuthPageLayout } from '@/components/auth/AuthPageLayout';
 import { DEEP_LINK_BRANDS } from '@/services/consent';
 
+const MCP_CALLBACK_ERRORS = new Map([
+  [
+    'account_mismatch',
+    'This MCP server authorization was started by a different Jarvis Registry account. Sign in as that account, or start the connection again.',
+  ],
+  ['login_required', 'Sign in to Jarvis Registry, then connect the MCP server again.'],
+]);
+
 const OAuthCallback: React.FC = () => {
   const [searchParams] = useSearchParams();
   const [countdown, setCountdown] = useState(5);
@@ -35,6 +43,8 @@ const OAuthCallback: React.FC = () => {
   }, [type, clientBranding]);
 
   useEffect(() => {
+    if (type !== 'success') return;
+
     const timer = setInterval(() => {
       setCountdown(prev => {
         if (prev <= 1) {
@@ -60,7 +70,7 @@ const OAuthCallback: React.FC = () => {
       if (timerCloseWindow) clearTimeout(timerCloseWindow);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [goToDashboard]);
+  }, [goToDashboard, type]);
 
   // Render error state
   if (type === 'error') {
@@ -77,7 +87,7 @@ const OAuthCallback: React.FC = () => {
 
           <div className='bg-[var(--jarvis-danger-soft)] bg-[var(--jarvis-danger-soft)] text-[var(--jarvis-danger-text)] p-4 rounded-lg text-sm mb-6 font-mono break-words text-left'>
             <strong className='block mb-2'>Error Details:</strong>
-            {error}
+            {MCP_CALLBACK_ERRORS.get(error) ?? error}
           </div>
 
           <div className='flex gap-3 justify-center flex-wrap'>

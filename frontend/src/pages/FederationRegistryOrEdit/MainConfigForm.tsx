@@ -15,7 +15,7 @@ interface MainConfigFormProps {
   isEditMode: boolean;
   isReadOnly: boolean;
   canWriteFederations: boolean;
-  canWriteSkills: boolean;
+  canWriteSkillSync: boolean;
   hasGithubClientSecret?: boolean;
   githubCallbackUrl: string;
   onCopyGithubCallbackUrl: () => void;
@@ -33,7 +33,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
   isEditMode,
   isReadOnly,
   canWriteFederations,
-  canWriteSkills,
+  canWriteSkillSync,
   hasGithubClientSecret = false,
   githubCallbackUrl,
   onCopyGithubCallbackUrl,
@@ -154,7 +154,7 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
                 </button>
               </>
             )}
-            {canWriteSkills && (
+            {canWriteSkillSync && (
               <button
                 type='button'
                 className={`flex h-full flex-col items-center justify-center rounded-[10px] border-2 p-5 text-center transition-all duration-150 ${

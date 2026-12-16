@@ -1,12 +1,13 @@
 """
 Unit tests for OAuth callback session handling.
 
-Tests state parameter encoding/decoding and session expiration scenarios.
+Tests state binding and session expiration scenarios.
 """
 
 import base64
 import json
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -49,119 +50,39 @@ def mock_signer():
     return URLSafeTimedSerializer("test-secret-key")
 
 
-class TestStateEncoding:
-    """Test state parameter encoding and decoding"""
+class TestLoginState:
+    @pytest.mark.parametrize("resource", [None, "https://example.com/gateway/proxy/mcpgw/mcp"])
+    def test_provider_nonce_is_bound_to_signed_session(
+        self,
+        test_client: TestClient,
+        mock_oauth_config: dict,
+        mock_signer: URLSafeTimedSerializer,
+        resource: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setitem(app.dependency_overrides, get_oauth2_config, lambda: mock_oauth_config)
+        monkeypatch.setitem(app.dependency_overrides, get_signer, lambda: mock_signer)
+        params = {
+            "client_id": "mcp-client-test",
+            "response_type": "code",
+            "redirect_uri": "http://localhost/callback",
+            "code_challenge": "test123",
+            "code_challenge_method": "S256",
+            "state": "client-state",
+        }
+        if resource:
+            params["resource"] = resource
 
-    def test_cookie_contains_resource_parameter(
-        self, test_client: TestClient, mock_oauth_config, mock_signer: URLSafeTimedSerializer
-    ):
-        """Test that OAuth login encodes resource in state parameter"""
-        resource_url = "https://jarvis-demo.ascendingdc.com/gateway/proxy/mcpgw/mcp"
-
-        app.dependency_overrides = {}
-
-        app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
-        app.dependency_overrides[get_group_service] = make_stub_group_service
-        app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
-        app.dependency_overrides[get_signer] = lambda: mock_signer
-
-        response = test_client.get(
-            "/auth/oauth2/login/entra",
-            params={
-                "client_id": "mcp-client-test",
-                "response_type": "code",
-                "redirect_uri": "http://localhost/callback",
-                "code_challenge": "test123",
-                "code_challenge_method": "S256",
-                "resource": resource_url,
-            },
-            follow_redirects=False,
-        )
+        response = test_client.get("/auth/oauth2/login/entra", params=params, follow_redirects=False)
 
         assert response.status_code == 302
-
-        # Extract state from redirect URL
-        location = response.headers["location"]
-        assert "state=" in location
-
-        # Extract state parameter using urllib
-        import urllib.parse
-
-        parsed_url = urllib.parse.urlparse(location)
-        query_params = urllib.parse.parse_qs(parsed_url.query)
-        state = query_params.get("state", [None])[0]
-        assert state is not None
-
-        # Decode state (it's base64-encoded JSON)
-        state_padded = state + "=" * ((-len(state)) % 4)
-        state_decoded = json.loads(base64.urlsafe_b64decode(state_padded).decode())
-
-        # Verify resource is preserved
-        assert "nonce" in state_decoded
-
-        temp_session_cookie = response.cookies.get(settings.oauth2_temp_session_cookie_name)
-        assert temp_session_cookie is not None
-
-        session_data = mock_signer.loads(temp_session_cookie, max_age=10 * 60)
-        assert session_data["resource"] == resource_url
-
-    def test_state_decoding_with_padding(self):
-        """Test that state decoding handles padding correctly"""
-        resource_url = "https://example.com/proxy/server"
-        state_data = {"nonce": "test-nonce-12345", "resource": resource_url}
-
-        # Encode without padding
-        state = base64.urlsafe_b64encode(json.dumps(state_data).encode()).decode().rstrip("=")
-
-        # Decode with padding
-        state_padded = state + "=" * ((-len(state)) % 4)
-        decoded = json.loads(base64.urlsafe_b64decode(state_padded).decode())
-
-        assert decoded["nonce"] == "test-nonce-12345"
-
-    def test_cookie_without_resource_parameter(self, test_client, mock_oauth_config, mock_signer):
-        """Test that OAuth login works without resource parameter"""
-        app.dependency_overrides = {}
-
-        app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
-        app.dependency_overrides[get_group_service] = make_stub_group_service
-        app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
-        app.dependency_overrides[get_signer] = lambda: mock_signer
-
-        response = test_client.get(
-            "/auth/oauth2/login/entra",
-            params={
-                "client_id": "mcp-client-test",
-                "response_type": "code",
-                "redirect_uri": "http://localhost/callback",
-                "code_challenge": "test123",
-                "code_challenge_method": "S256",
-            },
-            follow_redirects=False,
-        )
-
-        assert response.status_code == 302
-
-        # Extract and decode state
-        location = response.headers["location"]
-        import urllib.parse
-
-        parsed_url = urllib.parse.urlparse(location)
-        query_params = urllib.parse.parse_qs(parsed_url.query)
-        state = query_params.get("state", [None])[0]
-        assert state is not None
-
-        state_padded = state + "=" * ((-len(state)) % 4)
-        state_decoded = json.loads(base64.urlsafe_b64decode(state_padded).decode())
-
-        assert "nonce" in state_decoded
-
-        # Resource should be None
-        temp_session_cookie = response.cookies.get(settings.oauth2_temp_session_cookie_name)
-        assert temp_session_cookie is not None
-
-        session_data = mock_signer.loads(temp_session_cookie, max_age=10 * 60)
-        assert "resource" not in session_data
+        nonce = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+        session = mock_signer.loads(response.cookies[settings.oauth2_temp_session_cookie_name])
+        assert session["state"] == nonce
+        assert session["client_state"] == params["state"]
+        assert nonce != params["state"]
+        assert session.get("resource") == resource
+        assert ("resource" in session) == (resource is not None)
 
 
 class TestSessionExpiration:

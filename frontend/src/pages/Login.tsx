@@ -23,7 +23,10 @@ const Login: React.FC = () => {
   // user, so we don't show a destination the backend would actually reject and fall back from.
   const isSameOriginReturnPath = nextParam.startsWith('/') && !nextParam.startsWith('//') && nextParam[1] !== '\\';
   const showReturnPathNotice = isSameOriginReturnPath && nextParam !== '/';
-  const returnPathDisplayUrl = `${window.location.origin}${getBasePathForUrl()}${nextParam}`;
+  // OAuth callbacks carry a code and state. Keep them for the redirect only.
+  const [pathname] = nextParam.split(/[?#]/, 1);
+  const preview = pathname.endsWith('/oauth/callback') ? pathname : nextParam;
+  const returnPathDisplayUrl = `${window.location.origin}${getBasePathForUrl()}${preview}`;
 
   useEffect(() => {
     console.log('[Login] Component mounted, fetching OAuth providers...');

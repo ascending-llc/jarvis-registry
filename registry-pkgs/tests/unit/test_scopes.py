@@ -21,6 +21,37 @@ def test_federation_management_scopes(role):
     assert federation_scopes == expected
 
 
+@pytest.mark.parametrize("role", ["admin", "power-user", "user", "read-only"])
+def test_skill_sync_management_is_admin_only(role: str, reset_scopes_cache: None) -> None:
+    granted = map_groups_to_scopes([f"jarvis-registry-{role}"])
+    assert ("skill-sync-write" in granted) == (role == "admin")
+    assert ("skills-write" in granted) == (role != "read-only")
+    assert "skills-read" in granted
+    assert "user-read" in granted
+
+
+def test_skill_sync_actions_have_unique_scopes(reset_scopes_cache: None) -> None:
+    config = scopes.load_scopes_config()
+    actions = [
+        (action["action"], scope)
+        for scope, definition in config.items()
+        if scope != "group_mappings"
+        for action in definition["actions"]
+        if action["endpoint"].startswith("/skill-sync-sources")
+    ]
+    assert sorted(actions) == [
+        ("create_skill_sync_source", "skill-sync-write"),
+        ("delete_skill_sync_source", "skill-sync-write"),
+        ("get_skill_sync_job", "skills-read"),
+        ("get_skill_sync_source", "skills-read"),
+        ("initiate_skill_sync_oauth", "skill-sync-write"),
+        ("list_skill_sync_sources", "skills-read"),
+        ("skill_sync_oauth_callback", "skill-sync-write"),
+        ("trigger_skill_sync", "skill-sync-write"),
+        ("update_skill_sync_source", "skill-sync-write"),
+    ]
+
+
 @pytest.fixture
 def valid_scopes_config():
     """Valid scopes configuration for testing."""
