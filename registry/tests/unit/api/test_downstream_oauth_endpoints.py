@@ -47,14 +47,19 @@ USER_A = "507f1f77bcf86cd799439011"
 USER_B = "507f1f77bcf86cd799439012"
 CODE = "upstream-auth-code-xyz"
 VERIFIER = "verifier-0123456789-0123456789-0123456789-0123456789"
+# A real registry_app dashboard session never carries the proxy-ops scopes: the client's scope
+# limit removes them, so proxy access must come from the live authorization resolver.
+REGISTRY_APP_SESSION_SCOPES = ["servers-read", "user-read"]
+MISSING_PROXY_OPS_DETAIL = {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+IDP_UNAVAILABLE_DETAIL = {"detail": "Identity provider is temporarily unavailable; retry later."}
 
 
-def _session_user(user_id: str = USER_A, scopes: list[str] | None = None) -> dict:
+def _session_user(user_id: str = USER_A) -> dict:
     return {
         "user_id": user_id,
         "username": "alice",
         "groups": [],
-        "scopes": [DownstreamOAuthConstants.PROXY_OPS_SCOPE] if scopes is None else scopes,
+        "scopes": list(REGISTRY_APP_SESSION_SCOPES),
         "auth_method": "traditional",
         "provider": "local",
         "auth_source": "jwt_session_auth",
@@ -1984,20 +1989,68 @@ def test_device_grant_returns_503_and_preserves_device_code_for_retry(
     assert "device-1" not in store_mock.device_codes
 
 
-def test_authorize_rejects_read_only_session_before_upstream_flow(
-    client: TestClient,
-    mcp_service_mock: Mock,
-) -> None:
-    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A, scopes=["user-read"])
-
-    response = client.get(
+def _authorize(client: TestClient):
+    return client.get(
         f"/mcp/downstream/oauth/authorize/{USER_A}/github",
         params={"client_id": "claude", "redirect_uri": "http://localhost:33418/cb", "code_challenge": "abc"},
         follow_redirects=False,
     )
 
+
+def test_authorize_rejects_user_without_live_proxy_ops_before_upstream_flow(
+    client: TestClient,
+    mcp_service_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    authorization_resolver_mock.resolve.return_value = CurrentAuthorization(
+        user=Mock(), scope_groups=["jarvis-registry-readers"], scopes=["user-read"]
+    )
+
+    response = _authorize(client)
+
     assert response.status_code == 403
-    assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+    assert response.json() == MISSING_PROXY_OPS_DETAIL
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
+
+
+def test_authorize_uses_live_proxy_ops_when_session_lacks_it(
+    client: TestClient,
+    mcp_service_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    """Regression: dashboard sessions never carry mcp-proxy-ops; the live lookup must grant it."""
+    assert DownstreamOAuthConstants.PROXY_OPS_SCOPE not in _session_user()["scopes"]
+
+    response = _authorize(client)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "https://github.com/login/oauth/authorize?x=1"
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "status_code", "detail"),
+    [
+        (UserNoLongerAuthorizedError("offboarded"), 403, MISSING_PROXY_OPS_DETAIL),
+        (AuthorizationLookupUnavailableError("idp down"), 503, IDP_UNAVAILABLE_DETAIL),
+    ],
+)
+def test_authorize_maps_resolver_errors(
+    client: TestClient,
+    mcp_service_mock: Mock,
+    authorization_resolver_mock: Mock,
+    error: Exception,
+    status_code: int,
+    detail: dict,
+) -> None:
+    authorization_resolver_mock.resolve.side_effect = error
+
+    response = _authorize(client)
+
+    assert response.status_code == status_code
+    assert response.json() == detail
     mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
 
 
@@ -2029,7 +2082,9 @@ def test_read_only_device_consent_approval_causes_poll_access_denied(
     pending_consent_store: Mock,
     authorization_resolver_mock: Mock,
 ) -> None:
-    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A, scopes=["user-read"])
+    authorization_resolver_mock.resolve.return_value = CurrentAuthorization(
+        user=Mock(), scope_groups=["jarvis-registry-readers"], scopes=["user-read"]
+    )
     pending_consent_store.pending["device-nonce"] = {
         "flow_type": "device",
         "user_id": USER_A,
@@ -2052,7 +2107,8 @@ def test_read_only_device_consent_approval_causes_poll_access_denied(
         },
     )
     _assert_token_error(poll_response, "access_denied", "user denied authorization")
-    authorization_resolver_mock.resolve.assert_not_called()
+    # The approval looks the user up once; the denied poll does not.
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
 
 
 def test_read_only_code_consent_approval_rejects_without_granting_consent(
@@ -2060,13 +2116,64 @@ def test_read_only_code_consent_approval_rejects_without_granting_consent(
     pending_consent_store: Mock,
     consent_store_mock: Mock,
     mcp_service_mock: Mock,
+    authorization_resolver_mock: Mock,
 ) -> None:
-    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_A, scopes=["user-read"])
+    authorization_resolver_mock.resolve.return_value = CurrentAuthorization(
+        user=Mock(), scope_groups=["jarvis-registry-readers"], scopes=["user-read"]
+    )
     pending_consent_store.pending["code-nonce"] = _downstream_consent(USER_A)
 
     response = client.post("/mcp/consent/downstream", json={"nonce": "code-nonce"})
 
     assert response.status_code == 403
-    assert response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
+    assert response.json() == MISSING_PROXY_OPS_DETAIL
     consent_store_mock.grant_client_consent.assert_not_called()
     mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "status_code", "detail"),
+    [
+        (UserNoLongerAuthorizedError("offboarded"), 403, MISSING_PROXY_OPS_DETAIL),
+        (AuthorizationLookupUnavailableError("idp down"), 503, IDP_UNAVAILABLE_DETAIL),
+    ],
+)
+def test_code_consent_approval_maps_resolver_errors(
+    client: TestClient,
+    pending_consent_store: Mock,
+    consent_store_mock: Mock,
+    mcp_service_mock: Mock,
+    authorization_resolver_mock: Mock,
+    error: Exception,
+    status_code: int,
+    detail: dict,
+) -> None:
+    authorization_resolver_mock.resolve.side_effect = error
+    pending_consent_store.pending["code-nonce"] = _downstream_consent(USER_A)
+
+    response = client.post("/mcp/consent/downstream", json={"nonce": "code-nonce"})
+
+    assert response.status_code == status_code
+    assert response.json() == detail
+    consent_store_mock.grant_client_consent.assert_not_called()
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_called()
+
+
+def test_code_consent_approval_without_session_proxy_ops_looks_up_once(
+    client: TestClient,
+    pending_consent_store: Mock,
+    consent_store_mock: Mock,
+    mcp_service_mock: Mock,
+    authorization_resolver_mock: Mock,
+) -> None:
+    """Regression: approval succeeds on a real dashboard session with a single IdP lookup."""
+    assert DownstreamOAuthConstants.PROXY_OPS_SCOPE not in _session_user()["scopes"]
+    pending_consent_store.pending["code-nonce"] = _downstream_consent(USER_A)
+
+    response = client.post("/mcp/consent/downstream", json={"nonce": "code-nonce"})
+
+    assert response.status_code == 200
+    assert response.json() == {"redirect_url": "https://github.com/login/oauth/authorize?x=1"}
+    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
+    consent_store_mock.grant_client_consent.assert_awaited_once_with(USER_A, "claude")
+    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_called_once()
