@@ -1,6 +1,6 @@
 import logging
 import re
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, quote_from_bytes, unquote, urlencode
 
 from fastapi import Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -32,6 +32,8 @@ DUAL_AUTH_SKILL_READ_PATTERNS = (
     re.compile(r"^/api/v[^/]+/skills$"),
     re.compile(r"^/api/v[^/]+/skills/[^/]+/content$"),
 )
+# RFC 3986 path delimiters and sub-delimiters, excluding percent escapes.
+_PATH_SAFE = "/:@!$&'()*+,;="
 
 
 def _parse_bearer_token(request: Request) -> str | None:
@@ -62,6 +64,16 @@ def _mcp_login_required_path(match: re.Match[str]) -> str:
 
 def _skill_sync_login_required_path(_: re.Match[str]) -> str:
     return "/skill-sync-sources?error=login_required"
+
+
+def _encoded_route_path(scope: Scope, path: str) -> str:
+    """Preserve original escapes only for the matched, root-relative route."""
+    if raw_path := scope.get("raw_path"):
+        encoded = quote_from_bytes(raw_path, safe=_PATH_SAFE + "%")
+        route = get_route_path({**scope, "path": encoded})
+        if route.startswith("/") and unquote(route) == path:
+            return route
+    return quote(path, safe=_PATH_SAFE)
 
 
 class UnifiedAuthMiddleware:
@@ -120,7 +132,10 @@ class UnifiedAuthMiddleware:
 
     def _build_soft_auth_response(self, request: Request, path: str) -> Response:
         """Build a login redirect, or reject a return target too large to round-trip safely."""
-        next_path = f"{path}?{request.url.query}" if request.url.query else path
+        # Parsing request.url would treat decoded %23 and %3F in the path as URL delimiters.
+        next_path = _encoded_route_path(request.scope, path)
+        if query := request.scope.get("query_string"):
+            next_path += f"?{query.decode('latin-1')}"
         if len(next_path) > MAX_RETURN_PATH_LENGTH:
             # A browser callback cannot resume without the full query. Offer a fresh
             # connection on the frontend, without forwarding any callback parameters.

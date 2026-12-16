@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 from unittest.mock import patch
@@ -8,6 +9,31 @@ from pydantic import ValidationError
 from registry_pkgs.core.config import DISABLE_DOTENV_ENV_VAR, JarvisBaseSettings, MongoConfig, MongoSettings
 from registry_pkgs.core.scope_groups import SCOPE_GROUP_OBJECT_ID_FIELDS, entra_scope_group_ids
 from registry_pkgs.testing.fixtures import TEST_SCOPE_GROUP_OBJECT_IDS, disable_dotenv_loading
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("target", "path"),
+    [
+        ("/gateway/api/v1/mcp/a%23b/oauth/callback?code=secret&state=flow", "/gateway/api/v1/mcp/a%23b/oauth/callback"),
+        ("/redirect/entra?next=%2Fcallback%3Fcode%3Dsecret%26state%3Dflow", "/redirect/entra"),
+        ("/oauth2/login/entra?state=encoded-return-path", "/oauth2/login/entra"),
+        ("/health", "/health"),
+    ],
+)
+def test_access_log_keeps_request_metadata_without_query(target: str, path: str) -> None:
+    settings = JarvisBaseSettings(x_jarvis_registry_import_checks="disabled")
+    output = io.StringIO()
+    access = logging.Logger("uvicorn.access")
+    access.addHandler(logging.StreamHandler(output))
+    loggers = {name: logging.Logger(name) for name in ("registry", "auth_server", "registry_pkgs")}
+    loggers[access.name] = access
+    with patch("logging.getLogger", side_effect=loggers.__getitem__):
+        settings.configure_logging("registry")
+        settings.configure_logging("auth_server")
+
+    access.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1", "GET", target, "1.1", 302)
+    assert output.getvalue() == f'127.0.0.1 - "GET {path} HTTP/1.1" 302\n'
 
 
 @pytest.mark.unit

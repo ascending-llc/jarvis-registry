@@ -572,6 +572,29 @@ def test_callback_requires_session_and_preserves_query(path: str, credential: st
     assert parse_qs(location.query) == {"next": [target]}
 
 
+@pytest.mark.parametrize("root_path", ["", "/gateway"])
+def test_callback_preserves_encoded_server_path_and_raw_query(root_path: str) -> None:
+    target = "/api/v1/mcp/a%23b%3fc%25%26d/oauth/callback?code=x%2By&state=one%26two&extra=&extra=%23"
+    with TestClient(_build_app(), root_path=root_path) as client:
+        response = client.get(f"{root_path}{target}", follow_redirects=False)
+
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    assert location._replace(query="").geturl() == f"{settings.registry_client_url}/login"
+    assert parse_qs(location.query) == {"next": [target]}
+
+
+@pytest.mark.parametrize("raw_path", [None, b"//other.example/callback"])
+def test_callback_rebuilds_missing_or_inconsistent_raw_path(raw_path: bytes | None) -> None:
+    path = "/api/v1/mcp/a#b?c%/oauth/callback"
+    request = Request({"type": "http", "path": path, "raw_path": raw_path, "query_string": b"state=a%2Bb"})
+    response = UnifiedAuthMiddleware(FastAPI())._build_soft_auth_response(request, path)
+
+    assert parse_qs(urlsplit(response.headers["location"]).query) == {
+        "next": ["/api/v1/mcp/a%23b%3Fc%25/oauth/callback?state=a%2Bb"]
+    }
+
+
 @pytest.mark.parametrize("path", CALLBACK_PATHS)
 def test_callback_with_session_skips_login_even_with_long_query(client: TestClient, path: str) -> None:
     client.cookies.set(_COOKIE, _crud_cookie_token())
@@ -585,6 +608,7 @@ def test_callback_with_session_skips_login_even_with_long_query(client: TestClie
     ("path", "error_page"),
     [
         ("/api/v1/mcp/a&b/oauth/callback", "/oauth-callback?type=error&serverPath=a%26b&error=login_required"),
+        ("/api/v1/mcp/a%23b/oauth/callback", "/oauth-callback?type=error&serverPath=a%23b&error=login_required"),
         ("/api/v1/skill-sync-sources/oauth/callback", "/skill-sync-sources?error=login_required"),
     ],
 )

@@ -275,14 +275,15 @@ async def _build_downstream_client_redirect(
     return RedirectResponse(url=_append_query_params(ctx["redirect_uri"], code=b_code, state=ctx["state"]))
 
 
-def _is_account_mismatch(flow: OAuthFlow | None, user_id: str) -> bool:
+def _is_account_mismatch(flow: OAuthFlow | None, user_id: str, server_path: str) -> bool:
     if flow is None or flow.user_id == user_id:
         return False
     logger.warning(
-        "[MCP OAuth] Callback account mismatch: user_id=%s owner_id=%s flow_id=%s",
-        user_id,
-        flow.user_id,
-        flow.flow_id,
+        "[MCP OAuth] Callback account mismatch: user_id=%s owner_id=%s flow_id=%s server_path=%s",
+        quote(user_id, safe=""),
+        quote(flow.user_id, safe=""),
+        quote(flow.flow_id, safe=":"),
+        quote(server_path, safe=""),
     )
     return True
 
@@ -319,7 +320,7 @@ async def _relay_callback_error(
         return _redirect_to_page(request, server_path, error_msg=page_error_msg)
 
     consumed_flow = await flow_manager.consume_flow(flow.flow_id, callback_state)
-    if _is_account_mismatch(consumed_flow, flow.user_id):
+    if _is_account_mismatch(consumed_flow, flow.user_id, server_path):
         return _redirect_to_page(request, server_path, error_msg="account_mismatch")
     consumed_ctx = _get_verified_mcp_client_context(consumed_flow, callback_state, flow_manager)
     if consumed_ctx is None:
@@ -395,11 +396,13 @@ async def oauth_callback(
         except ValueError:
             logger.error("[MCP OAuth] Failed to decode state")
             return _redirect_to_page(request, server_path, error_msg="invalid_state_format")
-        logger.info(f"[MCP OAuth] Callback received: server={server_path}, flow_id={flow_id}")
+        logger.info(
+            "[MCP OAuth] Callback received: server=%s, flow_id=%s", quote(server_path), quote(flow_id, safe=":")
+        )
 
         user_id = str(user_context["user_id"])
         flow = await flow_manager.get_flow(flow_id)
-        if _is_account_mismatch(flow, user_id):
+        if _is_account_mismatch(flow, user_id, server_path):
             return _redirect_to_page(request, server_path, error_msg="account_mismatch")
 
         if error:
@@ -437,7 +440,7 @@ async def oauth_callback(
         )
         # The upstream exchange may have changed the flow before we relay an error or approve a device.
         flow = await flow_manager.get_flow(flow_id)
-        if _is_account_mismatch(flow, user_id):
+        if _is_account_mismatch(flow, user_id, server_path):
             return _redirect_to_page(request, server_path, error_msg="account_mismatch")
 
         if not success:
@@ -1336,5 +1339,5 @@ def _redirect_to_page(
     if client_branding is not None:
         redirect_url += f"&clientBranding={quote(client_branding)}"
 
-    logger.info("[OAuth Redirect] Redirecting to %s page for server=%s", flag, server_path)
+    logger.info("[OAuth Redirect] Redirecting to %s page for server=%s", flag, encoded_path)
     return RedirectResponse(url=redirect_url)

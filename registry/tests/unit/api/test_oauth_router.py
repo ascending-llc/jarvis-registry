@@ -180,6 +180,18 @@ def _assert_server_view_checked() -> None:
     )
 
 
+def _assert_mismatch_warning(caplog: pytest.LogCaptureFixture, server_path: str) -> None:
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "registry.api.v1.mcp.oauth_router" and record.levelno == logging.WARNING
+    ]
+    assert warnings == [
+        f"[MCP OAuth] Callback account mismatch: user_id={TEST_USER_ID} owner_id={OTHER_USER_ID} "
+        f"flow_id={TEST_FLOW_ID} server_path={server_path}"
+    ]
+
+
 class TestOAuthRouter:
     """Test cases for the OAuth router endpoints"""
 
@@ -513,8 +525,8 @@ class TestOAuthRouter:
         mock_oauth_state_store.get_device_code.assert_not_awaited()
         mock_oauth_state_store.update_device_code.assert_not_awaited()
         redis.setex.assert_not_awaited()
+        _assert_mismatch_warning(caplog, "github")
         logs = "\n".join(record.getMessage() for record in caplog.records if record.name == router_logger)
-        assert "Callback account mismatch" in logs
         for secret in ("private-code", "valid-state", "private-device-code", response.headers["location"]):
             assert secret not in logs
 
@@ -792,20 +804,23 @@ class TestOAuthRouter:
         assert not response.headers["location"].startswith("http://localhost:33418/cb")
         mock_flow_manager.consume_flow.assert_called_once_with(TEST_FLOW_ID, "valid-state")
 
-    def test_oauth_callback_does_not_relay_if_consumed_flow_has_different_owner(self, client: TestClient) -> None:
+    def test_oauth_callback_does_not_relay_if_consumed_flow_has_different_owner(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
         mock_flow_manager.get_flow.return_value = _layer_b_flow()
         consumed = _layer_b_flow()
         consumed.user_id = OTHER_USER_ID
         mock_flow_manager.consume_flow = AsyncMock(return_value=consumed)
 
         response = client.get(
-            "/mcp/github/oauth/callback?error=access_denied&state=valid-state", follow_redirects=False
+            "/mcp/git%0D%0Ahub/oauth/callback?error=access_denied&state=valid-state", follow_redirects=False
         )
 
         assert response.status_code == 307
         assert response.headers["location"] == (
-            f"{settings.registry_client_url}/oauth-callback?type=error&serverPath=github&error=account_mismatch"
+            f"{settings.registry_client_url}/oauth-callback?type=error&serverPath=git%0D%0Ahub&error=account_mismatch"
         )
+        _assert_mismatch_warning(caplog, "git%0D%0Ahub")
         mock_flow_manager.consume_flow.assert_awaited_once_with(TEST_FLOW_ID, "valid-state")
         mock_flow_manager.fail_flow.assert_not_awaited()
 
