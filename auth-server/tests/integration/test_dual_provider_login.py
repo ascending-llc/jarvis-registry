@@ -70,8 +70,8 @@ class TestDualProviderLogin:
         signer = URLSafeTimedSerializer("demo-secret")
         session = {"state": "s-1"}
 
-        entra_url = _redirect_to_provider("entra", providers["entra"], session, False, signer).headers["location"]
-        google_url = _redirect_to_provider("google", providers["google"], session, False, signer).headers["location"]
+        entra_url = _redirect_to_provider("entra", providers["entra"], session, signer).headers["location"]
+        google_url = _redirect_to_provider("google", providers["google"], session, signer).headers["location"]
 
         assert entra_url.startswith("https://login.microsoftonline.com/")
         assert google_url.startswith("https://accounts.google.com/o/oauth2/v2/auth")
@@ -80,12 +80,8 @@ class TestDualProviderLogin:
         providers = _container().oauth2_config["providers"]
         signer = URLSafeTimedSerializer("demo-secret")
 
-        google_url = _redirect_to_provider("google", providers["google"], {"state": "s-1"}, False, signer).headers[
-            "location"
-        ]
-        entra_url = _redirect_to_provider("entra", providers["entra"], {"state": "s-1"}, False, signer).headers[
-            "location"
-        ]
+        google_url = _redirect_to_provider("google", providers["google"], {"state": "s-1"}, signer).headers["location"]
+        entra_url = _redirect_to_provider("entra", providers["entra"], {"state": "s-1"}, signer).headers["location"]
 
         assert "hd=ascending.com" in google_url
         assert "hd=" not in entra_url

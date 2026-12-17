@@ -1,6 +1,7 @@
 """Unit tests for auth-server consent routes."""
 
 import secrets
+from http.cookies import SimpleCookie
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,9 +10,11 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx2 import Response
 from itsdangerous import URLSafeTimedSerializer
 
 from auth_server.core.config import settings
+from auth_server.core.cookies import CONSENT_NONCE_COOKIE_NAME, TEMP_SESSION_COOKIE_NAME
 from auth_server.deps import (
     get_auth_provider,
     get_consent_store,
@@ -51,6 +54,13 @@ class _InMemoryPendingConsentStore:
 
     async def consume(self, nonce: str) -> dict[str, Any] | None:
         return self.pending.pop(nonce, None)
+
+
+def _assert_nonce_cookie_deleted(response: Response) -> None:
+    cookies = SimpleCookie()
+    for header in response.headers.get_list("set-cookie"):
+        cookies.load(header)
+    assert cookies[CONSENT_NONCE_COOKIE_NAME]["max-age"] == "0"
 
 
 def _pending_payload() -> dict[str, Any]:
@@ -133,7 +143,7 @@ async def test_consent_page_requires_query_and_cookie_nonce_match() -> None:
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "different")
     response = client.get(
         "/auth/oauth2/consent",
         params={"nonce": "nonce-1"},
@@ -147,7 +157,7 @@ async def test_consent_page_renders_client_metadata_and_post_forms() -> None:
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.get(
         "/auth/oauth2/consent",
         params={"nonce": "nonce-1"},
@@ -176,7 +186,7 @@ async def test_consent_page_renders_only_ceiling_filtered_scopes() -> None:
     payload["resolved_scopes"] = ["servers-read", "mcp-proxy-ops"]
     await pending_store.save("nonce-mcp", payload)
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-mcp")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-mcp")
     response = client.get(
         "/auth/oauth2/consent",
         params={"nonce": "nonce-mcp"},
@@ -206,7 +216,7 @@ async def test_consent_page_omits_redirect_uri_for_device_flow() -> None:
         },
     )
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-device")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-device")
     response = client.get(
         "/auth/oauth2/consent",
         params={"nonce": "nonce-device"},
@@ -221,7 +231,7 @@ async def test_approve_consent_rejects_form_cookie_nonce_mismatch() -> None:
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "different")
     response = client.post(
         "/auth/oauth2/consent/approve",
         data={"nonce": "nonce-1"},
@@ -236,7 +246,7 @@ async def test_approve_consent_grants_and_finishes_oauth_callback() -> None:
     client, oauth_store, consent_store, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(
         "/auth/oauth2/consent/approve",
         data={"nonce": "nonce-1"},
@@ -244,6 +254,7 @@ async def test_approve_consent_grants_and_finishes_oauth_callback() -> None:
     )
 
     assert response.status_code == 302
+    _assert_nonce_cookie_deleted(response)
     location = response.headers["location"]
     assert location.startswith("https://client.example.com/callback")
     query = parse_qs(urlparse(location).query)
@@ -259,7 +270,7 @@ async def test_deny_consent_is_post_and_consumes_pending_nonce() -> None:
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(
         "/auth/oauth2/consent/deny",
         data={"nonce": "nonce-1"},
@@ -267,6 +278,7 @@ async def test_deny_consent_is_post_and_consumes_pending_nonce() -> None:
     )
 
     assert response.status_code == 302
+    _assert_nonce_cookie_deleted(response)
     assert "error=access_denied" in response.headers["location"]
     assert await pending_store.peek("nonce-1") is None
 
@@ -275,7 +287,7 @@ async def test_deny_consent_rejects_form_cookie_nonce_mismatch() -> None:
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "different")
     response = client.post(
         "/auth/oauth2/consent/deny",
         data={"nonce": "nonce-1"},
@@ -290,7 +302,7 @@ async def test_redirect_error_consent_page_requires_query_and_cookie_nonce_match
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "different")
     response = client.get(
         "/auth/oauth2/redirect-error-consent",
         params={"nonce": "nonce-1"},
@@ -304,7 +316,7 @@ async def test_redirect_error_consent_page_rejects_other_consent_payload_type() 
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.get(
         "/auth/oauth2/redirect-error-consent",
         params={"nonce": "nonce-1"},
@@ -319,7 +331,7 @@ async def test_redirect_error_consent_page_renders_error_and_post_forms() -> Non
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.get(
         "/auth/oauth2/redirect-error-consent",
         params={"nonce": "nonce-1"},
@@ -338,7 +350,7 @@ async def test_approve_redirect_error_consent_redirects_to_client_once() -> None
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(
         "/auth/oauth2/redirect-error-consent/approve",
         data={"nonce": "nonce-1"},
@@ -346,6 +358,7 @@ async def test_approve_redirect_error_consent_redirects_to_client_once() -> None
     )
 
     assert response.status_code == 302
+    _assert_nonce_cookie_deleted(response)
     parsed = urlparse(response.headers["location"])
     assert f"{parsed.scheme}://{parsed.netloc}{parsed.path}" == "http://localhost:43123/callback"
     assert parse_qs(parsed.query) == {
@@ -356,7 +369,7 @@ async def test_approve_redirect_error_consent_redirects_to_client_once() -> None
     }
     assert await pending_store.peek("nonce-1") is None
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     replay = client.post(
         "/auth/oauth2/redirect-error-consent/approve",
         data={"nonce": "nonce-1"},
@@ -369,7 +382,7 @@ async def test_approve_redirect_error_consent_rejects_cookie_nonce_mismatch_with
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "different")
     response = client.post(
         "/auth/oauth2/redirect-error-consent/approve",
         data={"nonce": "nonce-1"},
@@ -383,7 +396,7 @@ async def test_deny_redirect_error_consent_never_redirects_to_client_and_is_one_
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(
         "/auth/oauth2/redirect-error-consent/deny",
         data={"nonce": "nonce-1"},
@@ -391,11 +404,12 @@ async def test_deny_redirect_error_consent_never_redirects_to_client_and_is_one_
     )
 
     assert response.status_code == 302
+    _assert_nonce_cookie_deleted(response)
     assert response.headers["location"].startswith(settings.registry_error_redirect)
     assert "localhost:43123" not in response.headers["location"]
     assert await pending_store.peek("nonce-1") is None
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     replay = client.post(
         "/auth/oauth2/redirect-error-consent/deny",
         data={"nonce": "nonce-1"},
@@ -408,7 +422,7 @@ async def test_deny_redirect_error_consent_rejects_cookie_nonce_mismatch_without
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "different")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "different")
     response = client.post(
         "/auth/oauth2/redirect-error-consent/deny",
         data={"nonce": "nonce-1"},
@@ -429,7 +443,7 @@ async def test_redirect_error_actions_reject_other_consent_payload_without_consu
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(path, data={"nonce": "nonce-1"})
 
     assert response.status_code == 400
@@ -441,7 +455,7 @@ async def test_consent_page_rejects_redirect_error_payload_without_consuming() -
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.get(
         "/auth/oauth2/consent",
         params={"nonce": "nonce-1"},
@@ -456,7 +470,7 @@ async def test_approve_consent_rejects_redirect_error_payload_without_consuming(
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(
         "/auth/oauth2/consent/approve",
         data={"nonce": "nonce-1"},
@@ -471,7 +485,7 @@ async def test_deny_consent_rejects_redirect_error_payload_without_consuming() -
     client, _, _, pending_store = await _client()
     await pending_store.save("nonce-1", _redirect_error_pending_payload())
 
-    client.cookies.set(settings.oauth2_consent_nonce_cookie_name, "nonce-1")
+    client.cookies.set(CONSENT_NONCE_COOKIE_NAME, "nonce-1")
     response = client.post(
         "/auth/oauth2/consent/deny",
         data={"nonce": "nonce-1"},
@@ -514,7 +528,7 @@ async def test_oauth_callback_without_client_consent_redirects_to_consent(
         "code_challenge_method": "S256",
     }
 
-    client.cookies.set(settings.oauth2_temp_session_cookie_name, signer.dumps(session_data))
+    client.cookies.set(TEMP_SESSION_COOKIE_NAME, signer.dumps(session_data))
     response = client.get(
         "/auth/oauth2/callback/entra",
         params={"code": "idp-code", "state": "internal-state"},
@@ -561,7 +575,7 @@ async def test_oauth_callback_with_cached_client_consent_skips_consent(
         "code_challenge_method": "S256",
     }
 
-    client.cookies.set(settings.oauth2_temp_session_cookie_name, signer.dumps(session_data))
+    client.cookies.set(TEMP_SESSION_COOKIE_NAME, signer.dumps(session_data))
     response = client.get(
         "/auth/oauth2/callback/entra",
         params={"code": "idp-code", "state": "internal-state"},
@@ -607,7 +621,7 @@ async def test_oauth_callback_registry_client_skips_consent(
         "code_challenge_method": "S256",
     }
 
-    client.cookies.set(settings.oauth2_temp_session_cookie_name, signer.dumps(session_data))
+    client.cookies.set(TEMP_SESSION_COOKIE_NAME, signer.dumps(session_data))
     response = client.get(
         "/auth/oauth2/callback/entra",
         params={"code": "idp-code", "state": "internal-state"},

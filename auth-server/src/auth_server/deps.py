@@ -61,8 +61,3 @@ def get_client_registration_service(container: AuthContainer = Depends(get_conta
 
 def get_token_grant_service(container: AuthContainer = Depends(get_container)) -> TokenGrantService:
     return container.token_grant_service
-
-
-def check_if_https(request: Request) -> bool:
-    x_forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    return x_forwarded_proto == "https" or request.url.scheme == "https"

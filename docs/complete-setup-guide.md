@@ -240,7 +240,7 @@ KEYCLOAK_CLIENT_ID=mcp-gateway-client
 # CRITICAL: These settings must match your deployment environment
 
 # For LOCAL DEVELOPMENT (accessing via http://localhost):
-SESSION_COOKIE_SECURE=false  # MUST be false for HTTP access
+SESSION_COOKIE_SECURE=false  # Local HTTP only. Drops Secure and the __Host- prefix on Auth Server flow cookies.
 
 # For PRODUCTION with HTTPS (accessing via https://your-domain.com):
 # SESSION_COOKIE_SECURE=true  # Uncomment and set to true
@@ -254,8 +254,8 @@ SESSION_COOKIE_DOMAIN=  # Empty = cookie scoped to exact host only
 **Important**:
 - Remember the passwords you set here - you'll need to use the same ones in Step 5!
 - **CRITICAL**: `KEYCLOAK_ADMIN_PASSWORD` and `INITIAL_ADMIN_PASSWORD` MUST be set to the same value. See Step 5 for details about why this is important.
-- **SESSION_COOKIE_SECURE**: For local development (HTTP), this MUST be `false`. Setting it to `true` will cause login to fail because cookies with `secure=true` are only sent over HTTPS connections.
-- For production deployments with HTTPS, change `SESSION_COOKIE_SECURE=true` before starting services.
+- For local HTTP development, set `SESSION_COOKIE_SECURE=false`. This removes both the `__Host-` prefix and the `Secure` attribute from the Auth Server's temporary OAuth session and consent cookies. Both cookies retain `HttpOnly` and `SameSite=Lax`.
+- Production deployments must use HTTPS and keep `SESSION_COOKIE_SECURE=true` to meet MCP's consent cookie requirements for `__Host-` and `Secure`, including when a load balancer terminates TLS.
 
 ### Download Required Embeddings Model
 

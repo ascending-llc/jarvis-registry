@@ -1,12 +1,61 @@
-"""Unit tests for auth_server.server: telemetry initialization and lifespan wiring."""
+"""Unit tests for Auth Server response headers, telemetry and lifespan wiring."""
 
 import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from httpx2 import Response
 
-from auth_server.server import _initialize_telemetry, lifespan
+from auth_server.deps import get_pending_consent_store
+from auth_server.server import _initialize_telemetry, api_prefix, lifespan
+
+
+def _assert_anti_frame_headers(response: Response) -> None:
+    assert response.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+    assert response.headers["X-Frame-Options"] == "DENY"
+
+
+@pytest.mark.unit
+class TestAntiFrameHeaders:
+    @pytest.mark.parametrize(
+        ("path", "status_code", "content_type"),
+        [
+            (f"{api_prefix}/oauth2/consent", 400, "text/html"),
+            (f"{api_prefix}/oauth2/redirect-error-consent", 400, "text/html"),
+            (f"{api_prefix}/oauth2/device/verify", 200, "text/html"),
+            ("/health", 200, "application/json"),
+            ("/missing", 404, "application/json"),
+        ],
+    )
+    def test_responses(self, auth_server_app: FastAPI, path: str, status_code: int, content_type: str) -> None:
+        response = TestClient(auth_server_app).get(path)
+
+        assert response.status_code == status_code
+        assert response.headers["content-type"].startswith(content_type)
+        _assert_anti_frame_headers(response)
+
+    def test_cors_preflight(self, auth_server_app: FastAPI) -> None:
+        response = TestClient(auth_server_app).options(
+            "/health",
+            headers={"Origin": "https://client.example", "Access-Control-Request-Method": "GET"},
+        )
+
+        assert "GET" in response.headers["Access-Control-Allow-Methods"]
+        _assert_anti_frame_headers(response)
+
+    def test_unhandled_error(self, auth_server_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+        def unavailable_store() -> None:
+            raise RuntimeError("store unavailable")
+
+        monkeypatch.setitem(auth_server_app.dependency_overrides, get_pending_consent_store, unavailable_store)
+        client = TestClient(auth_server_app, raise_server_exceptions=False)
+        response = client.get(f"{api_prefix}/oauth2/consent")
+
+        assert response.status_code == 500
+        assert response.text == "Internal Server Error"
+        _assert_anti_frame_headers(response)
 
 
 @pytest.mark.unit

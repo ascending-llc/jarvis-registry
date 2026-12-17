@@ -128,10 +128,8 @@ def _redirect_to_provider_query(provider: str, provider_config: dict) -> dict:
     with patch("auth_server.routes.oauth_flow.settings") as mock_settings:
         mock_settings.auth_server_external_url = "http://localhost:8888"
         mock_settings.auth_server_api_prefix = ""
-        mock_settings.oauth2_temp_session_cookie_name = "oauth2_temp_session"
         mock_settings.oauth_session_ttl_seconds = 600
-        mock_settings.session_cookie_secure = False
-        response = _redirect_to_provider(provider, provider_config, session_data, is_https=False, signer=signer)
+        response = _redirect_to_provider(provider, provider_config, session_data, signer=signer)
     return parse_qs(urlparse(response.headers["location"]).query)
 
 

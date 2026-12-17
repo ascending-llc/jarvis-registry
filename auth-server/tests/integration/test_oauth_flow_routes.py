@@ -14,6 +14,7 @@ import html
 import json
 import logging
 import time
+from collections.abc import Iterator
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -25,6 +26,7 @@ from fastapi.testclient import TestClient
 from itsdangerous import URLSafeTimedSerializer
 
 from auth_server.core.config import settings
+from auth_server.core.cookies import CONSENT_NONCE_COOKIE_NAME, TEMP_SESSION_COOKIE_NAME
 from auth_server.deps import (
     get_auth_provider,
     get_group_service,
@@ -41,6 +43,7 @@ from registry_pkgs.core.client_categories import (
     CLAUDE_DESKTOP_REDIRECT_URI,
     REGISTRY_CLI_CLIENT_ID,
 )
+from registry_pkgs.core.consent_store import PENDING_CONSENT_TTL_SECONDS
 from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
 from tests.conftest import (
@@ -85,7 +88,10 @@ OAUTH2_CONFIG = {
 
 
 @pytest.fixture(autouse=True)
-def clear_oauth_flow_route_overrides(test_client: TestClient):
+def configure_oauth_flow_client(test_client: TestClient) -> Iterator[None]:
+    # Exercise the client's cookie jar across login, callback and consent.
+    if settings.session_cookie_secure:
+        test_client.base_url = "https://testserver"
     yield
     test_client.app.dependency_overrides.pop(get_auth_provider, None)
     test_client.app.dependency_overrides.pop(get_oauth2_config, None)
@@ -93,11 +99,10 @@ def clear_oauth_flow_route_overrides(test_client: TestClient):
     test_client.app.dependency_overrides.pop(get_token_grant_service, None)
 
 
-def _cookies_from_response(response) -> SimpleCookie:
+def _cookies_from_response(response: httpx2.Response) -> SimpleCookie:
     cookies = SimpleCookie()
-    for key, value in response.headers.items():
-        if key.lower() == "set-cookie":
-            cookies.load(value)
+    for header in response.headers.get_list("set-cookie"):
+        cookies.load(header)
     return cookies
 
 
@@ -546,8 +551,7 @@ def test_registry_login_round_trips_a_full_length_callback(test_client: TestClie
         follow_redirects=False,
     )
     assert login.status_code == 302
-    cookie = settings.oauth2_temp_session_cookie_name
-    assert len(cookie) + len(login.cookies[cookie]) <= COOKIE_NAME_VALUE_LIMIT
+    assert len(TEMP_SESSION_COOKIE_NAME) + len(login.cookies[TEMP_SESSION_COOKIE_NAME]) <= COOKIE_NAME_VALUE_LIMIT
     provider_state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
     assert len(provider_state) <= 64
 
@@ -570,6 +574,25 @@ def test_registry_login_round_trips_a_full_length_callback(test_client: TestClie
 @pytest.mark.integration
 @pytest.mark.oauth_flow
 class TestStaticPublicClientLogin:
+    @pytest.mark.parametrize("forwarded_proto", [None, "http", "https"])
+    def test_login_cookie_policy_is_independent_of_proxy_headers(
+        self, test_client: TestClient, forwarded_proto: str | None
+    ) -> None:
+        _configure_oauth2(test_client)
+        response = test_client.get(
+            f"http://testserver{API_PREFIX}/oauth2/login/entra",
+            params=_desktop_login_params(),
+            headers={"X-Forwarded-Proto": forwarded_proto} if forwarded_proto else {},
+            follow_redirects=False,
+        )
+
+        assert response.status_code == 302
+        assert response.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+        assert response.headers["X-Frame-Options"] == "DENY"
+        cookie = _cookies_from_response(response)[TEMP_SESSION_COOKIE_NAME]
+        assert bool(cookie["secure"]) is settings.session_cookie_secure
+        assert cookie["max-age"] == str(settings.oauth_session_ttl_seconds)
+
     @pytest.mark.parametrize("port", [47280, 51234])
     def test_desktop_login_without_registered_clients_redirects_to_idp(
         self, test_client: TestClient, clear_device_storage: None, port: int
@@ -609,7 +632,7 @@ class TestStaticPublicClientLogin:
                 },
             },
         )
-        test_client.cookies.set(settings.oauth2_consent_nonce_cookie_name, nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
 
         with caplog.at_level(logging.INFO, logger="auth_server.routes.oauth_flow"):
             response = test_client.post(
@@ -1039,7 +1062,7 @@ class TestDeviceFlowRoutes:
                 "session_data": {"client_id": "jarvis-registry-cli"},
             },
         )
-        test_client.cookies.set("oauth2_consent_nonce", nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
         approval = test_client.post(f"{API_PREFIX}/oauth2/consent/approve", data={"nonce": nonce})
 
         assert approval.status_code == 200
@@ -1177,7 +1200,7 @@ class TestDeviceFlowRoutes:
         )
 
         cookies = _cookies_from_response(response)
-        assert "oauth2_temp_session" in cookies
+        assert TEMP_SESSION_COOKIE_NAME in cookies
 
     def test_removed_unauthenticated_device_approve_route(self, test_client: TestClient, clear_device_storage):
         response = test_client.post(f"{API_PREFIX}/oauth2/device/approve", json={"user_code": "WDJB-MJHT"})
@@ -1462,7 +1485,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={"user_code": data["user_code"]},
             follow_redirects=False,
         )
-        session_cookie = verify_response.cookies.get("oauth2_temp_session")
+        session_cookie = verify_response.cookies.get(TEMP_SESSION_COOKIE_NAME)
         state = _extract_state_from_temp_session(session_cookie)
         group_ids = {
             "configured": [settings.jarvis_registry_admin_group_object_id],
@@ -1482,7 +1505,6 @@ class TestDeviceFlowCallbackAndConsent:
         ):
             exchange.return_value = {"access_token": "provider-token", "id_token": "id-token"}
             http_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=response)
-            test_client.cookies.set("oauth2_temp_session", session_cookie)
             callback = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider-code", "state": state},
@@ -1512,7 +1534,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={"user_code": data["user_code"]},
             follow_redirects=False,
         )
-        session_cookie = verify_response.cookies.get("oauth2_temp_session")
+        session_cookie = verify_response.cookies.get(TEMP_SESSION_COOKIE_NAME)
         assert session_cookie is not None
 
         state_param = _extract_state_from_temp_session(session_cookie)
@@ -1521,7 +1543,6 @@ class TestDeviceFlowCallbackAndConsent:
             new_callable=AsyncMock,
             side_effect=RuntimeError("provider unavailable"),
         ):
-            test_client.cookies.set("oauth2_temp_session", session_cookie)
             callback_response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider-code", "state": state_param},
@@ -1559,7 +1580,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={"user_code": data["user_code"]},
             follow_redirects=False,
         )
-        session_cookie = verify_response.cookies.get("oauth2_temp_session")
+        session_cookie = verify_response.cookies.get(TEMP_SESSION_COOKIE_NAME)
         assert session_cookie is not None
 
         device_codes_storage[data["device_code"]]["status"] = "denied"
@@ -1569,7 +1590,6 @@ class TestDeviceFlowCallbackAndConsent:
             new_callable=AsyncMock,
             side_effect=RuntimeError("provider unavailable"),
         ):
-            test_client.cookies.set("oauth2_temp_session", session_cookie)
             callback_response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider-code", "state": state_param},
@@ -1613,7 +1633,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={"user_code": data["user_code"]},
             follow_redirects=False,
         )
-        session_cookie = verify_response.cookies.get("oauth2_temp_session")
+        session_cookie = verify_response.cookies.get(TEMP_SESSION_COOKIE_NAME)
         assert session_cookie is not None
 
         state_param = _extract_state_from_temp_session(session_cookie)
@@ -1622,7 +1642,6 @@ class TestDeviceFlowCallbackAndConsent:
             patch("auth_server.routes.oauth_flow.map_groups_to_scopes", return_value=["servers-read", "agents-read"]),
         ):
             exchange_token.return_value = {"access_token": "provider-token"}
-            test_client.cookies.set("oauth2_temp_session", session_cookie)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider-code", "state": state_param},
@@ -1658,7 +1677,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={"user_code": data["user_code"]},
             follow_redirects=False,
         )
-        session_cookie = verify_response.cookies.get("oauth2_temp_session")
+        session_cookie = verify_response.cookies.get(TEMP_SESSION_COOKIE_NAME)
         assert session_cookie is not None
 
         state_param = _extract_state_from_temp_session(session_cookie)
@@ -1667,7 +1686,6 @@ class TestDeviceFlowCallbackAndConsent:
             patch("auth_server.routes.oauth_flow.map_groups_to_scopes", return_value=["servers-read", "agents-read"]),
         ):
             exchange_token.return_value = {"access_token": "provider-token"}
-            test_client.cookies.set("oauth2_temp_session", session_cookie)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider-code", "state": state_param},
@@ -1702,13 +1720,15 @@ class TestDeviceFlowCallbackAndConsent:
             },
         )
 
-        test_client.cookies.set("oauth2_consent_nonce", nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
         response = test_client.post(
             f"{API_PREFIX}/oauth2/consent/approve",
             data={"nonce": nonce},
+            follow_redirects=False,
         )
 
         assert response.status_code == 200
+        assert _cookies_from_response(response)[CONSENT_NONCE_COOKIE_NAME]["max-age"] == "0"
         assert "Your device is connected" in response.text
         assert device_codes_storage[data["device_code"]]["status"] == "approved"
         assert ("user-123", "mcp-client-test") in test_consent_store.client_consents
@@ -1730,7 +1750,7 @@ class TestDeviceFlowCallbackAndConsent:
                 "session_data": {"client_id": "mcp-client-test"},
             },
         )
-        test_client.cookies.set("oauth2_consent_nonce", nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
 
         # The read returns the device record, but the key expires before the approval is written.
         with patch.object(
@@ -1756,13 +1776,15 @@ class TestDeviceFlowCallbackAndConsent:
             },
         )
 
-        test_client.cookies.set("oauth2_consent_nonce", nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
         response = test_client.post(
             f"{API_PREFIX}/oauth2/consent/deny",
             data={"nonce": nonce},
+            follow_redirects=False,
         )
 
         assert response.status_code == 200
+        assert _cookies_from_response(response)[CONSENT_NONCE_COOKIE_NAME]["max-age"] == "0"
         assert "You denied this request" in response.text
         assert device_codes_storage[data["device_code"]]["status"] == "denied"
 
@@ -1780,7 +1802,7 @@ class TestDeviceFlowCallbackAndConsent:
             },
         )
 
-        test_client.cookies.set("oauth2_consent_nonce", nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
         response = test_client.get(f"{API_PREFIX}/oauth2/consent", params={"nonce": nonce})
 
         assert response.status_code == 200
@@ -1806,7 +1828,7 @@ class TestDeviceFlowCallbackAndConsent:
             },
         )
 
-        test_client.cookies.set("oauth2_consent_nonce", nonce)
+        test_client.cookies.set(CONSENT_NONCE_COOKIE_NAME, nonce)
         response = test_client.get(f"{API_PREFIX}/oauth2/consent", params={"nonce": nonce})
 
         assert response.status_code == 200
@@ -1879,7 +1901,7 @@ class TestCallbackIdentityResolution:
                 data={"user_code": data["user_code"]},
                 follow_redirects=False,
             )
-            cookie = response.cookies[settings.oauth2_temp_session_cookie_name]
+            cookie = response.cookies[TEMP_SESSION_COOKIE_NAME]
             state = _extract_state_from_temp_session(cookie)
         else:
             state = "identity-callback-state"
@@ -1893,7 +1915,7 @@ class TestCallbackIdentityResolution:
                 "requested_scope": requested_scope,
             }
             cookie = URLSafeTimedSerializer(settings.secret_key).dumps(session)
-        client.cookies.set(settings.oauth2_temp_session_cookie_name, cookie)
+            client.cookies.set(TEMP_SESSION_COOKIE_NAME, cookie)
         with patch(
             "auth_server.routes.oauth_flow.exchange_code_for_token",
             new_callable=AsyncMock,
@@ -1935,7 +1957,13 @@ class TestCallbackIdentityResolution:
         assert identity.email_trusted is True
         assert response.status_code == 302
         assert "/oauth2/consent?nonce=" in response.headers["location"]
-        pending = next(iter(test_pending_consent_store.pending.values()))
+        nonce = parse_qs(urlsplit(response.headers["location"]).query)["nonce"][0]
+        cookies = _cookies_from_response(response)
+        assert cookies[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
+        assert cookies[CONSENT_NONCE_COOKIE_NAME].value == nonce
+        ttl = settings.device_code_expiry_seconds if device_code else PENDING_CONSENT_TTL_SECONDS
+        assert cookies[CONSENT_NONCE_COOKIE_NAME]["max-age"] == str(ttl)
+        pending = test_pending_consent_store.pending[nonce]
         assert pending["mapped_user"]["user_id"] == "new-user-id"
         assert pending["mapped_user"]["subject"] == identity.subject
         assert not authorization_codes_storage
@@ -1960,7 +1988,7 @@ class TestCallbackIdentityResolution:
         service.resolve_or_provision.assert_awaited_once()
         assert not authorization_codes_storage
         assert not test_pending_consent_store.pending
-        assert settings.oauth2_temp_session_cookie_name in response.headers["set-cookie"]
+        assert TEMP_SESSION_COOKIE_NAME in response.headers["set-cookie"]
         if flow == "device":
             assert response.status_code == 400
             device = device_codes_storage[device_code]

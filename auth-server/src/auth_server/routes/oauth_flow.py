@@ -53,9 +53,9 @@ from registry_pkgs.oauth.identity import (
 )
 
 from ..core.config import settings
+from ..core.cookies import CONSENT_NONCE_COOKIE_NAME, TEMP_SESSION_COOKIE_NAME, delete_flow_cookie, set_flow_cookie
 from ..core.types import AllowedProvider, AuthProviderConfig, EntraConfig, OAuth2Config
 from ..deps import (
-    check_if_https,
     get_auth_provider,
     get_client_registration_service,
     get_consent_store,
@@ -255,7 +255,6 @@ def _redirect_to_provider(
     provider: AllowedProvider,
     provider_config: AuthProviderConfig | EntraConfig,
     session_data: dict[str, Any],
-    is_https: bool,
     signer: URLSafeTimedSerializer,
 ) -> RedirectResponse:
     """Build the signed temp session cookie and 302 to the configured IdP."""
@@ -276,21 +275,13 @@ def _redirect_to_provider(
     auth_url = f"{provider_config['auth_url']}?{urlencode(auth_params)}"
 
     response = RedirectResponse(url=auth_url, status_code=302)
-    response.set_cookie(
-        key=settings.oauth2_temp_session_cookie_name,
-        value=temp_session,
-        max_age=settings.oauth_session_ttl_seconds,
-        httponly=True,
-        secure=settings.session_cookie_secure and is_https,
-        samesite="lax",
-    )
+    set_flow_cookie(response, TEMP_SESSION_COOKIE_NAME, temp_session, max_age=settings.oauth_session_ttl_seconds)
     return response
 
 
 async def _redirect_to_pending_consent(
     pending_payload: dict[str, Any],
     ttl_seconds: int,
-    is_https: bool,
     pending_store: PendingConsentStore,
     consent_path: str = "/oauth2/consent",
 ) -> RedirectResponse:
@@ -303,15 +294,8 @@ async def _redirect_to_pending_consent(
 
     consent_url = f"{_auth_server_external_url(consent_path)}?nonce={nonce}"
     response = RedirectResponse(url=consent_url, status_code=302)
-    response.set_cookie(
-        key=settings.oauth2_consent_nonce_cookie_name,
-        value=nonce,
-        max_age=ttl_seconds,
-        httponly=True,
-        secure=settings.session_cookie_secure and is_https,
-        samesite="lax",
-    )
-    response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+    set_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME, nonce, max_age=ttl_seconds)
+    delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
     return response
 
 
@@ -355,7 +339,7 @@ async def _finish_oauth2_callback(
     logger.info("OAuth2 login successful: client_id=%s", session_data["client_id"])
 
     response = RedirectResponse(url=redirect_url, status_code=302)
-    response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+    delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
     return response
 
 
@@ -364,7 +348,7 @@ def _redirect_to_login_error(message: str) -> RedirectResponse:
     response = RedirectResponse(
         url=f"{settings.registry_error_redirect}?{urlencode({'error': message})}", status_code=302
     )
-    response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+    delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
     return response
 
 
@@ -590,7 +574,6 @@ async def device_verify_entry(
 @router.post("/oauth2/device/verify", response_class=HTMLResponse)
 async def device_verify_continue(
     user_code: str = Form(...),
-    is_https: bool = Depends(check_if_https),
     signer: URLSafeTimedSerializer = Depends(get_signer),
     oauth2_config: OAuth2Config = Depends(get_oauth2_config),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
@@ -616,7 +599,7 @@ async def device_verify_continue(
             "provider": provider,
             "state": internal_state,
         }
-        return _redirect_to_provider(provider, provider_config, session_data, is_https, signer)
+        return _redirect_to_provider(provider, provider_config, session_data, signer)
     except HTTPException:
         raise
     except Exception:
@@ -768,7 +751,6 @@ async def oauth2_login(
     scope: str | None = None,
     oauth2_config: OAuth2Config = Depends(get_oauth2_config),
     signer: URLSafeTimedSerializer = Depends(get_signer),
-    is_https: bool = Depends(check_if_https),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ):
@@ -822,7 +804,6 @@ async def oauth2_login(
                         "client_state": state,
                     },
                     PENDING_CONSENT_TTL_SECONDS,
-                    is_https,
                     pending_store,
                     consent_path="/oauth2/redirect-error-consent",
                 )
@@ -857,7 +838,7 @@ async def oauth2_login(
         if scope:
             session_data["requested_scope"] = scope
 
-        return _redirect_to_provider(provider, provider_config, session_data, is_https, signer)
+        return _redirect_to_provider(provider, provider_config, session_data, signer)
     except Exception:
         logger.exception(f"Error initiating OAuth2 login for {provider}")
 
@@ -867,7 +848,7 @@ async def oauth2_login(
 @router.get("/oauth2/consent", response_class=HTMLResponse)
 async def consent_page(
     nonce: str | None = None,
-    oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
+    oauth2_consent_nonce: str | None = Cookie(None, alias=CONSENT_NONCE_COOKIE_NAME),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> HTMLResponse:
@@ -911,7 +892,7 @@ async def consent_page(
 @router.post("/oauth2/consent/approve")
 async def approve_consent(
     nonce: str = Form(...),
-    oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
+    oauth2_consent_nonce: str | None = Cookie(None, alias=CONSENT_NONCE_COOKIE_NAME),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
@@ -942,7 +923,7 @@ async def approve_consent(
                 store,
                 consent_grant_id=grant_id,
             )
-            response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
+            delete_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME)
             return response
 
         response = await _finish_oauth2_callback(
@@ -953,7 +934,7 @@ async def approve_consent(
             store,
             consent_grant_id=grant_id,
         )
-        response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
+        delete_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME)
         return response
     except HTTPException:
         raise
@@ -965,7 +946,7 @@ async def approve_consent(
 @router.post("/oauth2/consent/deny")
 async def deny_consent(
     nonce: str = Form(...),
-    oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
+    oauth2_consent_nonce: str | None = Cookie(None, alias=CONSENT_NONCE_COOKIE_NAME),
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> Response:
@@ -976,12 +957,12 @@ async def deny_consent(
         pending = await _consume_authorization_consent(pending_store, nonce)
         if pending and pending.get("flow_type") == "device":
             response = await _finish_device_denial(pending["device_code"], store)
-            response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
+            delete_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME)
             return response
 
         params = {"error": "access_denied", "error_description": "User denied the authorization request"}
         response = RedirectResponse(url=f"{settings.registry_error_redirect}?{urlencode(params)}", status_code=302)
-        response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
+        delete_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME)
         return response
     except HTTPException:
         raise
@@ -993,7 +974,7 @@ async def deny_consent(
 @router.get("/oauth2/redirect-error-consent", response_class=HTMLResponse)
 async def redirect_error_consent_page(
     nonce: str | None = None,
-    oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
+    oauth2_consent_nonce: str | None = Cookie(None, alias=CONSENT_NONCE_COOKIE_NAME),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> HTMLResponse:
     try:
@@ -1024,7 +1005,7 @@ async def redirect_error_consent_page(
 @router.post("/oauth2/redirect-error-consent/approve")
 async def approve_redirect_error_consent(
     nonce: str = Form(...),
-    oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
+    oauth2_consent_nonce: str | None = Cookie(None, alias=CONSENT_NONCE_COOKIE_NAME),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> Response:
     try:
@@ -1044,7 +1025,7 @@ async def approve_redirect_error_consent(
             pending["error_description"],
             pending.get("client_state"),
         )
-        response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
+        delete_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME)
         return response
     except HTTPException:
         raise
@@ -1056,7 +1037,7 @@ async def approve_redirect_error_consent(
 @router.post("/oauth2/redirect-error-consent/deny")
 async def deny_redirect_error_consent(
     nonce: str = Form(...),
-    oauth2_consent_nonce: str | None = Cookie(None, alias=settings.oauth2_consent_nonce_cookie_name),
+    oauth2_consent_nonce: str | None = Cookie(None, alias=CONSENT_NONCE_COOKIE_NAME),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
 ) -> Response:
     try:
@@ -1078,7 +1059,7 @@ async def deny_redirect_error_consent(
             url=f"{settings.registry_error_redirect}?{urlencode(params)}",
             status_code=302,
         )
-        response.delete_cookie(settings.oauth2_consent_nonce_cookie_name)
+        delete_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME)
         return response
     except HTTPException:
         raise
@@ -1093,7 +1074,7 @@ async def oauth2_callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
-    oauth2_temp_session: str | None = Cookie(None, alias=settings.oauth2_temp_session_cookie_name),
+    oauth2_temp_session: str | None = Cookie(None, alias=TEMP_SESSION_COOKIE_NAME),
     oauth2_config: OAuth2Config = Depends(get_oauth2_config),
     identity_service: IdentityService = Depends(get_identity_service),
     group_service: GroupService = Depends(get_group_service),
@@ -1102,7 +1083,6 @@ async def oauth2_callback(
     store: OAuthStateStoreProtocol = Depends(get_oauth_state_store),
     consent_store: ConsentStore = Depends(get_consent_store),
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
-    is_https: bool = Depends(check_if_https),
 ):
     is_device_flow = False
     device_code: str | None = None
@@ -1206,7 +1186,7 @@ async def oauth2_callback(
         device_data = await store.get_device_code(device_code) if isinstance(device_code, str) else None
         if is_device_flow and (device_data is None or device_data["status"] != "pending"):
             response = HTMLResponse(render_device_link_error_page(), status_code=400)
-            response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+            delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
             return response
 
         # Resolve scope: intersection of requested scope and user's default scope
@@ -1234,7 +1214,7 @@ async def oauth2_callback(
                             error_description="Requested scopes are not available for this user",
                         )
                     response = HTMLResponse(render_device_scope_error_page(), status_code=400)
-                    response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+                    delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
                     return response
 
                 response = _redirect_error_to_client(
@@ -1243,7 +1223,7 @@ async def oauth2_callback(
                     "Requested scopes are not available for this user",
                     session_data.get("client_state"),
                 )
-                response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+                delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
                 return response
 
             logger.info(
@@ -1264,7 +1244,7 @@ async def oauth2_callback(
                             error_description="No permissions are currently assigned to this account",
                         )
                     response = HTMLResponse(render_device_scope_error_page(), status_code=400)
-                    response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+                    delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
                     return response
                 logger.warning(
                     f"Login blocked: user {mapped_user['username']} resolved zero scopes "
@@ -1298,7 +1278,7 @@ async def oauth2_callback(
         if is_device_flow:
             if not isinstance(device_code, str) or device_data is None:
                 response = HTMLResponse(render_device_link_error_page(), status_code=400)
-                response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+                delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
                 return response
             client_id = device_data["client_id"]
             registry_client = _is_registry_client(client_id)
@@ -1313,7 +1293,6 @@ async def oauth2_callback(
                         "session_data": {"client_id": client_id},
                     },
                     settings.device_code_expiry_seconds,
-                    is_https,
                     pending_store,
                 )
 
@@ -1324,7 +1303,7 @@ async def oauth2_callback(
                 store,
                 consent_grant_id=grant_id,
             )
-            response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+            delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
             return response
 
         client_id = session_data["client_id"]
@@ -1339,7 +1318,6 @@ async def oauth2_callback(
                     "resolved_scopes": resolved_scopes,
                 },
                 PENDING_CONSENT_TTL_SECONDS,
-                is_https,
                 pending_store,
             )
 
@@ -1357,7 +1335,7 @@ async def oauth2_callback(
         if is_device_flow and isinstance(device_code, str):
             await _finish_device_failure(device_code, "failed", store, error_description=message)
             response = HTMLResponse(render_device_identity_error_page(message), status_code=400)
-            response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+            delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
             return response
         return _redirect_to_login_error(message)
     except GoogleEmailNotVerifiedError:
@@ -1397,7 +1375,7 @@ async def oauth2_callback(
                     _traceback_frames(failure),
                 )
             response = HTMLResponse(render_device_server_error_page(), status_code=500)
-            response.delete_cookie(settings.oauth2_temp_session_cookie_name)
+            delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
             return response
 
         return _redirect_to_login_error("Something went wrong during sign-in. Please try again.")
