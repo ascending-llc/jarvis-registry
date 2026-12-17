@@ -13,17 +13,20 @@ on:
         type: string
 
 permissions:
-  id-token: write
-  contents: write
+  contents: read
 
 jobs:
   # ── AI-generated GitHub Release via github/copilot-release-notes ─────────────
   create-release:
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Resolve previous tag
@@ -57,7 +60,7 @@ jobs:
 
       - name: Generate release notes with Copilot
         id: notes
-        uses: github/copilot-release-notes@v1
+        uses: github/copilot-release-notes@29ba181a86b88f3acee62a03369033edfa982ab9 # v1.0.3
         timeout-minutes: 30
         with:
           base-ref: ${{ steps.resolve_prev.outputs.prev_tag }}

@@ -18,37 +18,27 @@ on:
         type: boolean
         required: false
         default: false
-    secrets:
-      GH_COPILOT_KEY:
-        required: true
 
 permissions:
-  id-token: write
   contents: read
-  packages: write
 
 jobs:
   prepare-artifacts:
     runs-on: ubuntu-latest
-    outputs:
-      schema_version: ${{ steps.schema.outputs.schema-version }}
+    timeout-minutes: 20
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Get latest schema version
-        id: schema
-        uses: ./.github/actions/get-schema-version
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          github-token: ${{ secrets.GH_COPILOT_KEY }}
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@v8.0.0
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
         with:
           enable-cache: true
 
@@ -64,7 +54,7 @@ jobs:
         run: ls -al build-artifacts
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-and-locks
           path: build-artifacts/
@@ -72,19 +62,24 @@ jobs:
 
   build-and-push-registry:
     needs: prepare-artifacts
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.git_ref || github.sha }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -92,31 +87,36 @@ jobs:
 
       - name: Determine BUILD_VERSION
         id: version
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
         run: |
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            echo "version=${{ inputs.version_tag }}" >> $GITHUB_OUTPUT
+          if [ -n "$VERSION_TAG" ]; then
+            echo "version=${VERSION_TAG}" >> $GITHUB_OUTPUT
           else
             echo "version=${GITHUB_SHA:0:8}" >> $GITHUB_OUTPUT
           fi
 
       - name: Determine image tags
         id: tags
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+          TAG_AS_LATEST: ${{ inputs.tag_as_latest }}
         run: |
           GHCR_BASE="ghcr.io/${{ github.repository_owner }}/jarvis/registry"
           GHCR_COMMIT_TAG="${GHCR_BASE}:${{ github.sha }}"
           GHCR_LATEST_TAG="${GHCR_BASE}:latest"
 
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            GHCR_VERSION_TAG="${GHCR_BASE}:${{ inputs.version_tag }}"
+          if [ -n "$VERSION_TAG" ]; then
+            GHCR_VERSION_TAG="${GHCR_BASE}:${VERSION_TAG}"
             echo "tags=${GHCR_VERSION_TAG},${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
-          elif [ "${{ inputs.tag_as_latest }}" = "true" ]; then
+          elif [ "$TAG_AS_LATEST" = "true" ]; then
             echo "tags=${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           else
             echo "tags=${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           fi
 
       - name: Download build artifact - wheels and locks
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheels-and-locks
           path: build-artifacts/
@@ -125,7 +125,7 @@ jobs:
         run: ls -al build-artifacts
 
       - name: Build Jarvis registry image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64
           context: .
@@ -145,26 +145,33 @@ jobs:
           python -c "from registry.main import app; print(type(app))"
 
       - name: Push image tags after passing the import guard
+        env:
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          IFS=',' read -ra TAGS <<< "${{ steps.tags.outputs.tags }}"
+          IFS=',' read -ra TAGS <<< "$IMAGE_TAGS"
           for tag in "${TAGS[@]}"; do
             docker push "$tag"
           done
 
   build-and-push-registry-frontend:
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.git_ref || github.sha }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -172,22 +179,25 @@ jobs:
 
       - name: Determine image tags
         id: tags
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+          TAG_AS_LATEST: ${{ inputs.tag_as_latest }}
         run: |
           GHCR_BASE="ghcr.io/${{ github.repository_owner }}/jarvis/registry-frontend"
           GHCR_COMMIT_TAG="${GHCR_BASE}:${{ github.sha }}"
           GHCR_LATEST_TAG="${GHCR_BASE}:latest"
 
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            GHCR_VERSION_TAG="${GHCR_BASE}:${{ inputs.version_tag }}"
+          if [ -n "$VERSION_TAG" ]; then
+            GHCR_VERSION_TAG="${GHCR_BASE}:${VERSION_TAG}"
             echo "tags=${GHCR_VERSION_TAG},${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
-          elif [ "${{ inputs.tag_as_latest }}" = "true" ]; then
+          elif [ "$TAG_AS_LATEST" = "true" ]; then
             echo "tags=${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           else
             echo "tags=${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           fi
 
       - name: Build and push Jarvis registry frontend image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64
           context: .
@@ -198,19 +208,24 @@ jobs:
 
   build-and-push-auth-server:
     needs: prepare-artifacts
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.git_ref || github.sha }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -218,31 +233,36 @@ jobs:
 
       - name: Determine BUILD_VERSION
         id: version
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
         run: |
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            echo "version=${{ inputs.version_tag }}" >> $GITHUB_OUTPUT
+          if [ -n "$VERSION_TAG" ]; then
+            echo "version=${VERSION_TAG}" >> $GITHUB_OUTPUT
           else
             echo "version=${GITHUB_SHA:0:8}" >> $GITHUB_OUTPUT
           fi
 
       - name: Determine image tags
         id: tags
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+          TAG_AS_LATEST: ${{ inputs.tag_as_latest }}
         run: |
           GHCR_BASE="ghcr.io/${{ github.repository_owner }}/jarvis/auth-server"
           GHCR_COMMIT_TAG="${GHCR_BASE}:${{ github.sha }}"
           GHCR_LATEST_TAG="${GHCR_BASE}:latest"
 
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            GHCR_VERSION_TAG="${GHCR_BASE}:${{ inputs.version_tag }}"
+          if [ -n "$VERSION_TAG" ]; then
+            GHCR_VERSION_TAG="${GHCR_BASE}:${VERSION_TAG}"
             echo "tags=${GHCR_VERSION_TAG},${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
-          elif [ "${{ inputs.tag_as_latest }}" = "true" ]; then
+          elif [ "$TAG_AS_LATEST" = "true" ]; then
             echo "tags=${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           else
             echo "tags=${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           fi
 
       - name: Download build artifact - wheels and locks
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheels-and-locks
           path: build-artifacts/
@@ -251,7 +271,7 @@ jobs:
         run: ls -al build-artifacts
 
       - name: Build Jarvis auth-server image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64
           context: .
@@ -270,27 +290,34 @@ jobs:
           python -c "from auth_server.server import app; print(type(app))"
 
       - name: Push image tags after passing the import guard
+        env:
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          IFS=',' read -ra TAGS <<< "${{ steps.tags.outputs.tags }}"
+          IFS=',' read -ra TAGS <<< "$IMAGE_TAGS"
           for tag in "${TAGS[@]}"; do
             docker push "$tag"
           done
 
   build-and-push-workflow-worker:
     needs: prepare-artifacts
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.git_ref || github.sha }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -298,31 +325,36 @@ jobs:
 
       - name: Determine BUILD_VERSION
         id: version
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
         run: |
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            echo "version=${{ inputs.version_tag }}" >> $GITHUB_OUTPUT
+          if [ -n "$VERSION_TAG" ]; then
+            echo "version=${VERSION_TAG}" >> $GITHUB_OUTPUT
           else
             echo "version=${GITHUB_SHA:0:8}" >> $GITHUB_OUTPUT
           fi
 
       - name: Determine image tags
         id: tags
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+          TAG_AS_LATEST: ${{ inputs.tag_as_latest }}
         run: |
           GHCR_BASE="ghcr.io/${{ github.repository_owner }}/jarvis/workflow-worker"
           GHCR_COMMIT_TAG="${GHCR_BASE}:${{ github.sha }}"
           GHCR_LATEST_TAG="${GHCR_BASE}:latest"
 
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            GHCR_VERSION_TAG="${GHCR_BASE}:${{ inputs.version_tag }}"
+          if [ -n "$VERSION_TAG" ]; then
+            GHCR_VERSION_TAG="${GHCR_BASE}:${VERSION_TAG}"
             echo "tags=${GHCR_VERSION_TAG},${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
-          elif [ "${{ inputs.tag_as_latest }}" = "true" ]; then
+          elif [ "$TAG_AS_LATEST" = "true" ]; then
             echo "tags=${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           else
             echo "tags=${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           fi
 
       - name: Download build artifact - wheels and locks
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheels-and-locks
           path: build-artifacts/
@@ -331,7 +363,7 @@ jobs:
         run: ls -al build-artifacts
 
       - name: Build workflow-worker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64
           context: .
@@ -350,27 +382,34 @@ jobs:
           python -c "import workflow_worker.main; from registry_pkgs.workflows.executor_resolver import _builtin_executor; assert _builtin_executor('echo') is not None"
 
       - name: Push image tags after passing the import guard
+        env:
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          IFS=',' read -ra TAGS <<< "${{ steps.tags.outputs.tags }}"
+          IFS=',' read -ra TAGS <<< "$IMAGE_TAGS"
           for tag in "${TAGS[@]}"; do
             docker push "$tag"
           done
 
   build-and-push-skill-scan-worker:
     needs: prepare-artifacts
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.git_ref || github.sha }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -378,31 +417,36 @@ jobs:
 
       - name: Determine BUILD_VERSION
         id: version
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
         run: |
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            echo "version=${{ inputs.version_tag }}" >> $GITHUB_OUTPUT
+          if [ -n "$VERSION_TAG" ]; then
+            echo "version=${VERSION_TAG}" >> $GITHUB_OUTPUT
           else
             echo "version=${GITHUB_SHA:0:8}" >> $GITHUB_OUTPUT
           fi
 
       - name: Determine image tags
         id: tags
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+          TAG_AS_LATEST: ${{ inputs.tag_as_latest }}
         run: |
           GHCR_BASE="ghcr.io/${{ github.repository_owner }}/jarvis/skill-scan-worker"
           GHCR_COMMIT_TAG="${GHCR_BASE}:${{ github.sha }}"
           GHCR_LATEST_TAG="${GHCR_BASE}:latest"
 
-          if [ -n "${{ inputs.version_tag }}" ]; then
-            GHCR_VERSION_TAG="${GHCR_BASE}:${{ inputs.version_tag }}"
+          if [ -n "$VERSION_TAG" ]; then
+            GHCR_VERSION_TAG="${GHCR_BASE}:${VERSION_TAG}"
             echo "tags=${GHCR_VERSION_TAG},${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
-          elif [ "${{ inputs.tag_as_latest }}" = "true" ]; then
+          elif [ "$TAG_AS_LATEST" = "true" ]; then
             echo "tags=${GHCR_LATEST_TAG},${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           else
             echo "tags=${GHCR_COMMIT_TAG}" >> $GITHUB_OUTPUT
           fi
 
       - name: Download build artifact - wheels and locks
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheels-and-locks
           path: build-artifacts/
@@ -411,7 +455,7 @@ jobs:
         run: ls -al build-artifacts
 
       - name: Build skill-scan-worker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           platforms: linux/amd64
           context: .
@@ -441,8 +485,10 @@ jobs:
           python -m skill_scan_worker.smoke /fixtures/malicious
 
       - name: Push image tags after passing the guards
+        env:
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          IFS=',' read -ra TAGS <<< "${{ steps.tags.outputs.tags }}"
+          IFS=',' read -ra TAGS <<< "$IMAGE_TAGS"
           for tag in "${TAGS[@]}"; do
             docker push "$tag"
           done

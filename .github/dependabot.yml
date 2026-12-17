@@ -1,0 +1,27 @@
+# Proposes version bumps for the GitHub Actions pinned to commit SHAs in .github/workflows.
+#
+# cooldown: Dependabot waits this many days after a release before it proposes it, which gives the
+# community time to spot a compromised release.
+#
+# docs.yml and gitnexus-index.yml are excluded: they publish on every push to main and no PR check
+# runs them, so a bump could not be tested before it ran with their credentials. Bump them by hand.
+# These are included but PR checks do not run them either: deploy, build-images-reusable,
+# tag_build_images, create_release, release_changelog, e2e-quickstart and terraform-deploy. Run the
+# affected workflow before the next release. terraform-deploy matters most: other repositories call it
+# at a release tag, so a bad bump ships to them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    exclude-paths:
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/gitnexus-index.yml"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # Paused while HashiCorp rotates the signing and release credentials exposed in its CI incident
+    # (security bulletin HCSEC-2026-64, Dec 2026); HashiCorp advises against automatic upgrades
+    # until then. Remove this once HashiCorp says the rotation is complete.
+    ignore:
+      - dependency-name: "hashicorp/*"

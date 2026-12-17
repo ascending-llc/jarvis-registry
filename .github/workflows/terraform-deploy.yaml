@@ -35,7 +35,9 @@ on:
         description: "Terraform version constraint to install."
         required: false
         type: string
-        default: "1.13.x"
+        # Exact while HashiCorp rotates its release credentials (HCSEC-2026-64).
+        # Return to a range once HashiCorp confirms the rotation is complete.
+        default: "1.13.5"
       aws_region:
         description: "AWS region for OIDC authentication and EKS kubeconfig."
         required: true
@@ -116,12 +118,12 @@ jobs:
           fi
 
       - name: Checkout caller repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Checkout reusable workflow scripts at pinned commit
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -130,7 +132,7 @@ jobs:
           persist-credentials: false
 
       - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.aws_role_arn }}
           role-session-name: terraform-deploy-${{ inputs.environment }}
@@ -143,7 +145,7 @@ jobs:
           echo "::add-mask::${account_id}"
 
       - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: ${{ inputs.terraform_version }}
           terraform_wrapper: false
@@ -259,7 +261,7 @@ jobs:
 
       - name: Upload plan summary artifact
         if: always() && steps.summary.outcome == 'success'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plan-summary-${{ inputs.environment }}
           path: ${{ inputs.working_directory }}/plan-summary.md
