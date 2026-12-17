@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
-from auth_server.core.config import settings
+from auth_server.core.cookies import TEMP_SESSION_COOKIE_NAME
 from auth_server.deps import get_group_service, get_oauth2_config, get_oauth_state_store, get_signer
 from auth_server.server import app
 from tests.conftest import make_stub_group_service
@@ -77,7 +77,7 @@ class TestLoginState:
 
         assert response.status_code == 302
         nonce = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
-        session = mock_signer.loads(response.cookies[settings.oauth2_temp_session_cookie_name])
+        session = mock_signer.loads(response.cookies[TEMP_SESSION_COOKIE_NAME])
         assert session["state"] == nonce
         assert session["client_state"] == params["state"]
         assert nonce != params["state"]
@@ -105,7 +105,7 @@ class TestSessionExpiration:
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
-        test_client.cookies.set(settings.oauth2_temp_session_cookie_name, "expired_session")
+        test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, "expired_session")
         response = test_client.get(
             "/auth/oauth2/callback/entra",
             params={"code": "fake_code", "state": state},
@@ -140,7 +140,7 @@ class TestSessionExpiration:
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
-        test_client.cookies.set(settings.oauth2_temp_session_cookie_name, "invalid_session")
+        test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, "invalid_session")
         response = test_client.get(
             "/auth/oauth2/callback/entra",
             params={"code": "fake_code", "state": state},
@@ -173,7 +173,7 @@ class TestMissingParameters:
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
-        test_client.cookies.set(settings.oauth2_temp_session_cookie_name, "test_session")
+        test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, "test_session")
         response = test_client.get(
             "/auth/oauth2/callback/entra",
             params={"state": "test_state"},
@@ -192,7 +192,7 @@ class TestMissingParameters:
         app.dependency_overrides[get_oauth2_config] = lambda: mock_oauth_config
         app.dependency_overrides[get_signer] = lambda: mock_signer
 
-        test_client.cookies.set(settings.oauth2_temp_session_cookie_name, "test_session")
+        test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, "test_session")
         response = test_client.get(
             "/auth/oauth2/callback/entra",
             params={"code": "test_code"},

@@ -16,7 +16,7 @@ import pytest
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi.testclient import TestClient
 
-from auth_server.core.config import settings
+from auth_server.core.cookies import TEMP_SESSION_COOKIE_NAME
 from auth_server.deps import (
     get_auth_provider,
     get_group_service,
@@ -405,8 +405,6 @@ class TestAccessTokenScoping:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
 
@@ -435,7 +433,7 @@ class TestAccessTokenScoping:
             oauth2_temp_session = test_signer.dumps(session_data)
 
             # Call the actual callback route
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, oauth2_temp_session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, oauth2_temp_session)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "auth_code_123", "state": "test_state"},
@@ -523,8 +521,6 @@ class TestAccessTokenScoping:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
 
@@ -553,7 +549,7 @@ class TestAccessTokenScoping:
             oauth2_temp_session = test_signer.dumps(session_data)
 
             # Call the actual callback route
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, oauth2_temp_session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, oauth2_temp_session)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "auth_code_456", "state": "test_state"},
@@ -641,7 +637,6 @@ class TestAccessTokenScoping:
             mock_settings.auth_server_external_url = "http://localhost:8888"
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
 
             signer = URLSafeTimedSerializer("test-secret-key")
             app.dependency_overrides = {}
@@ -664,7 +659,7 @@ class TestAccessTokenScoping:
                     "device_code": device_code,
                 }
             )
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, session)
 
             callback_response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",

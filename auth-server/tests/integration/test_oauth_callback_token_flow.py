@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from itsdangerous import URLSafeTimedSerializer
 
 from auth_server.core.config import settings
+from auth_server.core.cookies import TEMP_SESSION_COOKIE_NAME
 from auth_server.deps import (
     get_auth_provider,
     get_group_service,
@@ -106,8 +107,6 @@ class TestOAuth2CallbackStandardFlow:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
 
@@ -136,7 +135,7 @@ class TestOAuth2CallbackStandardFlow:
             temp_session = test_signer.dumps(session_data)
 
             # Make callback request
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, temp_session)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider_auth_code", "state": "test-state-123"},
@@ -212,8 +211,6 @@ class TestOAuth2CallbackStandardFlow:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
 
@@ -241,7 +238,7 @@ class TestOAuth2CallbackStandardFlow:
             }
             temp_session = test_signer.dumps(session_data)
 
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, temp_session)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "provider_auth_code", "state": "test-state-456"},
@@ -308,8 +305,6 @@ class TestOAuth2CallbackStandardFlow:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
             app.dependency_overrides = {}
@@ -333,7 +328,7 @@ class TestOAuth2CallbackStandardFlow:
             }
             temp_session = test_signer.dumps(session_data)
 
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, temp_session)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "entra_code", "state": "test-state-entra-invalid-sig"},
@@ -385,8 +380,6 @@ class TestOAuth2CallbackStandardFlow:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
             app.dependency_overrides = {}
@@ -408,7 +401,7 @@ class TestOAuth2CallbackStandardFlow:
                 "code_challenge_method": "S256",
                 "client_redirect_uri": "http://localhost:3000/redirect",
             }
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, test_signer.dumps(session_data))
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, test_signer.dumps(session_data))
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/google",
                 params={"code": "google_code", "state": "test-state-google-gate"},
@@ -475,8 +468,6 @@ class TestOAuth2CallbackStandardFlow:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
             app.dependency_overrides = {}
@@ -507,7 +498,7 @@ class TestOAuth2CallbackStandardFlow:
                     ttl_seconds=600,
                 )
                 session_data.update(flow_type="device", device_code=device_code)
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, test_signer.dumps(session_data))
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, test_signer.dumps(session_data))
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/google",
                 params={"code": "google_code", "state": "test-state-google-flow"},
@@ -549,7 +540,7 @@ class TestOAuth2CallbackStandardFlow:
         assert "jarvis_registry_session" not in response.cookies
         mock_identity_service.resolve_or_provision.assert_not_awaited()
         # The single-use temp OAuth session cookie must be cleared on this terminal failure.
-        assert settings.oauth2_temp_session_cookie_name in response.headers.get("set-cookie", "")
+        assert SimpleCookie(response.headers["set-cookie"])[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
 
     async def test_oauth_callback_google_fallback_enforces_email_verified(
         self, clear_device_storage, mock_identity_service
@@ -625,7 +616,7 @@ class TestOAuth2CallbackStandardFlow:
         assert not test_consent_store.server_consents
         cookies = SimpleCookie()
         cookies.load(response.headers["set-cookie"])
-        assert cookies[settings.oauth2_temp_session_cookie_name]["max-age"] == "0"
+        assert cookies[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
 
         if flow == "device":
             assert response.status_code == 400
@@ -773,8 +764,6 @@ class TestOAuth2CallbackStandardFlow:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
 
@@ -804,7 +793,7 @@ class TestOAuth2CallbackStandardFlow:
             }
             temp_session = test_signer.dumps(session_data)
 
-            test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, temp_session)
             response = test_client.get(
                 f"{API_PREFIX}/oauth2/callback/entra",
                 params={"code": "code", "state": "test-state"},
@@ -1241,8 +1230,6 @@ class TestOAuth2TokenEndpoint:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
             app.dependency_overrides = {
@@ -1267,7 +1254,7 @@ class TestOAuth2TokenEndpoint:
                         "client_redirect_uri": "http://localhost:3000/redirect",
                     }
                 )
-                test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+                test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, temp_session)
                 response = test_client.get(
                     f"{API_PREFIX}/oauth2/callback/entra",
                     params={"code": "provider_auth_code", "state": "test-state-sync"},
@@ -1338,8 +1325,6 @@ class TestOAuth2TokenEndpoint:
             mock_settings.auth_server_api_prefix = ""
             mock_settings.oauth_session_ttl_seconds = 600
             mock_settings.secret_key = "test-secret-key"
-            mock_settings.oauth2_temp_session_cookie_name = settings.oauth2_temp_session_cookie_name
-            mock_settings.oauth2_consent_nonce_cookie_name = settings.oauth2_consent_nonce_cookie_name
             mock_settings.device_code_expiry_seconds = 600
 
             test_signer = URLSafeTimedSerializer("test-secret-key")
@@ -1361,7 +1346,7 @@ class TestOAuth2TokenEndpoint:
                         "device_code": device_code,
                     }
                 )
-                test_client.cookies.set(settings.oauth2_temp_session_cookie_name, temp_session)
+                test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, temp_session)
                 response = test_client.get(
                     f"{API_PREFIX}/oauth2/callback/entra",
                     params={"code": "provider_auth_code", "state": "device-state-sync"},
