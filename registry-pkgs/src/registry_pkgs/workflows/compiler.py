@@ -392,6 +392,7 @@ def compile_workflow(
                     step_config=node.step_config,
                     directive_queue=directive_queue,
                     writer=writer,
+                    definition=definition,
                 )
             # agno 3 reads a step's error policy only from its HumanReview, and
             # every Step gets one (a default HumanReview defaults to on_error=skip).

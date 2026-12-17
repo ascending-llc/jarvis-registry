@@ -494,6 +494,7 @@ async def test_trigger_run_preflights_and_runs_requested_historical_version(monk
     launcher = _fake_launcher()
     oauth_service = MagicMock()
     collect_pending = AsyncMock(return_value=[])
+    monkeypatch.setattr(workflow_routes, "enforce_run_principal_access", AsyncMock())
     monkeypatch.setattr(workflow_routes, "collect_pending_oauth_authorizations", collect_pending)
 
     response = await workflow_routes.trigger_workflow_run(
@@ -559,6 +560,7 @@ async def test_trigger_run_returns_pending_authorizations_without_creating_run(m
         )
     ]
     collect_pending = AsyncMock(return_value=pending)
+    monkeypatch.setattr(workflow_routes, "enforce_run_principal_access", AsyncMock())
     monkeypatch.setattr(workflow_routes, "collect_pending_oauth_authorizations", collect_pending)
     launcher = _fake_launcher()
     oauth_service = MagicMock()
@@ -1229,6 +1231,7 @@ async def test_trigger_run_maps_only_tracker_shutdown_to_503(monkeypatch, launch
     mock_service.trigger_workflow_run = AsyncMock(return_value=run)
     mock_acl = MagicMock()
     mock_acl.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True))
+    monkeypatch.setattr(workflow_routes, "enforce_run_principal_access", AsyncMock())
     monkeypatch.setattr(workflow_routes, "collect_pending_oauth_authorizations", AsyncMock(return_value=[]))
 
     launcher = _fake_launcher()
@@ -1301,3 +1304,109 @@ async def test_toggle_workflow_maps_transient_transaction_error_to_409():
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["error"] == "concurrent_modification"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_status", "expected_substring"),
+    [
+        (
+            "You do not have VIEW permission on executor: 'secret-mcp'",
+            403,
+            "secret-mcp",
+        ),
+        (
+            "Executor not found or disabled: 'missing-mcp'",
+            403,
+            "missing-mcp",
+        ),
+    ],
+)
+async def test_trigger_run_executor_acl_denied_returns_403_before_oauth_preflight(
+    monkeypatch, error, expected_status, expected_substring
+):
+    """Executor ACL denial returns 403 (even when message contains 'not found'),
+    inserts no run, and never calls collect_pending_oauth_authorizations."""
+    from registry.schemas.workflow_api_schemas import WorkflowRunTriggerRequest
+    from registry.services import workflow_control_service as wcs
+    from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
+
+    workflow = _fake_workflow(version=1)
+    prepared = PreparedWorkflowRunDefinition(
+        workflow_id=workflow.id,
+        definition=workflow,
+        snapshot=workflow.model_dump(mode="json"),
+        version=1,
+    )
+    user_context = {"user_id": str(PydanticObjectId()), "username": "u", "groups": [], "scopes": []}
+    mock_service = MagicMock()
+    mock_service.get_workflow_by_id = AsyncMock(return_value=workflow)
+    mock_service.prepare_workflow_run_definition = AsyncMock(return_value=prepared)
+    mock_service.trigger_workflow_run = AsyncMock()
+    mock_acl = MagicMock()
+    mock_acl.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True))
+    collect_pending = AsyncMock(return_value=[])
+    monkeypatch.setattr(workflow_routes, "collect_pending_oauth_authorizations", collect_pending)
+    monkeypatch.setattr(
+        wcs,
+        "check_run_principal_access",
+        AsyncMock(side_effect=RunAccessDeniedError(error, reason=RunAccessDenialReason.EXECUTOR, key="k")),
+    )
+    launcher = _fake_launcher()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await workflow_routes.trigger_workflow_run(
+            workflow_id=str(workflow.id),
+            data=WorkflowRunTriggerRequest(),
+            user_context=user_context,
+            workflow_service=mock_service,
+            launcher=launcher,
+            acl_service=mock_acl,
+            oauth_service=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == expected_status
+    assert expected_substring in str(exc_info.value.detail)
+    collect_pending.assert_not_awaited()
+    mock_service.trigger_workflow_run.assert_not_awaited()
+    launcher.launch_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_trigger_run_executor_acl_outage_returns_503(monkeypatch):
+    from registry.schemas.workflow_api_schemas import WorkflowRunTriggerRequest
+    from registry.services import workflow_control_service as wcs
+
+    workflow = _fake_workflow(version=1)
+    prepared = PreparedWorkflowRunDefinition(
+        workflow_id=workflow.id,
+        definition=workflow,
+        snapshot=workflow.model_dump(mode="json"),
+        version=1,
+    )
+    user_context = {"user_id": str(PydanticObjectId()), "username": "u", "groups": [], "scopes": []}
+    mock_service = MagicMock()
+    mock_service.get_workflow_by_id = AsyncMock(return_value=workflow)
+    mock_service.prepare_workflow_run_definition = AsyncMock(return_value=prepared)
+    mock_service.trigger_workflow_run = AsyncMock()
+    mock_acl = MagicMock()
+    mock_acl.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True))
+    collect_pending = AsyncMock(return_value=[])
+    monkeypatch.setattr(workflow_routes, "collect_pending_oauth_authorizations", collect_pending)
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock(side_effect=RuntimeError("acl outage")))
+    launcher = _fake_launcher()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await workflow_routes.trigger_workflow_run(
+            workflow_id=str(workflow.id),
+            data=WorkflowRunTriggerRequest(),
+            user_context=user_context,
+            workflow_service=mock_service,
+            launcher=launcher,
+            acl_service=mock_acl,
+            oauth_service=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == 503
+    collect_pending.assert_not_awaited()
+    mock_service.trigger_workflow_run.assert_not_awaited()

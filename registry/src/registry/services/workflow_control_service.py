@@ -49,16 +49,59 @@ from registry_pkgs.models.enums import (
     WorkflowRunStatus,
 )
 from registry_pkgs.models.extended_group import ExtendedGroupSource
-from registry_pkgs.models.workflow import NodeRun, ResolvedDependency, WorkflowRun
+from registry_pkgs.models.workflow import NodeRun, ResolvedDependency, WorkflowDefinition, WorkflowRun
 from registry_pkgs.workflows.compiler import flatten_workflow_nodes
 from registry_pkgs.workflows.control import DirectiveQueue
 from registry_pkgs.workflows.helpers import extract_user_text
 from registry_pkgs.workflows.media_snapshot import MEDIA_SNAPSHOT_KEYS
+from registry_pkgs.workflows.run_access import RunAccessDeniedError, check_run_principal_access
 from registry_pkgs.workflows.run_lease import workflow_run_lease_repository
 
 logger = logging.getLogger(__name__)
 
 type AuthContextRefresher = Callable[[WorkflowRun, UserContextDict | None], Awaitable[UserContextDict | None]]
+
+
+_PERMISSION_CHECK_UNAVAILABLE_DETAIL = "Permission check temporarily unavailable. Please try again later."
+
+
+async def enforce_run_principal_access(
+    user_id: str | None,
+    definition: WorkflowDefinition,
+) -> None:
+    """Enforce run-principal executor ACLs before creating a WorkflowRun.
+
+    Maps ``RunAccessDeniedError`` (a ``ValueError`` subclass) directly to HTTP 403
+    so outer ``except ValueError`` handlers cannot misclassify it as 400 or 404,
+    and maps lookup ``RuntimeError``s to HTTP 503 (fail-closed).
+    """
+    try:
+        await check_run_principal_access(user_id, definition)
+    except RunAccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=_PERMISSION_CHECK_UNAVAILABLE_DETAIL) from exc
+
+
+def _resolve_principal_id(
+    user_id: str | None,
+    auth_context: UserContextDict | None,
+) -> str | None:
+    """Resolve the single caller principal ID used for both ACL gating and child-run attribution."""
+    return user_id or (auth_context.get("user_id") if auth_context else None)
+
+
+def _triggering_fields_from_auth(
+    principal_id: str | None,
+    auth_context: UserContextDict | None,
+) -> dict[str, Any]:
+    """Extract child-run ``triggering_*`` principal/audit fields from the caller's auth context."""
+    return {
+        "triggering_user_id": principal_id,
+        "triggering_username": auth_context.get("username") if auth_context else None,
+        "triggering_scopes": effective_scopes_from_context(auth_context) if auth_context else [],
+        "triggering_client_id": auth_context.get("client_id") if auth_context else None,
+    }
 
 
 def _injected_output_from_node_run(node_run: NodeRun) -> dict[str, Any]:
@@ -415,7 +458,9 @@ class WorkflowControlService:
         # Build resolved_dependencies and collect outputs to inject.
         from registry_pkgs.workflows.runner import definition_from_snapshot
 
+        principal_id = _resolve_principal_id(user_id, auth_context)
         definition = definition_from_snapshot(parent_run.definition_snapshot)
+        await enforce_run_principal_access(principal_id, definition)
         all_nodes = flatten_workflow_nodes(definition.nodes)
 
         from_index = next((i for i, n in enumerate(all_nodes) if n.id == from_node_id), None)
@@ -465,6 +510,7 @@ class WorkflowControlService:
             definition_snapshot=parent_run.definition_snapshot,
             parent_run_id=parent_run.id,
             resolved_dependencies=resolved_deps,
+            **_triggering_fields_from_auth(principal_id, auth_context),
             **workflow_run_lease_repository.insert_fields(lease),
         )
         await child_run.insert()
@@ -531,7 +577,9 @@ class WorkflowControlService:
 
         from registry_pkgs.workflows.runner import definition_from_snapshot
 
+        principal_id = _resolve_principal_id(user_id, auth_context)
         definition = definition_from_snapshot(parent_run.definition_snapshot)
+        await enforce_run_principal_access(principal_id, definition)
         top_level_nodes = definition.nodes
 
         top_level_ids = [n.id for n in top_level_nodes]
@@ -617,6 +665,7 @@ class WorkflowControlService:
             definition_snapshot=parent_run.definition_snapshot,
             parent_run_id=parent_run.id,
             resolved_dependencies=resolved_deps,
+            **_triggering_fields_from_auth(principal_id, auth_context),
             **workflow_run_lease_repository.insert_fields(lease),
         )
         await child_run.insert()
@@ -669,14 +718,14 @@ class WorkflowControlService:
 
         source_run = await self._load_run(workflow_definition_id, run_id)
 
-        from registry_pkgs.models.workflow import WorkflowDefinition  # local import avoids circular deps
-
+        principal_id = _resolve_principal_id(user_id, auth_context)
         live_definition = await WorkflowDefinition.get(source_run.workflow_definition_id)
         if live_definition is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"WorkflowDefinition {workflow_definition_id!r} not found; cannot replay",
             )
+        await enforce_run_principal_access(principal_id, live_definition)
 
         replay_id, lease = self._new_leased_run_id()
         replay_run = WorkflowRun(
@@ -687,6 +736,7 @@ class WorkflowControlService:
             trigger_source="replay",
             initial_input=source_run.initial_input,
             parent_run_id=source_run.id,
+            **_triggering_fields_from_auth(principal_id, auth_context),
             **workflow_run_lease_repository.insert_fields(lease),
         )
         await replay_run.insert()

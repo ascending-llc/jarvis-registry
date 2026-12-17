@@ -789,10 +789,13 @@ When one or more OAuth MCP servers require re-authorization, no workflow run is 
 
 **Error**:
 - `400` Invalid workflow ID, invalid request body, or **workflow is disabled** (must enable workflow first using toggle endpoint)
+- `403` Caller lacks VIEW permission on the workflow or on any referenced MCP server, A2A agent, or enabled A2A pool member (`detail` names the denied executor key); no `WorkflowRun` is created and OAuth preflight does not run
 - `404` Workflow not found
 - `500` Internal server error
+- `503` Permission check temporarily unavailable (ACL lookup outage; fail-closed)
 
 **Important Notes**:
+- **Run-time executor ACL rule**: Every run requires VIEW permission on every MCP server and A2A agent referenced in the definition being executed (including every enabled member of any `a2aPool`). This is checked synchronously before creating the run (and before OAuth preflight) and again whenever the run starts or resumes; a denial on resume fails the run (`FAILED`) without executing further steps
 - The endpoint performs OAuth preflight before creating a run and always returns `200 OK`
 - OAuth preflight evaluates the exact workflow version requested by `version` (or the latest version when omitted)
 - If `requiresReauth` is `true`, no `WorkflowRun` exists; complete every pending authorization and retry the request
@@ -1217,9 +1220,10 @@ pod handles it (CAS-protected so only one wins). Frontend should poll
 
 **Error**:
 - `400` Invalid IDs, non-terminal source run, or nested node targeted
-- `403` Caller lacks VIEW permission on the workflow
+- `403` Caller lacks VIEW permission on the workflow or on any referenced MCP server, A2A agent, or enabled A2A pool member in the parent definition snapshot (`detail` names the denied executor key); no child run is created
 - `404` Workflow, run, or node ID not found
 - `500` Internal server error
+- `503` Permission check temporarily unavailable (ACL lookup outage; fail-closed)
 
 ---
 
@@ -1261,8 +1265,9 @@ pod handles it (CAS-protected so only one wins). Frontend should poll
 
 **Error**:
 - `400` Invalid workflow ID or run ID
-- `403` Caller lacks VIEW permission on the workflow
+- `403` Caller lacks VIEW permission on the workflow or on any referenced MCP server, A2A agent, or enabled A2A pool member in the live definition (`detail` names the denied executor key); no child run is created
 - `404` Workflow or source run not found
+- `503` Permission check temporarily unavailable (ACL lookup outage; fail-closed)
 - `500` Internal server error
 
 ---
@@ -1287,6 +1292,12 @@ treat them as interchangeable.
 - `cancel` additionally calls `agno.run.cancel.acancel_run(run_id)` via the
   `MongoBackedCancellationManager`, so any agno-internal code path that checks
   `raise_if_cancelled` also stops.
+- `resume` re-checks the run-time executor ACL rule for the run's principal
+  (`triggering_user_id`) before the paused run continues. The `/resume` request
+  itself still returns 200. If the principal lost VIEW on a referenced MCP server,
+  A2A agent, or enabled A2A pool member during the pause, or was deleted, or the
+  ACL lookup is unavailable, the run transitions to `FAILED` (even on an
+  `onError: skip` step) and no further step executes.
 
 ### `/retry`
 
@@ -1298,6 +1309,7 @@ cached outputs vs. re-execute → `asyncio.create_task(runner.run(child_run_id))
 - The original run is unchanged.
 - The child run starts at `PENDING` and proceeds normally.
 - Background task runs on the pod that handled the HTTP request.
+- Enforces the run-time executor ACL rule synchronously against the parent `definition_snapshot` before inserting the child run: returns `403` (naming the denied executor key) when the caller lacks VIEW on any referenced MCP server, A2A agent, or enabled A2A pool member, or `503` when the ACL lookup is unavailable. Executor VIEW is re-checked again when the child run starts or resumes; a denial on resume fails the run.
 
 ### `/nodes/{node_id}/rerun`
 
@@ -1778,11 +1790,13 @@ MongoDB directly or building admin tooling.
 - **Authorization can drift during long HITL pauses**: resume does not reuse the
   original bearer token (which would have expired anyway). Instead it re-mints a
   short-lived service JWT from the captured trigger identity (`triggering_user_id`
-  / `triggering_username` / `triggering_scopes`). If the user's account state,
-  roles, or scopes change before they resolve the pause, downstream MCP/A2A calls
-  may be authorized differently than at trigger time. Runs with no captured
-  `triggering_user_id` (e.g. script-driven) get an empty token, so auth-required
-  steps return 401 (visible in `nodeRuns[].error`).
+  / `triggering_username` / `triggering_scopes`) refreshed from current user and
+  group state. Executor VIEW permissions (for every referenced MCP server, direct
+  A2A agent, and enabled A2A pool member) are re-checked on every resume before
+  any step executes: if access was revoked or the principal was deleted during
+  the pause, the run transitions to `FAILED` without running further steps. A run
+  with no `triggering_user_id` that references a non-built-in executor also fails
+  at resume instead of receiving an empty token and hitting downstream 401s.
 - **agno cancel edge case ([#7929](https://github.com/agno-agi/agno/issues/7929) OPEN)**:
   cancel signals may not propagate through certain `acontinue_run +
   external_execution` code paths inside agno. Our wait-loop wrapper's CANCEL

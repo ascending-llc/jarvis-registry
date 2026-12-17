@@ -293,6 +293,7 @@ async def test_send_retry_child_inherits_workflow_version(monkeypatch: pytest.Mo
         async def insert(self):
             return None
 
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(wcs, "WorkflowRun", _FakeRun)
 
     from registry_pkgs.models.workflow import WorkflowNode
@@ -321,6 +322,7 @@ async def test_send_retry_child_inherits_workflow_version(monkeypatch: pytest.Mo
 
     assert captured["workflow_version"] == 2
     assert captured["parent_run_id"] == parent_run.id
+    assert captured["triggering_user_id"] == "user-1"
     assert captured["definition_snapshot"] == parent_run.definition_snapshot
     # The child run is inserted already leased.
     assert captured["lease_token"] is not None
@@ -839,6 +841,7 @@ async def test_rerun_single_node_rejects_missing_upstream_snapshot(monkeypatch: 
 
     fake_node_run_model = MagicMock()
     fake_node_run_model.find.return_value.sort.return_value.to_list = AsyncMock(return_value=[upstream_nr])
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(wcs, "NodeRun", fake_node_run_model)
 
     service = WorkflowControlService(
@@ -932,6 +935,7 @@ async def test_rerun_single_node_uses_highest_attempt_output_on_retry(monkeypatc
         async def insert(self):
             return None
 
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(wcs, "WorkflowRun", _FakeChildRun)
 
     fake_node_run_model = MagicMock()
@@ -951,6 +955,7 @@ async def test_rerun_single_node_uses_highest_attempt_output_on_retry(monkeypatc
         auth_context={"user_id": "user-1"},
         user_id="user-1",
     )
+    assert captured_child["triggering_user_id"] == "user-1"
     captured_injected.update(launcher.launch_run.await_args.kwargs.get("injected_outputs") or {})
 
     assert child is not None
@@ -1036,6 +1041,7 @@ async def test_rerun_single_node_injects_nested_step_outputs_for_container_nodes
         async def insert(self):
             return None
 
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(wcs, "WorkflowRun", _FakeChildRun)
 
     fake_node_run_model = MagicMock()
@@ -1085,6 +1091,7 @@ async def test_replay_run_sets_parent_run_id(monkeypatch: pytest.MonkeyPatch):
         async def insert(self):
             return None
 
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(wcs, "WorkflowRun", _FakeRun)
     monkeypatch.setattr(
         "registry_pkgs.models.workflow.WorkflowDefinition.get",
@@ -1106,6 +1113,7 @@ async def test_replay_run_sets_parent_run_id(monkeypatch: pytest.MonkeyPatch):
     assert captured.get("parent_run_id") == source_run.id, (
         f"replay_run must forward parent_run_id so the lineage is traceable; got {captured.get('parent_run_id')!r}"
     )
+    assert captured.get("triggering_user_id") == "user-1"
     assert captured.get("trigger_source") == "replay"
     assert captured.get("initial_input") == {"user_text": "hi"}
     # The replay run is inserted already leased (same contract as trigger/retry/rerun).
@@ -1135,6 +1143,7 @@ async def test_replay_run_forwards_json_fallback_for_non_user_text_input(monkeyp
         async def insert(self):
             return None
 
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(wcs, "WorkflowRun", _FakeRun)
     monkeypatch.setattr(
         "registry_pkgs.models.workflow.WorkflowDefinition.get",
@@ -1237,3 +1246,98 @@ async def test_trigger_resume_does_not_mask_unrelated_runtime_error_as_shutdown(
 
     with pytest.raises(RuntimeError, match="group lookup failed"):
         await service._trigger_resume(run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        ("denied", 403),
+        ("outage", 503),
+    ],
+)
+async def test_retry_rerun_and_replay_gate_executor_acl_without_inserting_child_run(
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+    expected_status: int,
+):
+    """Retry, rerun_single_node, and replay_run must return 403/503 and insert no child run."""
+    from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
+
+    wf_id = PydanticObjectId()
+    run_id = PydanticObjectId()
+    snapshot = {
+        "name": "wf",
+        "version": 1,
+        "nodes": [
+            {
+                "id": "n1",
+                "name": "s1",
+                "node_type": "step",
+                "executor_key": "restricted-mcp",
+                "step_objective": "run",
+            }
+        ],
+    }
+    parent_run = SimpleNamespace(
+        id=run_id,
+        workflow_definition_id=wf_id,
+        workflow_version=1,
+        status=WorkflowRunStatus.FAILED,
+        initial_input={"user_text": "hi"},
+        definition_snapshot=snapshot,
+    )
+
+    inserted = []
+
+    class _RecordingRun:
+        def __init__(self, **kwargs):
+            self.id = PydanticObjectId()
+
+        async def insert(self):
+            inserted.append(self.id)
+
+    monkeypatch.setattr(wcs, "WorkflowRun", _RecordingRun)
+    monkeypatch.setattr(
+        wcs.WorkflowDefinition,
+        "get",
+        AsyncMock(return_value=SimpleNamespace(id=wf_id, version=1, nodes=[])),
+    )
+
+    side_effect: Exception
+    if error == "denied":
+        side_effect = RunAccessDeniedError(
+            "You do not have VIEW permission on executor: 'restricted-mcp'",
+            reason=RunAccessDenialReason.EXECUTOR,
+            key="restricted-mcp",
+        )
+    else:
+        side_effect = RuntimeError("acl outage")
+
+    monkeypatch.setattr(wcs, "check_run_principal_access", AsyncMock(side_effect=side_effect))
+
+    launcher = _FakeLauncher()
+    service = WorkflowControlService(directive_queue=DirectiveQueue(), launcher=launcher)
+    service._load_run = AsyncMock(return_value=parent_run)
+    user_id = str(PydanticObjectId())
+    auth_ctx = {"user_id": user_id}
+
+    with pytest.raises(HTTPException) as retry_exc:
+        await service.send_retry(str(wf_id), str(run_id), "n1", auth_context=auth_ctx, user_id=user_id)
+    assert retry_exc.value.status_code == expected_status
+
+    with pytest.raises(HTTPException) as rerun_exc:
+        await service.rerun_single_node(str(wf_id), str(run_id), "n1", auth_context=auth_ctx, user_id=user_id)
+    assert rerun_exc.value.status_code == expected_status
+
+    with pytest.raises(HTTPException) as replay_exc:
+        await service.replay_run(str(wf_id), str(run_id), auth_context=auth_ctx, user_id=user_id)
+    assert replay_exc.value.status_code == expected_status
+
+    if error == "denied":
+        assert "restricted-mcp" in str(retry_exc.value.detail)
+        assert "restricted-mcp" in str(rerun_exc.value.detail)
+        assert "restricted-mcp" in str(replay_exc.value.detail)
+
+    assert inserted == []
+    launcher.launch_run.assert_not_awaited()
