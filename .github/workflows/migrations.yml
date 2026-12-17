@@ -71,7 +71,7 @@ jobs:
 
     - name: Install the latest version of uv
       if: steps.immutability.outputs.files != ''
-      uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         enable-cache: true
 
