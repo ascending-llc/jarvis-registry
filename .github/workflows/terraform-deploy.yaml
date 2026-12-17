@@ -35,7 +35,9 @@ on:
         description: "Terraform version constraint to install."
         required: false
         type: string
-        default: "1.13.x"
+        # Exact while HashiCorp rotates its release credentials (HCSEC-2026-64).
+        # Return to a range once HashiCorp confirms the rotation is complete.
+        default: "1.13.5"
       aws_region:
         description: "AWS region for OIDC authentication and EKS kubeconfig."
         required: true
