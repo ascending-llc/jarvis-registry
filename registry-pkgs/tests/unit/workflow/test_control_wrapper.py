@@ -9,7 +9,7 @@ from beanie import PydanticObjectId
 from opentelemetry import baggage
 
 from registry_pkgs.models.enums import NodeRunStatus, WorkflowDirective, WorkflowRunStatus
-from registry_pkgs.models.workflow import StepConfig
+from registry_pkgs.models.workflow import StepConfig, WorkflowDefinition, WorkflowNode
 from registry_pkgs.telemetry.trace_propagation import (
     BAGGAGE_KEY_ATTEMPT,
     BAGGAGE_KEY_NODE_ID,
@@ -58,6 +58,15 @@ def _configure_fake_node_run() -> _FakeNodeRun:
     return node_run
 
 
+# A builtin-only definition: the RESUME access re-check is skipped, so tests that don't
+# exercise it need no principal or ACL stubs.
+_BUILTIN_DEFINITION = WorkflowDefinition.model_construct(
+    id=PydanticObjectId(),
+    name="builtin-wf",
+    nodes=[WorkflowNode(name="echo", executor_key="echo", step_objective="echo")],
+)
+
+
 def _fake_writer() -> SimpleNamespace:
     """A stand-in RunStateWriter: directive acks/writes succeed and are recorded for assertions."""
     return SimpleNamespace(
@@ -93,6 +102,7 @@ class TestControlWrapper:
             step_config=None,
             directive_queue=queue,
             writer=writer,
+            definition=_BUILTIN_DEFINITION,
         )
 
         monkeypatch.setattr(
@@ -144,6 +154,7 @@ class TestControlWrapper:
             step_config=None,
             directive_queue=queue,
             writer=writer,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(
             "registry_pkgs.workflows.control.wrapper._read_mongodb_directive",
@@ -185,6 +196,7 @@ class TestControlWrapper:
             step_config=None,
             directive_queue=queue,
             writer=writer,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(
             "registry_pkgs.workflows.control.wrapper._read_mongodb_directive",
@@ -220,6 +232,7 @@ class TestControlWrapper:
             step_config=None,
             directive_queue=queue,
             writer=writer,
+            definition=_BUILTIN_DEFINITION,
         )
 
         monkeypatch.setattr(
@@ -252,6 +265,7 @@ class TestControlWrapper:
             node_name="github",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
 
         monkeypatch.setattr(
@@ -301,6 +315,7 @@ class TestControlWrapper:
             node_name="github",
             step_config=step_config,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
 
         monkeypatch.setattr(
@@ -351,6 +366,7 @@ class TestControlWrapper:
             node_name="github",
             step_config=step_config,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module, "_record_attempt_start", AsyncMock())
@@ -385,6 +401,7 @@ class TestControlWrapper:
             node_name="optional",
             step_config=step_config,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module, "_record_attempt_start", AsyncMock())
@@ -413,6 +430,7 @@ class TestControlWrapper:
             node_name="critical",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module, "_record_attempt_start", AsyncMock())
@@ -464,6 +482,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="failure",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         failure = Step(name="failure", executor=wrapped, max_retries=0)
         inner_after = Step(name="inner-after", executor=inner_after_executor, max_retries=0)
@@ -535,6 +554,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="optional",
             step_config=StepConfig(on_error="skip"),
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         optional = Step(name="optional", executor=wrapped, max_retries=0)
         if container_kind == "parallel":
@@ -590,6 +610,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="github",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
 
         result = await wrapped(SimpleNamespace(input="hello"), {})
@@ -653,6 +674,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="github",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
 
         result = await wrapped(SimpleNamespace(input="hello"), {})
@@ -693,6 +715,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="github",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
 
         monkeypatch.setattr(
@@ -724,6 +747,7 @@ class TestWithControlHaltsAgnoWorkflow:
             step_config=None,
             directive_queue=queue,
             writer=writer,
+            definition=_BUILTIN_DEFINITION,
         )
 
         monkeypatch.setattr("registry_pkgs.workflows.control.wrapper.PAUSE_POLL_INTERVAL", 0.0)
@@ -775,6 +799,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="github",
             step_config=step_config,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module, "_record_attempt_start", AsyncMock())
@@ -835,6 +860,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="github",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module, "_record_attempt_start", AsyncMock())
@@ -866,6 +892,7 @@ class TestWithControlHaltsAgnoWorkflow:
             node_name="github",
             step_config=None,
             directive_queue=queue,
+            definition=_BUILTIN_DEFINITION,
         )
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module, "_record_attempt_start", AsyncMock())
@@ -1007,7 +1034,6 @@ class TestResumePermissionRevalidation:
             status=WorkflowRunStatus.RUNNING,
             pending_directive=WorkflowDirective.PAUSE,
             triggering_user_id=user_id,
-            definition_snapshot=None,
         )
 
         writer = _fake_writer()
@@ -1047,11 +1073,13 @@ class TestResumePermissionRevalidation:
         assert acked == [WorkflowDirective.PAUSE]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("error_kind", ["denied", "outage"])
     async def test_resume_denial_halts_skip_tolerated_step_without_running_next_step(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        error_kind: str,
     ):
-        """Even on an on_error='skip' step, a resume permission denial must write terminal FAILED and return stop=True."""
+        """Even on an on_error='skip' step, a failed resume permission check must write terminal FAILED and stop."""
         from registry_pkgs.models.workflow import WorkflowDefinition, WorkflowNode
         from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
 
@@ -1072,7 +1100,6 @@ class TestResumePermissionRevalidation:
             status=WorkflowRunStatus.RUNNING,
             pending_directive=WorkflowDirective.PAUSE,
             triggering_user_id=user_id,
-            definition_snapshot=None,
         )
 
         writer = _fake_writer()
@@ -1088,12 +1115,16 @@ class TestResumePermissionRevalidation:
             definition=definition,
         )
 
-        denial = RunAccessDeniedError(
-            "You do not have VIEW permission on executor: 'restricted-mcp'",
-            reason=RunAccessDenialReason.EXECUTOR,
-            key="restricted-mcp",
+        side_effect: Exception = (
+            RunAccessDeniedError(
+                "You do not have VIEW permission on executor: 'restricted-mcp'",
+                reason=RunAccessDenialReason.EXECUTOR,
+                key="restricted-mcp",
+            )
+            if error_kind == "denied"
+            else RuntimeError("Failed to look up MCP server executors: 'restricted-mcp'")
         )
-        monkeypatch.setattr(wrapper_module, "check_run_principal_access", AsyncMock(side_effect=denial))
+        monkeypatch.setattr(wrapper_module, "check_run_principal_access", AsyncMock(side_effect=side_effect))
         monkeypatch.setattr(wrapper_module, "_read_mongodb_directive", AsyncMock(return_value=None))
         monkeypatch.setattr(wrapper_module.WorkflowRun, "get", AsyncMock(return_value=fake_run))
 
@@ -1107,6 +1138,38 @@ class TestResumePermissionRevalidation:
         written_fields = writer.write.await_args.args[0]
         assert written_fields["status"] == WorkflowRunStatus.FAILED
         assert "restricted-mcp" in written_fields["error_summary"]
+
+    @pytest.mark.asyncio
+    async def test_unrelated_directive_runtime_error_on_skip_step_is_not_turned_into_run_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Only resume-access failures fail the run; other directive errors keep agno's skip semantics."""
+        run_id = str(PydanticObjectId())
+        queue = DirectiveQueue()
+        queue.register(run_id)
+        queue.put(run_id, WorkflowDirective.PAUSE)
+
+        writer = _fake_writer()
+        executor = AsyncMock(return_value=StepOutput(content="should not run", success=True))
+        wrapped = with_control(
+            executor,
+            run_id=run_id,
+            node_id="node-1",
+            node_name="fetch",
+            step_config=StepConfig(on_error="skip"),
+            directive_queue=queue,
+            writer=writer,
+            definition=_BUILTIN_DEFINITION,
+        )
+        # A missing run document while entering the pause raises a plain RuntimeError.
+        monkeypatch.setattr(wrapper_module.WorkflowRun, "get", AsyncMock(return_value=None))
+
+        with pytest.raises(RuntimeError, match="not found while entering pause"):
+            await wrapped(SimpleNamespace(input="hello"), {})
+
+        executor.assert_not_awaited()
+        writer.write.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_resume_skips_principal_check_for_builtin_only_workflow(
@@ -1131,7 +1194,6 @@ class TestResumePermissionRevalidation:
             status=WorkflowRunStatus.RUNNING,
             pending_directive=WorkflowDirective.PAUSE,
             triggering_user_id=None,
-            definition_snapshot=None,
         )
 
         writer = _fake_writer()

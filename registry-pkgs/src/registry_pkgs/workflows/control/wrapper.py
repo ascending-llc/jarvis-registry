@@ -79,6 +79,14 @@ class WorkflowCancelledError(Exception):
     """Raised when a workflow run is cancelled by a user directive or timeout."""
 
 
+class ResumeAccessCheckUnavailableError(RuntimeError):
+    """Raised when the run-principal ACL re-check before a RESUME cannot complete (lookup outage).
+
+    A dedicated type so ``with_control`` can fail the run on this outage without also
+    catching unrelated ``RuntimeError``s raised while handling directives.
+    """
+
+
 def with_control(
     executor: StepExecutor,
     *,
@@ -88,7 +96,7 @@ def with_control(
     step_config: StepConfig | None,
     directive_queue: DirectiveQueue,
     writer: RunStateWriter | None = None,
-    definition: WorkflowDefinition | None = None,
+    definition: WorkflowDefinition,
 ) -> StepExecutor:
     """Wrap *executor* with directive checking and retry-backoff logic.
 
@@ -103,6 +111,8 @@ def with_control(
         writer:          Shared run-write path; directive acknowledgements go through
                          its compare-and-set so they never clobber other fields. The
                          compiler hands one in; a default keeps standalone callers working.
+        definition:      The definition the run executes; its executors are re-checked
+                         against the run principal's ACLs before a paused run resumes.
 
     Returns:
         A new async callable with the same signature as *executor*.
@@ -128,7 +138,7 @@ def with_control(
                     writer=run_writer,
                     definition=definition,
                 )
-            except (RunAccessDeniedError, RuntimeError) as exc:
+            except (RunAccessDeniedError, ResumeAccessCheckUnavailableError) as exc:
                 if is_skip_tolerated_failure(False, step_config):
                     # agno swallows step exceptions when skip_on_failure=True and would
                     # advance to subsequent steps. Persist terminal FAILED first
@@ -227,7 +237,7 @@ async def _check_and_handle_directive(
     node_name: str,
     directive_queue: DirectiveQueue,
     writer: RunStateWriter,
-    definition: WorkflowDefinition | None = None,
+    definition: WorkflowDefinition,
 ) -> str | None:
     """Inspect the directive queue and block if paused.
 
@@ -285,22 +295,20 @@ async def _read_mongodb_directive(run_id: str) -> WorkflowDirective | None:
 
 async def _revalidate_run_access_before_resume(
     run: WorkflowRun,
-    definition: WorkflowDefinition | None,
+    definition: WorkflowDefinition,
 ) -> None:
-    """Re-verify the run principal's executor ACLs before releasing a directive pause."""
-    effective_def = definition
-    if effective_def is None:
-        snapshot = getattr(run, "definition_snapshot", None)
-        if snapshot:
-            from registry_pkgs.workflows.runner import definition_from_snapshot
+    """Re-verify the run principal's executor ACLs before releasing a directive pause.
 
-            effective_def = definition_from_snapshot(snapshot)
-    if effective_def is None:
+    Raises:
+        RunAccessDeniedError: The principal may no longer run this definition.
+        ResumeAccessCheckUnavailableError: An ACL or document lookup failed.
+    """
+    if collect_run_executor_refs(definition).is_empty:
         return
-    refs = collect_run_executor_refs(effective_def)
-    if refs.is_empty:
-        return
-    await check_run_principal_access(getattr(run, "triggering_user_id", None), effective_def)
+    try:
+        await check_run_principal_access(run.triggering_user_id, definition)
+    except RuntimeError as exc:
+        raise ResumeAccessCheckUnavailableError(f"Resume permission check unavailable: {exc}") from exc
 
 
 async def _wait_while_paused(
@@ -309,7 +317,7 @@ async def _wait_while_paused(
     node_name: str,
     directive_queue: DirectiveQueue,
     writer: RunStateWriter,
-    definition: WorkflowDefinition | None = None,
+    definition: WorkflowDefinition,
 ) -> str | None:
     """Block in a polling loop until RESUME or CANCEL, or until timeout.
 
