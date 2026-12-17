@@ -53,7 +53,7 @@ from registry.schemas.workflow_api_schemas import (
 from registry.schemas.workflow_schemas import NodeRunListResponse, NodeRunSummary, RunStatusResponse
 from registry.services.access_control_service import ACLService
 from registry.services.background_task_tracker import TrackerShutdownError
-from registry.services.workflow_control_service import WorkflowControlService
+from registry.services.workflow_control_service import WorkflowControlService, enforce_run_principal_access
 from registry.services.workflow_reauth_service import collect_pending_oauth_authorizations
 from registry.services.workflow_run_launcher import WorkflowRunLauncher
 from registry.services.workflow_service import WorkflowService
@@ -579,6 +579,8 @@ async def trigger_workflow_run(
         workflow, _ = await _authorize_workflow(acl_service, workflow_service, user_id, workflow_id, "VIEW")
 
         prepared_definition = await workflow_service.prepare_workflow_run_definition(workflow, data.version)
+
+        await enforce_run_principal_access(user_id, prepared_definition.definition)
 
         pending_authorizations = await collect_pending_oauth_authorizations(
             prepared_definition.definition,
