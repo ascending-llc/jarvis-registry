@@ -540,7 +540,7 @@ class TestOAuth2CallbackStandardFlow:
         assert "jarvis_registry_session" not in response.cookies
         mock_identity_service.resolve_or_provision.assert_not_awaited()
         # The single-use temp OAuth session cookie must be cleared on this terminal failure.
-        assert TEMP_SESSION_COOKIE_NAME in response.headers.get("set-cookie", "")
+        assert SimpleCookie(response.headers["set-cookie"])[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
 
     async def test_oauth_callback_google_fallback_enforces_email_verified(
         self, clear_device_storage, mock_identity_service

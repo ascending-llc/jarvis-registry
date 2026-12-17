@@ -1988,7 +1988,7 @@ class TestCallbackIdentityResolution:
         service.resolve_or_provision.assert_awaited_once()
         assert not authorization_codes_storage
         assert not test_pending_consent_store.pending
-        assert TEMP_SESSION_COOKIE_NAME in response.headers["set-cookie"]
+        assert _cookies_from_response(response)[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
         if flow == "device":
             assert response.status_code == 400
             device = device_codes_storage[device_code]
