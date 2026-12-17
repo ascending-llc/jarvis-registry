@@ -103,3 +103,100 @@ async def test_entra_user_without_source_id_returns_empty():
     with patch.object(access_control.User, "get", AsyncMock(return_value=user)):
         result = await access_control.resolve_group_ids_for_user(user.id)
     assert result == []
+
+
+@pytest.mark.asyncio
+async def test_get_user_permissions_for_resources_empty_skips_query():
+    with patch.object(access_control.RegistryAclEntry, "find") as mock_find:
+        result = await access_control.get_user_permissions_for_resources(
+            PydanticObjectId(),
+            "mcpServer",
+            [],
+        )
+    assert result == {}
+    mock_find.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_user_permissions_for_resources_precedence_and_public():
+    """Highest permBits wins per resource across USER, GROUP, and PUBLIC entries."""
+    from registry_pkgs.models.enums import PermissionBits
+
+    user_id = PydanticObjectId()
+    group_id = PydanticObjectId()
+    rid_user_beats_public = PydanticObjectId()
+    rid_group_only = PydanticObjectId()
+    rid_public_only = PydanticObjectId()
+    rid_none = PydanticObjectId()
+
+    # Entries returned sorted by permBits descending (matching .sort([("permBits", -1)]))
+    entries = [
+        MagicMock(resourceId=rid_user_beats_public, permBits=PermissionBits.VIEW | PermissionBits.EDIT),
+        MagicMock(resourceId=rid_user_beats_public, permBits=PermissionBits.VIEW),
+        MagicMock(resourceId=rid_group_only, permBits=PermissionBits.VIEW),
+        MagicMock(resourceId=rid_public_only, permBits=PermissionBits.VIEW),
+    ]
+    sort_mock = MagicMock()
+    sort_mock.to_list = AsyncMock(return_value=entries)
+    find_mock = MagicMock()
+    find_mock.sort = MagicMock(return_value=sort_mock)
+
+    with (
+        patch.object(access_control, "resolve_group_ids_for_user", AsyncMock(return_value=[group_id])) as mock_groups,
+        patch.object(access_control.RegistryAclEntry, "find", MagicMock(return_value=find_mock)) as mock_find,
+    ):
+        result = await access_control.get_user_permissions_for_resources(
+            user_id,
+            "mcpServer",
+            [rid_user_beats_public, rid_group_only, rid_public_only, rid_none],
+        )
+
+    mock_groups.assert_awaited_once_with(user_id, session=None)
+    mock_find.assert_called_once()
+    find_mock.sort.assert_called_once_with([("permBits", -1)])
+    assert result[rid_user_beats_public] == access_control.ResourcePermissions(VIEW=True, EDIT=True)
+    assert result[rid_group_only] == access_control.ResourcePermissions(VIEW=True)
+    assert result[rid_public_only] == access_control.ResourcePermissions(VIEW=True)
+    assert result[rid_none] == access_control.ResourcePermissions()
+
+
+@pytest.mark.asyncio
+async def test_get_user_permissions_for_resources_reuses_explicit_group_ids():
+    """Passing group_ids avoids a redundant resolve_group_ids_for_user query."""
+    user_id = PydanticObjectId()
+    group_id = PydanticObjectId()
+    rid = PydanticObjectId()
+
+    sort_mock = MagicMock()
+    sort_mock.to_list = AsyncMock(return_value=[])
+    find_mock = MagicMock()
+    find_mock.sort = MagicMock(return_value=sort_mock)
+
+    with (
+        patch.object(access_control, "resolve_group_ids_for_user", AsyncMock()) as mock_groups,
+        patch.object(access_control.RegistryAclEntry, "find", MagicMock(return_value=find_mock)) as mock_find,
+    ):
+        result = await access_control.get_user_permissions_for_resources(
+            user_id,
+            "mcpServer",
+            [rid],
+            group_ids=[group_id],
+        )
+
+    mock_groups.assert_not_called()
+    query_filter = mock_find.call_args.args[0]
+    assert {"principalType": "group", "principalId": {"$in": [group_id]}} in query_filter["$or"]
+    assert result[rid] == access_control.ResourcePermissions()
+
+
+@pytest.mark.asyncio
+async def test_get_user_permissions_for_resources_raises_runtime_error_on_failure():
+    with (
+        patch.object(access_control, "resolve_group_ids_for_user", AsyncMock(side_effect=OSError("db down"))),
+        pytest.raises(RuntimeError, match="Failed to batch-fetch permissions"),
+    ):
+        await access_control.get_user_permissions_for_resources(
+            PydanticObjectId(),
+            "mcpServer",
+            [PydanticObjectId()],
+        )

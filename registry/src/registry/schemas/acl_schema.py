@@ -8,20 +8,12 @@ All schemas use camelCase for API input/output and for MongoDB storage.
 """
 
 from beanie import PydanticObjectId
-from pydantic import BaseModel, Field
+from pydantic import Field
 
+from registry_pkgs.access_control import ResourcePermissions as ResourcePermissions
 from registry_pkgs.models import PrincipalType
 
 from .case_conversion import APIBaseModel
-
-
-class ResourcePermissions(BaseModel):
-    """Permission flags for a resource (used internally)"""
-
-    VIEW: bool = False
-    EDIT: bool = False
-    DELETE: bool = False
-    SHARE: bool = False
 
 
 class PermissionPrincipalIn(APIBaseModel):

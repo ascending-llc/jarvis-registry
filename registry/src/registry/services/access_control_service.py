@@ -10,7 +10,13 @@ from fastapi import HTTPException
 from fastapi import status as http_status
 from pymongo.asynchronous.client_session import AsyncClientSession
 
-from registry_pkgs.access_control import build_acl_principal_or_clause, resolve_group_ids_for_user
+from registry_pkgs.access_control import (
+    build_acl_principal_or_clause,
+    resolve_group_ids_for_user,
+)
+from registry_pkgs.access_control import (
+    get_user_permissions_for_resources as _get_user_permissions_for_resources,
+)
 from registry_pkgs.directory import GroupService
 from registry_pkgs.models import (
     ExtendedGroup,
@@ -506,59 +512,14 @@ class ACLService:
     ) -> dict[PydanticObjectId, ResourcePermissions]:
         """Batch variant of ``get_user_permissions_for_resource``.
 
-        Single ``$in`` MongoDB query covers every requested ``resource_id``,
-        eliminating N+1 round-trips when callers (e.g. list endpoints) need
-        per-resource permissions for many resources at once.
-
-        Resources with no matching ACL entry are returned with an empty
-        ``ResourcePermissions`` so callers can index without ``KeyError`` checks.
-
-        Raises:
-            RuntimeError: If the underlying ACL lookup fails (e.g. DB outage).
-                Callers must not treat this as "no permissions for all resources"
-                — doing so would silently deny access instead of surfacing the
-                failure.
+        Delegates to ``registry_pkgs.access_control.get_user_permissions_for_resources``.
         """
-        result: dict[PydanticObjectId, ResourcePermissions] = {rid: ResourcePermissions() for rid in resource_ids}
-        if not resource_ids:
-            return result
-        try:
-            group_ids = await self._resolve_group_ids_for_user(user_id, session=session)
-            or_clause = self._build_acl_principal_or_clause(user_id, group_ids)
-
-            acl_entries = (
-                await RegistryAclEntry.find(
-                    {
-                        "resourceType": resource_type,
-                        "resourceId": {"$in": resource_ids},
-                        "$or": or_clause,
-                    },
-                    session=session,
-                )
-                .sort([("permBits", -1)])
-                .to_list()
-            )
-        except Exception as e:
-            logger.exception(
-                "Error batch-fetching permissions for user %s on %s",
-                user_id,
-                resource_type,
-            )
-            raise RuntimeError(f"Failed to batch-fetch permissions for {resource_type}") from e
-
-        # Entries are sorted by permBits desc → the first one we see per
-        # resource is the winner (matches single-resource precedence).
-        for entry in acl_entries:
-            rid = entry.resourceId
-            if rid in result and not any((result[rid].VIEW, result[rid].EDIT, result[rid].DELETE, result[rid].SHARE)):
-                bits = int(entry.permBits)
-                result[rid] = ResourcePermissions(
-                    VIEW=bool(bits & PermissionBits.VIEW),
-                    EDIT=bool(bits & PermissionBits.EDIT),
-                    DELETE=bool(bits & PermissionBits.DELETE),
-                    SHARE=bool(bits & PermissionBits.SHARE),
-                )
-        return result
+        return await _get_user_permissions_for_resources(
+            user_id,
+            resource_type,
+            resource_ids,
+            session=session,
+        )
 
     async def check_user_permission(
         self,

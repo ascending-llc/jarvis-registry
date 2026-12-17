@@ -737,9 +737,10 @@ class TestACLService:
             )
 
     @pytest.mark.asyncio
-    @patch("registry.services.access_control_service.RegistryAclEntry")
-    async def test_get_user_permissions_for_resources_batches_single_query(self, mock_acl_entry):
-        """Batch resolution uses a single $in query and resolves per-resource permissions."""
+    @patch("registry_pkgs.access_control.resolve_group_ids_for_user", new_callable=AsyncMock, return_value=[])
+    @patch("registry_pkgs.access_control.RegistryAclEntry")
+    async def test_get_user_permissions_for_resources_batches_single_query(self, mock_acl_entry, _mock_resolve_groups):
+        """Batch resolution delegates to registry_pkgs, uses a single $in query, and resolves per-resource permissions."""
         service = ACLService(
             user_service=Mock(),
             group_service=Mock(),
@@ -755,7 +756,6 @@ class TestACLService:
         mock_sort_result.to_list = AsyncMock(return_value=[entry_a, entry_b])
         mock_find_result.sort = MagicMock(return_value=mock_sort_result)
         mock_acl_entry.find = MagicMock(return_value=mock_find_result)
-        service._resolve_group_ids_for_user = AsyncMock(return_value=[])
 
         result = await service.get_user_permissions_for_resources(
             user_id=PydanticObjectId(),
@@ -774,7 +774,7 @@ class TestACLService:
         assert result[rid_missing] == ResourcePermissions()
 
     @pytest.mark.asyncio
-    @patch("registry.services.access_control_service.RegistryAclEntry")
+    @patch("registry_pkgs.access_control.RegistryAclEntry")
     async def test_batch_permissions_group_grant_populates_result(self, mock_acl_entry):
         service = ACLService(
             user_service=Mock(),
@@ -791,13 +791,13 @@ class TestACLService:
             permBits=PermissionBits.VIEW,
         )
         self._mock_sorted_acl_query(mock_acl_entry, [entry])
-        service._resolve_group_ids_for_user = AsyncMock(return_value=[group_id])
 
-        result = await service.get_user_permissions_for_resources(
-            user_id=PydanticObjectId(),
-            resource_type=ResourceType.MCPSERVER.value,
-            resource_ids=[resource_id_a, resource_id_b],
-        )
+        with patch("registry_pkgs.access_control.resolve_group_ids_for_user", AsyncMock(return_value=[group_id])):
+            result = await service.get_user_permissions_for_resources(
+                user_id=PydanticObjectId(),
+                resource_type=ResourceType.MCPSERVER.value,
+                resource_ids=[resource_id_a, resource_id_b],
+            )
 
         assert result[resource_id_a].VIEW is True
         assert result[resource_id_b] == ResourcePermissions()
@@ -823,16 +823,20 @@ class TestACLService:
 
     @pytest.mark.asyncio
     async def test_get_user_permissions_for_resources_group_resolution_failure_denies_access(self):
-        """_resolve_group_ids_for_user raising causes fail-closed by surfacing ACL unavailability."""
+        """resolve_group_ids_for_user raising causes fail-closed by surfacing ACL unavailability."""
         service = ACLService(
             user_service=Mock(),
             group_service=Mock(),
             role_cache={},
         )
-        service._resolve_group_ids_for_user = AsyncMock(side_effect=Exception("db error"))
         rid = PydanticObjectId()
 
-        with pytest.raises(RuntimeError):
+        with (
+            patch(
+                "registry_pkgs.access_control.resolve_group_ids_for_user", AsyncMock(side_effect=Exception("db error"))
+            ),
+            pytest.raises(RuntimeError),
+        ):
             await service.get_user_permissions_for_resources(
                 user_id=PydanticObjectId(),
                 resource_type=ResourceType.MCPSERVER.value,
@@ -998,7 +1002,7 @@ class TestACLService:
         group_service.search_groups.assert_awaited_once_with("al", limit=30)
 
     @pytest.mark.asyncio
-    @patch("registry.services.access_control_service.RegistryAclEntry")
+    @patch("registry_pkgs.access_control.RegistryAclEntry")
     async def test_get_user_permissions_for_resources_empty_input_skips_query(self, mock_acl_entry):
         """Empty resource_ids short-circuits without touching the database."""
         service = ACLService(
@@ -1018,8 +1022,11 @@ class TestACLService:
         mock_acl_entry.find.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("registry.services.access_control_service.RegistryAclEntry")
-    async def test_get_user_permissions_for_resources_exception_raises_runtime_error(self, mock_acl_entry):
+    @patch("registry_pkgs.access_control.resolve_group_ids_for_user", new_callable=AsyncMock, return_value=[])
+    @patch("registry_pkgs.access_control.RegistryAclEntry")
+    async def test_get_user_permissions_for_resources_exception_raises_runtime_error(
+        self, mock_acl_entry, _mock_resolve_groups
+    ):
         """A DB failure must raise, not silently resolve to empty permissions."""
         service = ACLService(
             user_service=Mock(),
@@ -1027,7 +1034,6 @@ class TestACLService:
             role_cache={},
         )
         mock_acl_entry.find = MagicMock(side_effect=Exception("db error"))
-        service._resolve_group_ids_for_user = AsyncMock(return_value=[])
 
         with pytest.raises(RuntimeError):
             await service.get_user_permissions_for_resources(
