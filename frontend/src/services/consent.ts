@@ -19,10 +19,6 @@ export interface ConsentContext {
   scopes?: ConsentScope[];
 }
 
-export interface ResolveDeviceCodeResponse {
-  nonce: string;
-}
-
 export interface DownstreamErrorConsentContext {
   redirect_uri: string;
   error: string;
@@ -31,7 +27,6 @@ export interface DownstreamErrorConsentContext {
 }
 
 const MOCK_ENABLED = import.meta.env.VITE_MOCK_CONSENT_API === 'true';
-const MOCK_DEVICE_NONCE = 'mock-device-nonce';
 
 // MCP clients recognized for browser deep-link-back.
 export const DEEP_LINK_BRANDS = ['cursor', 'vscode'];
@@ -63,16 +58,6 @@ const MOCK_AGENT_CONTEXT: ConsentContext = {
   agent_path: '/research',
   agent_name: 'Research Agent',
 };
-
-export async function resolveDeviceCode(userCode: string): Promise<ResolveDeviceCodeResponse> {
-  if (MOCK_ENABLED) {
-    if (userCode === 'INVALID') {
-      return Promise.reject({ detail: 'This code is invalid or has expired.' });
-    }
-    return { nonce: MOCK_DEVICE_NONCE };
-  }
-  return service.get(API.resolveDeviceCode(userCode)) as Promise<ResolveDeviceCodeResponse>;
-}
 
 export async function getDownstreamConsentContext(nonce: string): Promise<ConsentContext> {
   if (MOCK_ENABLED) return MOCK_DOWNSTREAM_CONTEXT;
