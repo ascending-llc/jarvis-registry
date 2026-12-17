@@ -56,6 +56,8 @@ _APPROVAL_RESPONSES = {
 
 def _pending_consent_flow(pending: dict[str, Any]) -> PendingConsentFlow | None:
     """Return the Registry consent page that owns a record from the shared pending-consent store."""
+    # auth-server writes device records (flow_type "device", with a device_code) for the CLI consent page, and
+    # older Registry pods tagged their own per-server device records "downstream". Neither is a Registry page.
     if not pending.get("client_id") or pending.get("flow_type") == "device" or "device_code" in pending:
         return None
     if PENDING_CONSENT_FLOW_FIELD not in pending:
@@ -71,8 +73,8 @@ def _untagged_pending_consent_flow(pending: dict[str, Any]) -> PendingConsentFlo
 
     Remove once every untagged record has expired: one device-code TTL after the rollout that added the tag.
     """
-    if "flow_type" in pending or "device_code" in pending:
-        # auth-server writes flow_type "device" records for the CLI consent page; never match a Registry page.
+    if "flow_type" in pending:
+        # flow_type belongs to another page's record type; device records were already rejected above.
         return None
     if not _CODE_FLOW_FIELDS.isdisjoint(pending):
         if _CODE_FLOW_FIELDS.issubset(pending) and "server_path" in pending and "agent_path" not in pending:

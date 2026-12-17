@@ -7,9 +7,10 @@ from fastapi.testclient import TestClient
 
 from registry.api.v1.mcp.consent_routes import router
 from registry.auth.dependencies import get_current_user
-from registry.constants import DownstreamOAuthConstants
+from registry.constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
 from registry.core.config import settings
 from registry.deps import (
+    get_a2a_agent_service,
     get_authorization_resolver,
     get_consent_store,
     get_mcp_service,
@@ -126,6 +127,76 @@ def test_downstream_consent_context_includes_redirect_uri(pending_consent_store:
             "description": "Act on your behalf to connect to and call tools on your registered MCP servers.",
         }
     ]
+
+
+_LEGACY_TAGGED_DEVICE_RECORD = {
+    # A per-server device consent written by a pre-AS-2090 pod: tagged as a downstream record.
+    PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.DOWNSTREAM.value,
+    "flow_type": "device",
+    "user_id": USER_ID,
+    "client_id": "ext-client",
+    "server_path": "github",
+    "device_code": "legacy-device-code",
+}
+_AUTH_SERVER_CLI_DEVICE_RECORD = {
+    # auth-server's CLI device consent, untagged and shaped like its own consent page's record.
+    "flow_type": "device",
+    "user_id": USER_ID,
+    "client_id": "jarvis-registry-cli",
+    "device_code": "cli-device-code",
+    "server_path": "github",
+}
+_TAGGED_DEVICE_CODE_RECORD = {
+    # A device_code alone, without flow_type, is still a device record.
+    PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.SERVER.value,
+    "user_id": USER_ID,
+    "client_id": "ext-client",
+    "server_path": "github",
+    "device_code": "dev-code",
+}
+
+
+@pytest.mark.parametrize(
+    "record",
+    [_LEGACY_TAGGED_DEVICE_RECORD, _AUTH_SERVER_CLI_DEVICE_RECORD, _TAGGED_DEVICE_CODE_RECORD],
+    ids=["legacy-tagged-downstream", "auth-server-cli", "device-code-only"],
+)
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/mcp/consent/downstream"),
+        ("POST", "/mcp/consent/downstream"),
+        ("POST", "/mcp/consent/downstream/deny"),
+        ("GET", "/mcp/consent/server"),
+        ("POST", "/mcp/consent/server"),
+        ("POST", "/mcp/consent/server/deny"),
+        ("GET", "/mcp/consent/agent"),
+        ("POST", "/mcp/consent/agent"),
+        ("POST", "/mcp/consent/agent/deny"),
+    ],
+)
+def test_consent_pages_reject_device_records_without_consuming(
+    method: str, path: str, record: dict, pending_consent_store: Mock
+) -> None:
+    pending_consent_store.pending["device-nonce"] = dict(record)
+    consent_store = Mock()
+    consent_store.grant_client_consent = AsyncMock()
+    client = _build_client(
+        pending_consent_store,
+        consent_store_mock=consent_store,
+        mcp_service_mock=Mock(),
+        server_service_mock=Mock(),
+    )
+    client.app.dependency_overrides[get_a2a_agent_service] = lambda: Mock()
+
+    if method == "GET":
+        response = client.get(path, params={"nonce": "device-nonce"})
+    else:
+        response = client.post(path, json={"nonce": "device-nonce"})
+
+    assert response.status_code == 404
+    assert pending_consent_store.pending.get("device-nonce") == record
+    consent_store.grant_client_consent.assert_not_awaited()
 
 
 def test_downstream_error_consent_context_and_approval_are_one_shot(pending_consent_store: Mock) -> None:
