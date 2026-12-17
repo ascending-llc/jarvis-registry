@@ -10,7 +10,7 @@ All schemas use camelCase for API input/output and for MongoDB storage.
 from beanie import PydanticObjectId
 from pydantic import Field
 
-from registry_pkgs.access_control import ResourcePermissions as ResourcePermissions
+from registry_pkgs.access_control import ResourcePermissions
 from registry_pkgs.models import PrincipalType
 
 from .case_conversion import APIBaseModel
@@ -83,3 +83,16 @@ class UpdateResourcePermissionsResponse(APIBaseModel):
 
     message: str = Field(..., description="Success message")
     results: dict = Field(..., description="Operation results")
+
+
+__all__ = [
+    "GetResourcePermissionsResponse",
+    "PermissionPrincipalIn",
+    "PermissionPrincipalOut",
+    "PrincipalDetailOut",
+    "RemovePrincipalIn",
+    "ResourcePermissions",
+    "RoleOut",
+    "UpdateResourcePermissionsRequest",
+    "UpdateResourcePermissionsResponse",
+]

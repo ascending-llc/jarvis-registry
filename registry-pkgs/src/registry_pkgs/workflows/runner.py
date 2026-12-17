@@ -536,6 +536,9 @@ class WorkflowRunner:
             await self._handle_run_output(run, result, writer)
         except (WorkflowCancelledError, RunCancelledException) as exc:
             await self._finalize_cancel(run, exc, writer)
+        except WorkflowConfigError as exc:
+            await self._finalize_failure(run, exc, writer, expected=True)
+            raise
         except Exception as exc:
             # agno may not call upsert_session on a hard failure; write the error
             # directly so the record is never left dangling as RUNNING.

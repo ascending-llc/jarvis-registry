@@ -1263,8 +1263,6 @@ async def test_run_and_continue_run_fail_when_executor_acl_revoked(
     resume: bool,
 ) -> None:
     """Revoking executor VIEW between trigger/start or during HITL pause marks run FAILED."""
-    import logging
-
     from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
 
     definition = _definition()

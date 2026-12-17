@@ -47,7 +47,7 @@ from opentelemetry import baggage
 from opentelemetry import context as context_api
 
 from registry_pkgs.models.enums import NodeRunStatus, WorkflowDirective, WorkflowRunStatus
-from registry_pkgs.models.workflow import NodeRun, StepConfig, WorkflowRun
+from registry_pkgs.models.workflow import NodeRun, StepConfig, WorkflowDefinition, WorkflowRun
 from registry_pkgs.telemetry.trace_propagation import (
     BAGGAGE_KEY_ATTEMPT,
     BAGGAGE_KEY_NODE_ID,
@@ -56,7 +56,12 @@ from registry_pkgs.telemetry.trace_propagation import (
 )
 from registry_pkgs.workflows.control.queue import DirectiveQueue
 from registry_pkgs.workflows.hitl import PendingDirectiveProjection
-from registry_pkgs.workflows.run_repository import RunStateWriter
+from registry_pkgs.workflows.run_access import (
+    RunAccessDeniedError,
+    check_run_principal_access,
+    collect_run_executor_refs,
+)
+from registry_pkgs.workflows.run_repository import NON_TERMINAL_RUN_STATUSES, RunStateWriter
 from registry_pkgs.workflows.types import is_skip_tolerated_failure
 
 logger = logging.getLogger(__name__)
@@ -83,6 +88,7 @@ def with_control(
     step_config: StepConfig | None,
     directive_queue: DirectiveQueue,
     writer: RunStateWriter | None = None,
+    definition: WorkflowDefinition | None = None,
 ) -> StepExecutor:
     """Wrap *executor* with directive checking and retry-backoff logic.
 
@@ -114,12 +120,39 @@ def with_control(
     async def wrapped(step_input: StepInput, session_state: dict | None = None) -> StepOutput:
         for attempt in range(max_attempts):
             # 1. Check for a pending directive before starting the attempt
-            cancel_reason = await _check_and_handle_directive(
-                run_id=run_id,
-                node_name=node_name,
-                directive_queue=directive_queue,
-                writer=run_writer,
-            )
+            try:
+                cancel_reason = await _check_and_handle_directive(
+                    run_id=run_id,
+                    node_name=node_name,
+                    directive_queue=directive_queue,
+                    writer=run_writer,
+                    definition=definition,
+                )
+            except (RunAccessDeniedError, RuntimeError) as exc:
+                if is_skip_tolerated_failure(False, step_config):
+                    # agno swallows step exceptions when skip_on_failure=True and would
+                    # advance to subsequent steps. Persist terminal FAILED first
+                    # (first-terminal-wins) and return stop=True to halt the run immediately.
+                    await run_writer.write(
+                        {
+                            "status": WorkflowRunStatus.FAILED,
+                            "error_summary": str(exc),
+                            "finished_at": datetime.now(UTC),
+                        },
+                        from_statuses=NON_TERMINAL_RUN_STATUSES,
+                    )
+                    if isinstance(exc, RunAccessDeniedError):
+                        logger.warning("[run=%s] ✗ resume denied for node %r: %s", run_id, node_name, exc)
+                    else:
+                        logger.error(
+                            "[run=%s] ✗ resume permission check failed for node %r: %s",
+                            run_id,
+                            node_name,
+                            exc,
+                            exc_info=True,
+                        )
+                    return StepOutput(content="", success=False, error=str(exc), stop=True)
+                raise
             if cancel_reason is not None:
                 raise WorkflowCancelledError(cancel_reason)
 
@@ -194,6 +227,7 @@ async def _check_and_handle_directive(
     node_name: str,
     directive_queue: DirectiveQueue,
     writer: RunStateWriter,
+    definition: WorkflowDefinition | None = None,
 ) -> str | None:
     """Inspect the directive queue and block if paused.
 
@@ -221,7 +255,11 @@ async def _check_and_handle_directive(
 
     if directive == WorkflowDirective.PAUSE:
         return await _wait_while_paused(
-            run_id=run_id, node_name=node_name, directive_queue=directive_queue, writer=writer
+            run_id=run_id,
+            node_name=node_name,
+            directive_queue=directive_queue,
+            writer=writer,
+            definition=definition,
         )
 
     return None
@@ -245,12 +283,33 @@ async def _read_mongodb_directive(run_id: str) -> WorkflowDirective | None:
     return run.pending_directive if run is not None else None
 
 
+async def _revalidate_run_access_before_resume(
+    run: WorkflowRun,
+    definition: WorkflowDefinition | None,
+) -> None:
+    """Re-verify the run principal's executor ACLs before releasing a directive pause."""
+    effective_def = definition
+    if effective_def is None:
+        snapshot = getattr(run, "definition_snapshot", None)
+        if snapshot:
+            from registry_pkgs.workflows.runner import definition_from_snapshot
+
+            effective_def = definition_from_snapshot(snapshot)
+    if effective_def is None:
+        return
+    refs = collect_run_executor_refs(effective_def)
+    if refs.is_empty:
+        return
+    await check_run_principal_access(getattr(run, "triggering_user_id", None), effective_def)
+
+
 async def _wait_while_paused(
     *,
     run_id: str,
     node_name: str,
     directive_queue: DirectiveQueue,
     writer: RunStateWriter,
+    definition: WorkflowDefinition | None = None,
 ) -> str | None:
     """Block in a polling loop until RESUME or CANCEL, or until timeout.
 
@@ -295,6 +354,7 @@ async def _wait_while_paused(
             next_directive = await _read_mongodb_directive(run_id)
 
         if next_directive == WorkflowDirective.RESUME:
+            await _revalidate_run_access_before_resume(run, definition)
             resumed = await writer.ack_directive(
                 WorkflowDirective.RESUME,
                 {"status": WorkflowRunStatus.RUNNING, "paused_at": None},
