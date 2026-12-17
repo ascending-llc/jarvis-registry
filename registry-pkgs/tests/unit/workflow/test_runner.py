@@ -293,6 +293,7 @@ class TestBuildRegistry:
             captured["mcp_headers_provider"] = mcp_headers_provider
             return {}
 
+        monkeypatch.setattr(runner, "check_run_principal_access", AsyncMock())
         monkeypatch.setattr(runner, "build_executor_registry", fake_build)
 
         r = _make_runner(
@@ -318,6 +319,7 @@ class TestBuildRegistry:
             captured_llms.append(await get_default_model())
             return AsyncMock()
 
+        monkeypatch.setattr(runner, "check_run_principal_access", AsyncMock())
         monkeypatch.setattr(executor_resolver, "resolve_default_workflow_model", resolve_default)
         monkeypatch.setattr(executor_resolver, "_resolve_executor", fake_resolve_executor)
         workflow_runner = _make_runner()
@@ -1214,3 +1216,104 @@ async def test_registry_configuration_error_persists_failed_before_execution(
     queue.unregister.assert_called_once_with(str(run_doc.id))
     if resume:
         assert run_doc.pending_requirements == pending
+
+
+@pytest.mark.asyncio
+async def test_build_registry_skips_principal_check_for_builtin_only_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A builtin-only workflow still runs when auth_context is None."""
+    from registry_pkgs.models.workflow import WorkflowNode
+
+    definition = WorkflowDefinition.model_construct(
+        id=PydanticObjectId(),
+        name="builtin-only",
+        nodes=[WorkflowNode(name="s1", executor_key="echo", step_objective="echo")],
+    )
+    check_mock = AsyncMock()
+    monkeypatch.setattr(runner, "check_run_principal_access", check_mock)
+    monkeypatch.setattr(runner, "build_executor_registry", AsyncMock(return_value={"s1": AsyncMock()}))
+
+    workflow_runner = _make_runner()
+    registry = await workflow_runner._build_registry(definition, None)
+
+    assert "s1" in registry
+    check_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_build_registry_denies_non_builtin_with_no_principal() -> None:
+    """A non-builtin workflow with auth_context=None must fail at _build_registry."""
+    from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
+
+    definition = _definition()
+    workflow_runner = _make_runner()
+
+    with pytest.raises(RunAccessDeniedError) as caught:
+        await workflow_runner._build_registry(definition, None)
+
+    assert caught.value.reason == RunAccessDenialReason.NO_PRINCIPAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_run_and_continue_run_fail_when_executor_acl_revoked(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    resume: bool,
+) -> None:
+    """Revoking executor VIEW between trigger/start or during HITL pause marks run FAILED."""
+    import logging
+
+    from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
+
+    definition = _definition()
+    pending = [{"step_id": "s1"}] if resume else []
+    run_doc = SimpleNamespace(
+        id=PydanticObjectId(),
+        status=WorkflowRunStatus.RUNNING if resume else WorkflowRunStatus.PENDING,
+        definition_snapshot=definition.model_dump(mode="json"),
+        pending_requirements=pending,
+        error_summary=None,
+        finished_at=None,
+    )
+    denial = RunAccessDeniedError(
+        "You do not have VIEW permission on executor: 'restricted-mcp'",
+        reason=RunAccessDenialReason.EXECUTOR,
+        key="restricted-mcp",
+    )
+    workflow_runner = _make_runner()
+    writer = _patch_writer(monkeypatch)
+    monkeypatch.setattr(runner.WorkflowRun, "get", AsyncMock(return_value=run_doc))
+    monkeypatch.setattr(runner, "hydrate_requirement", lambda value: value)
+    monkeypatch.setattr(runner, "check_run_principal_access", AsyncMock(side_effect=denial))
+    execute = AsyncMock()
+    compile_mock = Mock()
+    finalize_dangling = AsyncMock()
+    monkeypatch.setattr(workflow_runner, "_execute", execute)
+    monkeypatch.setattr(runner, "compile_workflow", compile_mock)
+    monkeypatch.setattr(workflow_runner, "_finalize_dangling_node_runs", finalize_dangling)
+
+    with caplog.at_level(logging.WARNING), pytest.raises(RunAccessDeniedError):
+        if resume:
+            await workflow_runner.continue_run(
+                existing_run_id=str(run_doc.id),
+                auth_context={"user_id": str(PydanticObjectId())},
+                run_writer=writer,
+            )
+        else:
+            await workflow_runner.run(
+                str(definition.id),
+                "hello",
+                existing_run_id=str(run_doc.id),
+                auth_context={"user_id": str(PydanticObjectId())},
+                run_writer=writer,
+            )
+
+    assert run_doc.status == WorkflowRunStatus.FAILED
+    assert "restricted-mcp" in (run_doc.error_summary or "")
+    execute.assert_not_awaited()
+    compile_mock.assert_not_called()
+    if resume:
+        finalize_dangling.assert_awaited_once()
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)

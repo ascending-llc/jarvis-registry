@@ -82,6 +82,7 @@ from registry_pkgs.workflows.persistence import (
     _flatten_step_results,
     _resolve_workflow_run_status,
 )
+from registry_pkgs.workflows.run_access import check_run_principal_access, collect_run_executor_refs
 from registry_pkgs.workflows.run_repository import (
     NON_TERMINAL_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
@@ -320,6 +321,11 @@ class WorkflowRunner:
         Both lists are then passed to ``build_executor_registry`` which queries
         MongoDB and constructs the corresponding executor closures.
         """
+        refs = collect_run_executor_refs(definition)
+        if not refs.is_empty:
+            user_id = auth_context.get("user_id") if auth_context else None
+            await check_run_principal_access(user_id, definition)
+
         all_nodes = flatten_workflow_nodes(definition.nodes)
         # Non-pool STEP nodes keyed by executor_key; pool nodes use a synthetic key.
         keyed_nodes = [n for n in all_nodes if n.executor_key and not n.a2a_pool]
@@ -449,6 +455,9 @@ class WorkflowRunner:
             await self._handle_run_output(run, result, writer)
         except (WorkflowCancelledError, RunCancelledException) as exc:
             await self._finalize_cancel(run, exc, writer)
+        except WorkflowConfigError as exc:
+            await self._finalize_failure(run, exc, writer, expected=True)
+            raise
         except Exception as exc:
             await self._finalize_failure(run, exc, writer)
             raise
@@ -638,14 +647,24 @@ class WorkflowRunner:
             logger.warning("[run=%s] reverse agno cancel failed: %s", run.id, inner)
         logger.info("[run=%s] ✗ workflow cancelled: %s", run.id, exc)
 
-    async def _finalize_failure(self, run: WorkflowRun, exc: BaseException, writer: RunStateWriter) -> None:
+    async def _finalize_failure(
+        self,
+        run: WorkflowRun,
+        exc: BaseException,
+        writer: RunStateWriter,
+        *,
+        expected: bool = False,
+    ) -> None:
         """Mark the run FAILED directly (so a half-finished run never stays RUNNING)."""
         await self._write_terminal_state(run, writer, WorkflowRunStatus.FAILED, str(exc))
         try:
             await self._finalize_dangling_node_runs(PydanticObjectId(run.id), str(exc))
         except Exception as inner:
             logger.warning("[run=%s] failed to clean up dangling NodeRuns: %s", run.id, inner)
-        logger.error("[run=%s] ✗ workflow failed: %s", run.id, exc, exc_info=True)
+        if expected:
+            logger.warning("[run=%s] ✗ workflow failed — configuration error: %s", run.id, exc)
+        else:
+            logger.error("[run=%s] ✗ workflow failed: %s", run.id, exc, exc_info=True)
 
     @staticmethod
     async def _finalize_dangling_node_runs(
