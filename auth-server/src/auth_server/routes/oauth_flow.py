@@ -497,6 +497,13 @@ async def register_a2a_client(
     )
 
 
+def _device_grant_not_allowed_response() -> JSONResponse:
+    return oauth_error_response(
+        "unauthorized_client",
+        "client is not registered for the device_code grant type",
+    )
+
+
 @router.post("/oauth2/device/code", response_model=DeviceCodeResponse, response_model_exclude_none=True)
 async def device_authorization(
     req: Request,
@@ -510,15 +517,14 @@ async def device_authorization(
         if client_error is not None:
             return client_error
 
-        if not is_grant_allowed_for_client_category(
-            client_id, DEVICE_CODE_GRANT_TYPE, settings.jwt_token_config
-        ) or DEVICE_CODE_GRANT_TYPE not in ((await _resolve_client_metadata(client_id, store)) or {}).get(
-            "grant_types", []
-        ):
-            return oauth_error_response(
-                "unauthorized_client",
-                "client is not registered for the device_code grant type",
-            )
+        # The category policy is checked first so a DCR client registered before its category lost the
+        # grant is rejected here, before the user is asked to approve anything.
+        if not is_grant_allowed_for_client_category(client_id, DEVICE_CODE_GRANT_TYPE, settings.jwt_token_config):
+            return _device_grant_not_allowed_response()
+
+        client_metadata = await _resolve_client_metadata(client_id, store) or {}
+        if DEVICE_CODE_GRANT_TYPE not in (client_metadata.get("grant_types") or []):
+            return _device_grant_not_allowed_response()
 
         device_code = secrets.token_urlsafe(32)
         user_code = generate_user_code()
