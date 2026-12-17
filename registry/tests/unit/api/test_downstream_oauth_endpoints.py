@@ -3,7 +3,6 @@
 """
 
 import json
-import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -75,56 +74,14 @@ def redis_mock() -> Mock:
 @pytest.fixture
 def store_mock() -> Mock:
     store = Mock(spec=DownstreamOAuthStoreProtocol)
-    device_codes: dict[str, dict] = {}
-    user_codes: dict[str, str] = {}
     refresh_tokens: dict[str, dict] = {}
-
-    def save_device_authorization(device_code: str, user_code: str, data: dict, ttl_seconds: int) -> None:
-        device_codes[device_code] = dict(data)
-        user_codes[user_code] = device_code
-
-    def update_device_code(device_code: str, data: dict) -> bool:
-        if device_code not in device_codes:
-            return False
-        device_codes[device_code] = dict(data)
-        return True
-
-    def consume_device_code_and_save_refresh_token(
-        device_code: str,
-        refresh_token: str,
-        refresh_data: dict,
-        *,
-        expected_client_id: str,
-        expected_user_id: str,
-        expected_server_path: str,
-    ) -> dict | None:
-        data = device_codes.get(device_code)
-        if (
-            data is None
-            or data.get("status") != "approved"
-            or data.get("client_id") != expected_client_id
-            or data.get("user_id") != expected_user_id
-            or data.get("server_path") != expected_server_path
-        ):
-            return None
-        device_codes.pop(device_code)
-        refresh_tokens[refresh_token] = dict(refresh_data)
-        return data
 
     # The direct-connect client registered (via DCR against auth-server) these redirect_uris.
     store.get_client.return_value = {"redirect_uris": list(REGISTERED_REDIRECT_URIS)}
     store.validate_client_credentials.return_value = True
     store.get_refresh_token.return_value = None
     store.rotate_refresh_token.return_value = None
-    store.device_codes = device_codes
-    store.user_codes = user_codes
     store.refresh_tokens = refresh_tokens
-    store.save_device_authorization.side_effect = save_device_authorization
-    store.get_device_code.side_effect = lambda device_code: device_codes.get(device_code)
-    store.update_device_code.side_effect = update_device_code
-    store.get_user_code.side_effect = lambda user_code: user_codes.get(user_code)
-    store.consume_device_code.side_effect = lambda device_code: device_codes.pop(device_code, None)
-    store.consume_device_code_and_save_refresh_token.side_effect = consume_device_code_and_save_refresh_token
     return store
 
 
@@ -237,25 +194,6 @@ def _downstream_consent(user_id: str = USER_A) -> dict[str, str]:
         "code_challenge": "abc",
         "code_challenge_method": "S256",
         "state": "state-1",
-    }
-
-
-def _device_state(
-    *,
-    status_value: str = "pending",
-    user_id: str = USER_A,
-    server_path: str = "github",
-    client_id: str = "claude",
-) -> dict:
-    return {
-        "user_id": user_id,
-        "server_path": server_path,
-        "client_id": client_id,
-        "scope": "mcp-proxy-ops",
-        "status": status_value,
-        "created_at": int(time.time()),
-        "expires_at": int(time.time()) + 900,
-        "nonce": "device-nonce",
     }
 
 
@@ -578,7 +516,7 @@ def test_regular_downstream_approval_rejects_error_payload_without_consuming(
             "downstream", {"consent_flow": "downstream", **_downstream_consent()}, id="tagged-authorization-code"
         ),
         pytest.param(
-            "downstream",
+            None,
             {"consent_flow": "downstream", "flow_type": "device", "server_path": "github", "device_code": "device-1"},
             id="tagged-device",
         ),
@@ -589,7 +527,7 @@ def test_regular_downstream_approval_rejects_error_payload_without_consuming(
         pytest.param(None, {"consent_flow": None, "server_path": "/github"}, id="null-tag"),
         pytest.param("downstream", _downstream_consent(), id="untagged-authorization-code"),
         pytest.param(
-            "downstream",
+            None,
             {"flow_type": "device", "server_path": "github", "device_code": "device-1"},
             id="untagged-device",
         ),
@@ -608,14 +546,11 @@ def test_pending_consent_is_visible_only_to_its_own_flow(
     client: TestClient,
     pending_consent_store: Mock,
     consent_store_mock: Mock,
-    store_mock: Mock,
     owner: str | None,
     record: dict[str, str],
 ) -> None:
     record = {"user_id": USER_A, "client_id": "claude", **record}
     pending_consent_store.pending["test-link"] = record
-    if record.get("flow_type") == "device":
-        store_mock.device_codes["device-1"] = _device_state()
     nonce = {"nonce": "test-link"}
     for flow in ("downstream", "server", "agent"):
         if flow == owner:
@@ -1336,352 +1271,21 @@ def test_refresh_unknown_client_and_token_returns_invalid_grant(client, store_mo
     store_mock.validate_client_credentials.assert_not_called()
 
 
-# ---- device authorization grant (AS-1727) ----
-
-
-def test_device_authorization_creates_device_and_pending_consent(
-    client,
-    store_mock,
-    pending_consent_store,
-):
-    store_mock.get_client.return_value = {
-        "redirect_uris": list(REGISTERED_REDIRECT_URIS),
-        "grant_types": ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE],
-    }
-
+def test_token_rejects_device_code_grant_as_unsupported(client: TestClient) -> None:
     response = client.post(
-        f"/mcp/downstream/oauth/device/{USER_A}/github",
-        data={"client_id": "claude"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["verification_uri"] == f"{settings.registry_client_url}/device"
-    assert body["verification_uri_complete"].endswith(f"?user_code={body['user_code']}")
-    assert body["expires_in"] == 900
-    assert body["interval"] == 5
-    state = store_mock.device_codes[body["device_code"]]
-    assert state["status"] == "pending"
-    assert state["client_id"] == "claude"
-    assert pending_consent_store.pending.get(state["nonce"]) == {
-        "consent_flow": "downstream",
-        "flow_type": "device",
-        "user_id": USER_A,
-        "client_id": "claude",
-        "server_path": "github",
-        "device_code": body["device_code"],
-    }
-    # Redis retains the device_code past its stated 900s so a late poll hits the expires_at check
-    # (expired_token) instead of the key already being gone (invalid_grant) — see constants.py.
-    assert store_mock.save_device_authorization.await_args.kwargs["ttl_seconds"] == (
-        DownstreamOAuthConstants.DEVICE_CODE_TTL_SECONDS + DownstreamOAuthConstants.DEVICE_CODE_GRACE_PERIOD_SECONDS
-    )
-    assert state["expires_at"] - int(time.time()) <= DownstreamOAuthConstants.DEVICE_CODE_TTL_SECONDS
-
-
-def test_device_authorization_rejects_client_without_device_grant(client, store_mock):
-    store_mock.get_client.return_value = {
-        "redirect_uris": list(REGISTERED_REDIRECT_URIS),
-        "grant_types": ["authorization_code"],
-    }
-
-    response = client.post(
-        f"/mcp/downstream/oauth/device/{USER_A}/github",
-        data={"client_id": "claude"},
-    )
-
-    _assert_token_error(
-        response,
-        "unauthorized_client",
-        "client is not registered for the device_code grant type",
-    )
-
-
-def test_device_authorization_rejects_unknown_client(client, store_mock):
-    store_mock.get_client.return_value = None
-
-    response = client.post(
-        f"/mcp/downstream/oauth/device/{USER_A}/github",
-        data={"client_id": "unknown"},
-    )
-
-    _assert_token_error(response, "invalid_client", "unknown client_id")
-
-
-def test_device_authorization_rejects_invalid_user_and_unknown_server(client, store_mock, server_service_mock):
-    invalid_user = client.post(
-        "/mcp/downstream/oauth/device/not-an-object-id/github",
-        data={"client_id": "claude"},
-    )
-    _assert_token_error(invalid_user, "invalid_request", "invalid user_id: not-an-object-id")
-
-    server_service_mock.extract_server_path.return_value = None
-    unknown_server = client.post(
-        f"/mcp/downstream/oauth/device/{USER_A}/unknown",
-        data={"client_id": "claude"},
-    )
-    _assert_token_error(
-        unknown_server,
-        "invalid_request",
-        "server not found for path 'unknown'",
-        status_code=404,
-    )
-
-
-def test_resolve_device_code_normalizes_manual_entry(client, store_mock):
-    store_mock.user_codes["ABCD-EFGH"] = "device-1"
-    store_mock.device_codes["device-1"] = _device_state()
-
-    response = client.get("/mcp/consent/device/resolve", params={"user_code": " abcd efgh "})
-
-    assert response.status_code == 200
-    assert response.json() == {"nonce": "device-nonce"}
-
-
-def test_resolve_device_code_rejects_unknown_or_non_pending_code(client, store_mock):
-    missing = client.get("/mcp/consent/device/resolve", params={"user_code": "ABCD-EFGH"})
-    assert missing.status_code == 404
-
-    store_mock.user_codes["ABCD-EFGH"] = "device-1"
-    store_mock.device_codes["device-1"] = _device_state(status_value="approved")
-    approved = client.get("/mcp/consent/device/resolve", params={"user_code": "ABCD-EFGH"})
-    assert approved.status_code == 404
-
-
-def test_approve_device_consent_reuses_client_consent_and_starts_layer_a(
-    client,
-    pending_consent_store,
-    consent_store_mock,
-    mcp_service_mock,
-    store_mock,
-):
-    store_mock.device_codes["device-1"] = _device_state()
-    consent_store_mock.grant_client_consent.return_value = "grant-1"
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 200
-    assert response.json() == {"redirect_url": "https://github.com/login/oauth/authorize?x=1"}
-    consent_store_mock.grant_client_consent.assert_awaited_once_with(USER_A, "claude")
-    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_awaited_once()
-    call_kwargs = mcp_service_mock.oauth_service.initiate_oauth_flow.await_args.kwargs
-    assert call_kwargs["device_code"] == "device-1"
-    assert "mcp_client_context" not in call_kwargs
-    assert store_mock.device_codes["device-1"]["consent_grant_id"] == "grant-1"
-    assert store_mock.device_codes["device-1"]["status"] == "pending"
-
-
-def test_approve_device_consent_rejects_lost_consume_race(
-    client,
-    pending_consent_store,
-    consent_store_mock,
-    mcp_service_mock,
-):
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    pending_consent_store.consume.side_effect = None
-    pending_consent_store.consume.return_value = None
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 404
-    consent_store_mock.grant_client_consent.assert_not_called()
-    mcp_service_mock.oauth_service.initiate_oauth_flow.assert_not_awaited()
-
-
-def test_approve_device_consent_marks_failed_when_layer_a_cannot_start(
-    client,
-    store_mock,
-    pending_consent_store,
-    consent_store_mock,
-    mcp_service_mock,
-):
-    store_mock.device_codes["device-1"] = _device_state()
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    mcp_service_mock.oauth_service.initiate_oauth_flow.return_value = (None, None, "provider unavailable")
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 400
-    assert store_mock.device_codes["device-1"]["status"] == "failed"
-    assert pending_consent_store.pending.get("device-nonce") is None
-    consent_store_mock.grant_client_consent.assert_not_called()
-
-
-def test_device_consent_rejects_other_user_without_consuming_nonce(
-    client,
-    pending_consent_store,
-    consent_store_mock,
-):
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    client.app.dependency_overrides[get_current_user] = lambda: _session_user(USER_B)
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 404
-    assert pending_consent_store.pending.get("device-nonce") is not None
-    consent_store_mock.grant_client_consent.assert_not_called()
-
-
-def test_deny_device_consent_marks_polling_state_denied(
-    client,
-    store_mock,
-    pending_consent_store,
-):
-    store_mock.device_codes["device-1"] = _device_state()
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-
-    response = client.post("/mcp/consent/downstream/deny", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 200
-    assert store_mock.device_codes["device-1"]["status"] == "denied"
-
-
-def test_deny_device_consent_rejects_lost_consume_race(
-    client,
-    store_mock,
-    pending_consent_store,
-):
-    store_mock.device_codes["device-1"] = _device_state()
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    pending_consent_store.consume.side_effect = None
-    pending_consent_store.consume.return_value = None
-
-    response = client.post("/mcp/consent/downstream/deny", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 404
-    assert store_mock.device_codes["device-1"]["status"] == "pending"
-
-
-def _post_device_token(client: TestClient, *, device_code: str = "device-1", client_id: str = "claude") -> Response:
-    return client.post(
         f"/mcp/downstream/oauth/token/{USER_A}/github",
         data={
             "grant_type": DEVICE_CODE_GRANT_TYPE,
-            "client_id": client_id,
-            "device_code": device_code,
+            "client_id": "claude",
+            "device_code": "device-1",
         },
     )
+    _assert_token_error(response, "unsupported_grant_type", f"grant_type '{DEVICE_CODE_GRANT_TYPE}' is not supported")
 
 
-def test_device_token_invalid_client_secret_returns_invalid_client(client, store_mock):
-    store_mock.device_codes["device-1"] = _device_state()
-    store_mock.validate_client_credentials.return_value = False
-
-    _assert_token_error(_post_device_token(client), "invalid_client", "invalid client credentials")
-    # The device_code must NOT be touched when client auth fails, matching the authorization_code
-    # and refresh_token grants' own client_secret validation (M4).
-    store_mock.get_device_code.assert_not_called()
-
-
-def test_device_token_polling_statuses(client, store_mock):
-    store_mock.device_codes["device-1"] = _device_state()
-    _assert_token_error(
-        _post_device_token(client),
-        "authorization_pending",
-        "user has not yet authorized this request",
-    )
-
-    store_mock.device_codes["device-1"] = _device_state(status_value="denied")
-    _assert_token_error(_post_device_token(client), "access_denied", "user denied authorization")
-
-    store_mock.device_codes["device-1"] = _device_state(status_value="failed")
-    _assert_token_error(
-        _post_device_token(client),
-        "server_error",
-        "downstream authorization failed",
-        status_code=500,
-    )
-
-
-def test_device_token_rejects_expired_and_cross_endpoint_codes(client, store_mock):
-    expired_state = _device_state(status_value="approved")
-    expired_state["expires_at"] = int(time.time()) - 1
-    store_mock.device_codes["device-1"] = expired_state
-    _assert_token_error(_post_device_token(client), "expired_token", "device_code has expired")
-
-    store_mock.device_codes["device-1"] = _device_state(status_value="approved", user_id=USER_B)
-    _assert_token_error(
-        _post_device_token(client),
-        "invalid_grant",
-        "device_code does not match this endpoint",
-    )
-
-    store_mock.device_codes["device-1"] = _device_state(status_value="approved", server_path="slack")
-    _assert_token_error(
-        _post_device_token(client),
-        "invalid_grant",
-        "device_code does not match this endpoint",
-    )
-
-
-def test_device_token_approved_is_single_use(client, store_mock):
-    store_mock.device_codes["device-1"] = _device_state(status_value="approved")
-
-    response = _post_device_token(client)
-
-    assert response.status_code == 200
-    body = response.json()
-    claims = verify_managed_agent_token(settings.jwt_token_config, body["access_token"])
-    assert claims["user_id"] == USER_A
-    assert claims["server_path"] == "github"
-    assert body["refresh_token"]
-    assert "device-1" not in store_mock.device_codes
-    assert store_mock.refresh_tokens[body["refresh_token"]] == {
-        "client_id": "claude",
-        "user_id": USER_A,
-        "server_path": "github",
-        "scope": "mcp-proxy-ops",
-        "consent_grant_id": "1",
-    }
-
-    _assert_token_error(_post_device_token(client), "invalid_grant", "device_code not found")
-
-
-def test_device_token_storage_failure_leaves_approved_code_retryable(client, store_mock):
-    store_mock.device_codes["device-1"] = _device_state(status_value="approved")
-    store_mock.consume_device_code_and_save_refresh_token.side_effect = RuntimeError("redis unavailable")
-
-    response = _post_device_token(client)
-
-    _assert_token_error(response, "server_error", "internal server error", status_code=500)
-    assert store_mock.device_codes["device-1"]["status"] == "approved"
+def test_removed_downstream_device_routes_return_404_when_authenticated(client: TestClient) -> None:
+    assert client.post(f"/mcp/downstream/oauth/device/{USER_A}/github", data={"client_id": "claude"}).status_code == 404
+    assert client.get("/mcp/consent/device/resolve", params={"user_code": "ABCD-EFGH"}).status_code == 404
 
 
 def _exchange_consent_grant(
@@ -1695,25 +1299,20 @@ def _exchange_consent_grant(
 ) -> Response:
     if grant_type == "authorization_code":
         payload = json.loads(_stored_entry(client_id=client_id))
-    elif grant_type == "refresh_token":
-        payload = _refresh_data(client_id=client_id)
     else:
-        payload = _device_state(status_value="approved", client_id=client_id)
+        payload = _refresh_data(client_id=client_id)
     if presented is not None:
         payload["consent_grant_id"] = presented
 
     if grant_type == "authorization_code":
         redis_mock.getdel.return_value = json.dumps(payload)
         return _post_token(client, client_id=client_id)
-    if grant_type == "refresh_token":
-        store_mock.get_refresh_token.return_value = payload
-        store_mock.rotate_refresh_token.return_value = payload
-        return _post_refresh(client, client_id=client_id)
-    store_mock.device_codes["device-1"] = payload
-    return _post_device_token(client, client_id=client_id)
+    store_mock.get_refresh_token.return_value = payload
+    store_mock.rotate_refresh_token.return_value = payload
+    return _post_refresh(client, client_id=client_id)
 
 
-@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
 @pytest.mark.parametrize(
     ("stored", "presented", "expected_status"),
     [
@@ -1744,21 +1343,18 @@ def test_token_grants_require_matching_consent(
         _assert_token_error(response, "invalid_grant", "User consent is required. Restart the authorization flow.")
         store_mock.save_refresh_token.assert_not_called()
         store_mock.rotate_refresh_token.assert_not_called()
-        store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
         return
 
     if grant_type == "authorization_code":
         saved = store_mock.save_refresh_token.await_args.args[1]
-    elif grant_type == "refresh_token":
-        saved = store_mock.rotate_refresh_token.await_args.kwargs["new_data"]
     else:
-        saved = store_mock.refresh_tokens[response.json()["refresh_token"]]
+        saved = store_mock.rotate_refresh_token.await_args.kwargs["new_data"]
     assert saved["consent_grant_id"] == stored
     claims = verify_managed_agent_token(settings.jwt_token_config, response.json()["access_token"])
     assert "consent_grant_id" not in claims
 
 
-@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
 def test_registry_client_token_grants_skip_consent(
     client: TestClient, redis_mock: Mock, store_mock: Mock, consent_store_mock: Mock, grant_type: str
 ) -> None:
@@ -1777,14 +1373,12 @@ def test_registry_client_token_grants_skip_consent(
     consent_store_mock.get_client_grant_id.assert_not_called()
     if grant_type == "authorization_code":
         saved = store_mock.save_refresh_token.await_args.args[1]
-    elif grant_type == "refresh_token":
-        saved = store_mock.rotate_refresh_token.await_args.kwargs["new_data"]
     else:
-        saved = store_mock.refresh_tokens[response.json()["refresh_token"]]
+        saved = store_mock.rotate_refresh_token.await_args.kwargs["new_data"]
     assert "consent_grant_id" not in saved
 
 
-@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
 def test_token_consent_lookup_failure_returns_server_error(
     client: TestClient, redis_mock: Mock, store_mock: Mock, consent_store_mock: Mock, grant_type: str
 ) -> None:
@@ -1795,52 +1389,9 @@ def test_token_consent_lookup_failure_returns_server_error(
     _assert_token_error(response, "server_error", "internal server error", status_code=500)
     store_mock.save_refresh_token.assert_not_called()
     store_mock.rotate_refresh_token.assert_not_called()
-    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["grant", "missing-device", "update-false", "update-error"])
-def test_device_consent_persistence_failure_marks_device_failed(
-    client: TestClient,
-    store_mock: Mock,
-    consent_store_mock: Mock,
-    pending_consent_store: Mock,
-    failure: str,
-) -> None:
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    if failure != "missing-device":
-        store_mock.device_codes["device-1"] = _device_state()
-    if failure == "grant":
-        consent_store_mock.grant_client_consent.side_effect = RedisError("unavailable")
-    if failure in {"update-false", "update-error"}:
-        update = store_mock.update_device_code.side_effect
-
-        def fail_consent_update(device_code: str, data: dict) -> bool:
-            if "consent_grant_id" in data:
-                if failure == "update-error":
-                    raise RedisError("unavailable")
-                return False
-            return update(device_code, data)
-
-        store_mock.update_device_code.side_effect = fail_consent_update
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
-
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Internal server error"}
-    assert pending_consent_store.pending.get("device-nonce") is None
-    if failure == "missing-device":
-        store_mock.update_device_code.assert_not_called()
-    else:
-        assert store_mock.device_codes["device-1"]["status"] == "failed"
-
-
-@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
 def test_token_grants_reject_when_user_lacks_proxy_ops_scope(
     client: TestClient,
     redis_mock: Mock,
@@ -1864,10 +1415,9 @@ def test_token_grants_reject_when_user_lacks_proxy_ops_scope(
     authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
     store_mock.save_refresh_token.assert_not_called()
     store_mock.rotate_refresh_token.assert_not_called()
-    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
 
 
-@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE])
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
 def test_token_grants_reject_when_user_no_longer_authorized(
     client: TestClient,
     redis_mock: Mock,
@@ -1887,7 +1437,6 @@ def test_token_grants_reject_when_user_no_longer_authorized(
     authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
     store_mock.save_refresh_token.assert_not_called()
     store_mock.rotate_refresh_token.assert_not_called()
-    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
 
 
 def test_authorization_code_grant_returns_503_when_lookup_unavailable(
@@ -1951,42 +1500,6 @@ def test_refresh_grant_returns_503_and_preserves_token_for_retry(
     assert second.status_code == 200
     assert "access_token" in second.json()
     store_mock.rotate_refresh_token.assert_awaited_once()
-
-
-def test_device_grant_returns_503_and_preserves_device_code_for_retry(
-    client: TestClient,
-    store_mock: Mock,
-    authorization_resolver_mock: Mock,
-) -> None:
-    store_mock.device_codes["device-1"] = {**_device_state(status_value="approved"), "consent_grant_id": "1"}
-    authorization_resolver_mock.resolve.side_effect = [
-        AuthorizationLookupUnavailableError("idp down"),
-        CurrentAuthorization(
-            user=Mock(),
-            scope_groups=["jarvis-registry-users"],
-            scopes=[DownstreamOAuthConstants.PROXY_OPS_SCOPE],
-        ),
-    ]
-
-    payload = {
-        "grant_type": DEVICE_CODE_GRANT_TYPE,
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    first = client.post(f"/mcp/downstream/oauth/token/{USER_A}/github", data=payload)
-    _assert_token_error(
-        first,
-        "temporarily_unavailable",
-        "Identity provider is temporarily unavailable; retry later.",
-        status_code=503,
-    )
-    store_mock.consume_device_code_and_save_refresh_token.assert_not_called()
-    assert "device-1" in store_mock.device_codes
-
-    second = client.post(f"/mcp/downstream/oauth/token/{USER_A}/github", data=payload)
-    assert second.status_code == 200
-    assert "access_token" in second.json()
-    assert "device-1" not in store_mock.device_codes
 
 
 def _authorize(client: TestClient):
@@ -2074,41 +1587,6 @@ def test_invalid_authorization_code_does_not_call_authorization_resolver(
 
     _assert_token_error(response, "invalid_grant", "invalid or expired code")
     authorization_resolver_mock.resolve.assert_not_called()
-
-
-def test_read_only_device_consent_approval_causes_poll_access_denied(
-    client: TestClient,
-    store_mock: Mock,
-    pending_consent_store: Mock,
-    authorization_resolver_mock: Mock,
-) -> None:
-    authorization_resolver_mock.resolve.return_value = CurrentAuthorization(
-        user=Mock(), scope_groups=["jarvis-registry-readers"], scopes=["user-read"]
-    )
-    pending_consent_store.pending["device-nonce"] = {
-        "flow_type": "device",
-        "user_id": USER_A,
-        "server_path": "github",
-        "client_id": "claude",
-        "device_code": "device-1",
-    }
-    store_mock.device_codes["device-1"] = _device_state()
-
-    approve_response = client.post("/mcp/consent/downstream", json={"nonce": "device-nonce"})
-    assert approve_response.status_code == 403
-    assert approve_response.json() == {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
-
-    poll_response = client.post(
-        f"/mcp/downstream/oauth/token/{USER_A}/github",
-        data={
-            "grant_type": DEVICE_CODE_GRANT_TYPE,
-            "client_id": "claude",
-            "device_code": "device-1",
-        },
-    )
-    _assert_token_error(poll_response, "access_denied", "user denied authorization")
-    # The approval looks the user up once; the denied poll does not.
-    authorization_resolver_mock.resolve.assert_awaited_once_with(USER_A)
 
 
 def test_read_only_code_consent_approval_rejects_without_granting_consent(

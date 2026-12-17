@@ -611,7 +611,6 @@ class MCPOAuthService:
         *,
         state_metadata: StateMetadata | None = None,
         mcp_client_context: MCPClientContext | None = None,
-        device_code: str | None = None,
     ) -> tuple[str | None, str | None, str | None]:
         """
         Initialize an OAuth flow.
@@ -660,7 +659,6 @@ class MCPOAuthService:
                 redirect_uri=self._redirect_uri(server),
                 state_metadata=state_metadata,
                 mcp_client_context=mcp_client_context,
-                device_code=device_code,
                 endpoint_binding=endpoint_binding(server),
             )
 

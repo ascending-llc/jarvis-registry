@@ -602,7 +602,7 @@ class TestAccessTokenScoping:
         await test_oauth_state_store.save_device_code(
             device_code,
             {
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
                 "scope": requested_scopes,
                 "status": "pending",
                 "expires_at": int(time.time()) + 600,
@@ -670,7 +670,7 @@ class TestAccessTokenScoping:
                 data={
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                     "device_code": device_code,
-                    "client_id": "mcp-client-test",
+                    "client_id": "jarvis-registry-cli",
                 },
             )
 

@@ -94,7 +94,7 @@ async def _seed_default_oauth_state() -> None:
                 "https://example.com/callback",
                 "https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback",
             ],
-            "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+            "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "scope": "mcp-proxy-ops",
             "token_endpoint_auth_method": "none",

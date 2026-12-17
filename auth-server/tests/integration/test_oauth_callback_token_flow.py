@@ -494,7 +494,7 @@ class TestOAuth2CallbackStandardFlow:
                 device_code = "google-device-code"
                 await test_oauth_state_store.save_device_code(
                     device_code,
-                    {"status": "pending", "client_id": "mock-client-id", "scope": requested_scope},
+                    {"status": "pending", "client_id": "jarvis-registry-cli", "scope": requested_scope},
                     ttl_seconds=600,
                 )
                 session_data.update(flow_type="device", device_code=device_code)
@@ -1285,8 +1285,8 @@ class TestOAuth2TokenEndpoint:
             {
                 "device_code": device_code,
                 "user_code": "SYNC-TEST",
-                "client_id": "mcp-client-test",
-                "scope": "mcp-proxy-ops",
+                "client_id": "jarvis-registry-cli",
+                "scope": "skills-read",
                 "status": "pending",
                 "expires_at": int(__import__("time").time()) + 600,
             },

@@ -28,14 +28,6 @@ from ....deps import (
 )
 from ....schemas.consent_api_schemas import ConsentErrorResponse
 from ....services.a2a_agent_service import A2AAgentService
-from ....services.oauth.downstream_device_service import (
-    DeviceCodeNotFoundError,
-    initiate_device_layer_a,
-    mark_device_denied,
-    mark_device_failed,
-    persist_device_consent,
-    resolve_device_nonce,
-)
 from ....services.oauth.mcp_service import MCPService
 from ....services.server_service import ServerServiceV1
 from ..consent_openapi import CONSENT_WRITE_ERRORS, CONSENT_WRITE_OPENAPI
@@ -64,7 +56,9 @@ _APPROVAL_RESPONSES = {
 
 def _pending_consent_flow(pending: dict[str, Any]) -> PendingConsentFlow | None:
     """Return the Registry consent page that owns a record from the shared pending-consent store."""
-    if not pending.get("client_id"):
+    # auth-server writes device records (flow_type "device", with a device_code) for the CLI consent page, and
+    # older Registry pods tagged their own per-server device records "downstream". Neither is a Registry page.
+    if not pending.get("client_id") or pending.get("flow_type") == "device" or "device_code" in pending:
         return None
     if PENDING_CONSENT_FLOW_FIELD not in pending:
         return _untagged_pending_consent_flow(pending)
@@ -79,10 +73,8 @@ def _untagged_pending_consent_flow(pending: dict[str, Any]) -> PendingConsentFlo
 
     Remove once every untagged record has expired: one device-code TTL after the rollout that added the tag.
     """
-    if "flow_type" in pending or "device_code" in pending:
-        # auth-server also writes flow_type "device" records, but never with a server_path.
-        if pending.get("flow_type") == "device" and "server_path" in pending and "device_code" in pending:
-            return PendingConsentFlow.DOWNSTREAM
+    if "flow_type" in pending:
+        # flow_type belongs to another page's record type; device records were already rejected above.
         return None
     if not _CODE_FLOW_FIELDS.isdisjoint(pending):
         if _CODE_FLOW_FIELDS.issubset(pending) and "server_path" in pending and "agent_path" not in pending:
@@ -134,24 +126,6 @@ async def _consume_downstream_error_consent(
 
 class ApproveConsentRequest(BaseModel):
     nonce: str
-
-
-@router.get("/consent/device/resolve")
-async def resolve_device_code(
-    user_code: str,
-    store: DownstreamOAuthStoreProtocol = Depends(get_oauth_state_store),
-) -> dict[str, str]:
-    """Resolve a human-entered code to the stable nonce consumed by the existing consent UI."""
-    try:
-        return {"nonce": await resolve_device_nonce(user_code, store)}
-    except DeviceCodeNotFoundError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="This code is invalid or has expired.",
-        ) from e
-    except Exception as e:
-        logger.exception("[Downstream Consent] failed to resolve device code")
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error") from e
 
 
 @router.get("/consent/downstream", response_model=DownstreamConsentContext)
@@ -208,52 +182,7 @@ async def approve_downstream_consent(
             consume=True,
         )
 
-        try:
-            await _require_browser_proxy_ops(authorization_resolver, user_context["user_id"])
-        except HTTPException as e:
-            if pending.get("flow_type") == "device":
-                # The pending consent is already consumed, so the device flow can't be retried.
-                # A 503 is an outage, not the user denying access: mark it failed, not denied.
-                if e.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-                    if not await mark_device_failed(pending["device_code"], store):
-                        logger.warning("Device authorization expired while recording an IdP lookup failure")
-                elif not await mark_device_denied(pending["device_code"], store):
-                    logger.warning("Device authorization expired while recording missing proxy-ops denial")
-            raise
-
-        if pending.get("flow_type") == "device":
-            try:
-                auth_url = await initiate_device_layer_a(
-                    user_id=pending["user_id"],
-                    server_path=pending["server_path"],
-                    device_code=pending["device_code"],
-                    mcp_service=mcp_service,
-                    server_service=server_service,
-                )
-            except Exception:
-                if not await mark_device_failed(pending["device_code"], store):
-                    logger.warning("Device authorization expired while recording a Layer A startup failure")
-                raise
-            if auth_url is None:
-                if not await mark_device_failed(pending["device_code"], store):
-                    logger.warning("Device authorization expired while recording a Layer A startup failure")
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Failed to initiate downstream OAuth flow",
-                )
-            try:
-                await persist_device_consent(
-                    device_code=pending["device_code"],
-                    user_id=pending["user_id"],
-                    client_id=pending["client_id"],
-                    store=store,
-                    consent_store=consent_store,
-                )
-            except Exception:
-                if not await mark_device_failed(pending["device_code"], store):
-                    logger.warning("Device authorization expired while recording a consent persistence failure")
-                raise
-            return {"redirect_url": auth_url}
+        await _require_browser_proxy_ops(authorization_resolver, user_context["user_id"])
 
         if pending["client_id"] != settings.jwt_token_config.registry_client_id:
             await consent_store.grant_client_consent(pending["user_id"], pending["client_id"])
@@ -411,19 +340,14 @@ async def _deny_consent(
     pending_store: PendingConsentStore,
     *,
     flow: PendingConsentFlow,
-    store: DownstreamOAuthStoreProtocol | None = None,
 ) -> dict[str, str | None]:
     """Deny a request belonging to the signed-in user and this consent page.
 
-    The pending record is proactively removed and no consent is granted. Device-flow denials are
-    additionally persisted on the device code so the polling client immediately receives
-    ``access_denied``; other consent flows record nothing new and are gated again on retry.
+    The pending record is proactively removed and no consent is granted. Nothing new is recorded,
+    so the flow is gated again on retry.
     """
     try:
         pending = await _load_pending_consent(pending_store, nonce, user_context["user_id"], flow, consume=True)
-        if pending.get("flow_type") == "device" and store is not None:
-            if not await mark_device_denied(pending["device_code"], store):
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This consent link has expired.")
         client_branding = _client_branding_from_meta(pending)
         return {"status": "denied", "client_branding": client_branding}
     except HTTPException:
@@ -438,14 +362,12 @@ async def deny_downstream_consent(
     body: ApproveConsentRequest,
     user_context: CurrentUser,
     pending_store: PendingConsentStore = Depends(get_pending_consent_store),
-    store: DownstreamOAuthStoreProtocol = Depends(get_oauth_state_store),
 ) -> dict[str, str | None]:
     return await _deny_consent(
         body.nonce,
         user_context,
         pending_store,
         flow=PendingConsentFlow.DOWNSTREAM,
-        store=store,
     )
 
 

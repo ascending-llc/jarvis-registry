@@ -98,14 +98,6 @@ def _build_app() -> FastAPI:
     async def ds_token_ep(user_id: str, server_path: str):
         return JSONResponse({"ok": "token"})
 
-    @app.post("/api/v1/mcp/downstream/oauth/device/{user_id}/{server_path:path}")
-    async def ds_device_ep(user_id: str, server_path: str):
-        return JSONResponse({"ok": "device"})
-
-    @app.get("/api/v1/mcp/consent/device/resolve")
-    async def ds_device_resolve_ep():
-        return JSONResponse({"ok": "resolve"})
-
     return app
 
 
@@ -471,14 +463,9 @@ def test_downstream_token_endpoint_is_public(client):
     assert resp.status_code == 200
 
 
-def test_downstream_device_endpoint_is_public(client):
-    resp = client.post(f"/api/v1/mcp/downstream/oauth/device/{USER_A}/github")
-    assert resp.status_code == 200
-
-
-def test_downstream_device_resolver_is_public(client):
-    resp = client.get("/api/v1/mcp/consent/device/resolve")
-    assert resp.status_code == 200
+def test_removed_downstream_device_paths_require_auth(client):
+    assert client.post(f"/api/v1/mcp/downstream/oauth/device/{USER_A}/github").status_code == 401
+    assert client.get("/api/v1/mcp/consent/device/resolve").status_code == 401
 
 
 @pytest.mark.parametrize(

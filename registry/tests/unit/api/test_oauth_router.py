@@ -17,7 +17,6 @@ from registry.core.config import settings
 from registry.deps import get_container, get_redis_client
 from registry.schemas.acl_schema import ResourcePermissions
 from registry.services.oauth.mcp_service import MCPService
-from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 from registry_pkgs.models import ResourceType
 from registry_pkgs.oauth.errors import OAuthCoordinationError
 from registry_pkgs.oauth.refresh_lock import REFRESH_IN_PROGRESS_MESSAGE
@@ -41,7 +40,6 @@ mock_mcp_service.oauth_service = mock_oauth_service
 mock_connection_service = Mock()
 mock_mcp_service.connection_service = mock_connection_service
 
-mock_oauth_state_store = Mock(spec=DownstreamOAuthStoreProtocol)
 mock_container = Mock()
 mock_container.reconnection_manager = Mock()
 
@@ -118,7 +116,6 @@ async def client():
     mock_flow_manager.get_flow = AsyncMock(return_value=None)
     mock_flow_manager.is_flow_expired = Mock(return_value=False)
     mock_oauth_service.complete_oauth_flow = AsyncMock(return_value=(True, None))
-    mock_oauth_state_store.reset_mock()
 
     async def consume(flow_id, _state):
         return await mock_flow_manager.get_flow(flow_id)
@@ -166,7 +163,6 @@ async def client():
         token_service=mock_container.token_service,
         mcp_service=mock_container.mcp_service,
         redis_client=Mock(spec=Redis),
-        oauth_state_store=mock_oauth_state_store,
     )
     yield TestClient(app)
 
@@ -475,7 +471,6 @@ class TestOAuthRouter:
         ("params", "status", "completion"),
         [
             pytest.param({"code": "private-code"}, OAuthFlowStatus.PENDING, None, id="pending"),
-            pytest.param({"code": "private-code"}, OAuthFlowStatus.COMPLETED, None, id="completed-device"),
             pytest.param({"error": "access_denied"}, OAuthFlowStatus.PENDING, None, id="provider-error"),
             pytest.param({}, OAuthFlowStatus.PENDING, None, id="missing-code"),
             pytest.param({"code": "private-code"}, OAuthFlowStatus.COMPLETED, (True, None), id="after-success"),
@@ -495,7 +490,6 @@ class TestOAuthRouter:
         foreign = _layer_b_flow()
         foreign.user_id = OTHER_USER_ID
         foreign.status = status
-        foreign.metadata.device_code = "private-device-code"
         if completion is None:
             mock_flow_manager.get_flow.return_value = foreign
         else:
@@ -522,60 +516,11 @@ class TestOAuthRouter:
         relay.assert_not_awaited()
         mock_flow_manager.consume_flow.assert_not_awaited()
         mock_flow_manager.fail_flow.assert_not_awaited()
-        mock_oauth_state_store.get_device_code.assert_not_awaited()
-        mock_oauth_state_store.update_device_code.assert_not_awaited()
         redis.setex.assert_not_awaited()
         _assert_mismatch_warning(caplog, "github")
         logs = "\n".join(record.getMessage() for record in caplog.records if record.name == router_logger)
-        for secret in ("private-code", "valid-state", "private-device-code", response.headers["location"]):
+        for secret in ("private-code", "valid-state", response.headers["location"]):
             assert secret not in logs
-
-    def test_oauth_callback_marks_device_code_approved(self, client):
-        mock_flow = _layer_a_flow()
-        mock_flow.metadata.device_code = "device-1"
-        mock_flow_manager.get_flow.return_value = mock_flow
-        mock_oauth_state_store.get_device_code.return_value = {
-            "status": "pending",
-            "user_id": TEST_USER_ID,
-            "client_id": "claude",
-            "server_path": "github",
-            "consent_grant_id": "grant-1",
-        }
-
-        response = client.get(
-            "/mcp/github/oauth/callback?code=GHCODE&state=valid-state",
-            follow_redirects=False,
-        )
-
-        assert response.status_code == 307
-        assert "oauth-callback?type=success" in response.headers["location"]
-        mock_oauth_state_store.update_device_code.assert_awaited_once_with(
-            "device-1",
-            {
-                "status": "approved",
-                "user_id": TEST_USER_ID,
-                "client_id": "claude",
-                "server_path": "github",
-                "consent_grant_id": "grant-1",
-            },
-        )
-
-    def test_oauth_callback_succeeds_when_device_code_already_expired(self, client):
-        """Layer A already succeeded by the time the callback runs; a device_code that expired in
-        the meantime must not turn the browser redirect into a failure."""
-        mock_flow = _layer_a_flow()
-        mock_flow.metadata.device_code = "device-1"
-        mock_flow_manager.get_flow.return_value = mock_flow
-        mock_oauth_state_store.get_device_code.return_value = None
-
-        response = client.get(
-            "/mcp/github/oauth/callback?code=GHCODE&state=valid-state",
-            follow_redirects=False,
-        )
-
-        assert response.status_code == 307
-        assert "oauth-callback?type=success" in response.headers["location"]
-        mock_oauth_state_store.update_device_code.assert_not_called()
 
     @pytest.mark.parametrize(
         ("client_id", "grant_id"),
@@ -910,37 +855,6 @@ class TestOAuthRouter:
         assert response.status_code == 307
         assert "oauth-callback?type=success" in response.headers["location"]
         assert "serverPath=test_server" in response.headers["location"]
-
-    def test_completed_device_callback_repairs_device_state_without_reexchange(self, client):
-        """A retry must finalize device state if the first callback completed before Redis failed."""
-        mock_flow = _layer_a_flow()
-        mock_flow.status = OAuthFlowStatus.COMPLETED
-        mock_flow.metadata.device_code = "device-1"
-        mock_flow_manager.get_flow.return_value = mock_flow
-        mock_oauth_state_store.get_device_code.return_value = {
-            "status": "pending",
-            "user_id": TEST_USER_ID,
-            "client_id": "claude",
-            "server_path": "github",
-        }
-
-        response = client.get(
-            "/mcp/github/oauth/callback?code=GHCODE&state=valid-state",
-            follow_redirects=False,
-        )
-
-        assert response.status_code == 307
-        assert "oauth-callback?type=success" in response.headers["location"]
-        mock_oauth_service.complete_oauth_flow.assert_not_awaited()
-        mock_oauth_state_store.update_device_code.assert_awaited_once_with(
-            "device-1",
-            {
-                "status": "approved",
-                "user_id": TEST_USER_ID,
-                "client_id": "claude",
-                "server_path": "github",
-            },
-        )
 
     def test_delete_own_oauth_tokens_without_view(self, client: TestClient) -> None:
         mock_container.acl_service.check_user_permission.side_effect = HTTPException(403, "VIEW denied")

@@ -149,10 +149,6 @@ class MCPOAuthFlowMetadata(BaseModel):
         None,
         description="OAuth/PKCE context of an MCP client that initiated a downstream OAuth flow (Layer B)",
     )
-    device_code: str | None = Field(
-        None,
-        description="Device code when a browserless downstream client initiated the Layer B flow",
-    )
     endpoint_binding: str | None = Field(
         None,
         description="Versioned fingerprint of server _id and endpoint fields recorded when the flow started",

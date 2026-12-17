@@ -58,7 +58,6 @@ class ClientPolicy:
 _DCR_GRANT_TYPES = (
     AUTHORIZATION_CODE_GRANT_TYPE,
     REFRESH_TOKEN_GRANT_TYPE,
-    DEVICE_CODE_GRANT_TYPE,
 )
 
 _CLIENT_POLICIES: dict[ClientCategory, ClientPolicy] = {

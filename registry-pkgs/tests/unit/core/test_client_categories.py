@@ -155,8 +155,8 @@ def test_dcr_client_policy(category, prefix, default_scope):
     assert policy.allowed_grant_types == (
         AUTHORIZATION_CODE_GRANT_TYPE,
         REFRESH_TOKEN_GRANT_TYPE,
-        DEVICE_CODE_GRANT_TYPE,
     )
+    assert DEVICE_CODE_GRANT_TYPE not in policy.allowed_grant_types
 
 
 @pytest.mark.parametrize(

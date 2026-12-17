@@ -4,7 +4,6 @@ export const APP_ROUTES = {
   login: '/login',
   root: '/',
   oauthCallback: '/oauth-callback',
-  device: '/device',
   consentDownstream: '/consent/downstream',
   consentDownstreamError: '/consent/downstream-error',
   consentServer: '/consent/server',

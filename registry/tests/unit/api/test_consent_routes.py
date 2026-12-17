@@ -7,9 +7,10 @@ from fastapi.testclient import TestClient
 
 from registry.api.v1.mcp.consent_routes import router
 from registry.auth.dependencies import get_current_user
-from registry.constants import DownstreamOAuthConstants
+from registry.constants import PENDING_CONSENT_FLOW_FIELD, DownstreamOAuthConstants, PendingConsentFlow
 from registry.core.config import settings
 from registry.deps import (
+    get_a2a_agent_service,
     get_authorization_resolver,
     get_consent_store,
     get_mcp_service,
@@ -17,13 +18,10 @@ from registry.deps import (
     get_pending_consent_store,
     get_server_service,
 )
-from registry_pkgs.core.consent_store import ConsentStore
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStoreProtocol
 from registry_pkgs.directory import (
-    AuthorizationLookupUnavailableError,
     CurrentAuthorization,
     UserAuthorizationResolver,
-    UserNoLongerAuthorizedError,
 )
 
 USER_ID = "507f1f77bcf86cd799439011"
@@ -131,22 +129,74 @@ def test_downstream_consent_context_includes_redirect_uri(pending_consent_store:
     ]
 
 
-def test_downstream_consent_context_returns_null_redirect_uri_for_device_flow(pending_consent_store: Mock) -> None:
-    pending_consent_store.pending["nonce-device"] = {
-        "flow_type": "device",
-        "user_id": USER_ID,
-        "client_id": "ext-client",
-        "server_path": "github",
-        "device_code": "dev-code-1",
-    }
+_LEGACY_TAGGED_DEVICE_RECORD = {
+    # A per-server device consent written by a pre-AS-2090 pod: tagged as a downstream record.
+    PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.DOWNSTREAM.value,
+    "flow_type": "device",
+    "user_id": USER_ID,
+    "client_id": "ext-client",
+    "server_path": "github",
+    "device_code": "legacy-device-code",
+}
+_AUTH_SERVER_CLI_DEVICE_RECORD = {
+    # auth-server's CLI device consent, untagged and shaped like its own consent page's record.
+    "flow_type": "device",
+    "user_id": USER_ID,
+    "client_id": "jarvis-registry-cli",
+    "device_code": "cli-device-code",
+    "server_path": "github",
+}
+_TAGGED_DEVICE_CODE_RECORD = {
+    # A device_code alone, without flow_type, is still a device record.
+    PENDING_CONSENT_FLOW_FIELD: PendingConsentFlow.SERVER.value,
+    "user_id": USER_ID,
+    "client_id": "ext-client",
+    "server_path": "github",
+    "device_code": "dev-code",
+}
 
-    client = _build_client(pending_consent_store)
-    response = client.get("/mcp/consent/downstream", params={"nonce": "nonce-device"})
 
-    assert response.status_code == 200
-    data = response.json()
-    assert data["redirect_uri"] is None
-    assert data["client_name"] == "External App"
+@pytest.mark.parametrize(
+    "record",
+    [_LEGACY_TAGGED_DEVICE_RECORD, _AUTH_SERVER_CLI_DEVICE_RECORD, _TAGGED_DEVICE_CODE_RECORD],
+    ids=["legacy-tagged-downstream", "auth-server-cli", "device-code-only"],
+)
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/mcp/consent/downstream"),
+        ("POST", "/mcp/consent/downstream"),
+        ("POST", "/mcp/consent/downstream/deny"),
+        ("GET", "/mcp/consent/server"),
+        ("POST", "/mcp/consent/server"),
+        ("POST", "/mcp/consent/server/deny"),
+        ("GET", "/mcp/consent/agent"),
+        ("POST", "/mcp/consent/agent"),
+        ("POST", "/mcp/consent/agent/deny"),
+    ],
+)
+def test_consent_pages_reject_device_records_without_consuming(
+    method: str, path: str, record: dict, pending_consent_store: Mock
+) -> None:
+    pending_consent_store.pending["device-nonce"] = dict(record)
+    consent_store = Mock()
+    consent_store.grant_client_consent = AsyncMock()
+    client = _build_client(
+        pending_consent_store,
+        consent_store_mock=consent_store,
+        mcp_service_mock=Mock(),
+        server_service_mock=Mock(),
+    )
+    client.app.dependency_overrides[get_a2a_agent_service] = lambda: Mock()
+
+    if method == "GET":
+        response = client.get(path, params={"nonce": "device-nonce"})
+    else:
+        response = client.post(path, json={"nonce": "device-nonce"})
+
+    assert response.status_code == 404
+    assert pending_consent_store.pending.get("device-nonce") == record
+    consent_store.grant_client_consent.assert_not_awaited()
 
 
 def test_downstream_error_consent_context_and_approval_are_one_shot(pending_consent_store: Mock) -> None:
@@ -226,92 +276,3 @@ def test_regular_and_error_consent_routes_reject_other_payload_type_without_cons
     assert error_response.status_code == 404
     assert pending_consent_store.pending.get("error-nonce") is not None
     assert pending_consent_store.pending.get("regular-nonce") is not None
-
-
-def _device_approval_fixture(
-    pending_consent_store: Mock,
-    authorization_resolver: Mock,
-) -> tuple[TestClient, dict[str, dict], Mock]:
-    device_codes = {
-        "dev-code-1": {
-            "user_id": USER_ID,
-            "server_path": "github",
-            "client_id": "ext-client",
-            "status": "pending",
-        }
-    }
-    store_mock = Mock(spec=DownstreamOAuthStoreProtocol)
-    store_mock.get_device_code = AsyncMock(side_effect=lambda code: device_codes.get(code))
-
-    async def _update_device_code(code: str, data: dict) -> bool:
-        if code not in device_codes:
-            return False
-        device_codes[code] = dict(data)
-        return True
-
-    store_mock.update_device_code = AsyncMock(side_effect=_update_device_code)
-    mcp_service_mock = Mock()
-    mcp_service_mock.oauth_service.initiate_oauth_flow = AsyncMock()
-    consent_store_mock = Mock(spec=ConsentStore)
-    consent_store_mock.grant_client_consent = AsyncMock()
-
-    pending_consent_store.pending["nonce-device"] = {
-        "flow_type": "device",
-        "user_id": USER_ID,
-        "client_id": "ext-client",
-        "server_path": "github",
-        "device_code": "dev-code-1",
-    }
-
-    client = _build_client(
-        pending_consent_store,
-        authorization_resolver=authorization_resolver,
-        store_mock=store_mock,
-        mcp_service_mock=mcp_service_mock,
-        server_service_mock=Mock(),
-        consent_store_mock=consent_store_mock,
-    )
-    return client, device_codes, consent_store_mock
-
-
-MISSING_PROXY_OPS_DETAIL = {"detail": "Your account does not have MCP proxy access (mcp-proxy-ops)."}
-IDP_UNAVAILABLE_DETAIL = {"detail": "Identity provider is temporarily unavailable; retry later."}
-
-
-@pytest.mark.parametrize(
-    ("resolver_scopes", "resolver_error", "status_code", "detail", "device_status"),
-    [
-        pytest.param(["user-read"], None, 403, MISSING_PROXY_OPS_DETAIL, "denied", id="missing-scope"),
-        pytest.param(
-            None, UserNoLongerAuthorizedError("offboarded"), 403, MISSING_PROXY_OPS_DETAIL, "denied", id="offboarded"
-        ),
-        pytest.param(
-            None, AuthorizationLookupUnavailableError("idp down"), 503, IDP_UNAVAILABLE_DETAIL, "failed", id="idp-down"
-        ),
-    ],
-)
-def test_device_consent_approval_rejection_records_device_status(
-    pending_consent_store: Mock,
-    monkeypatch: pytest.MonkeyPatch,
-    resolver_scopes: list[str] | None,
-    resolver_error: Exception | None,
-    status_code: int,
-    detail: dict,
-    device_status: str,
-) -> None:
-    """A 403 marks the device code denied; a 503 (IdP outage) marks it failed, not denied."""
-    initiate_device_layer_a = AsyncMock()
-    monkeypatch.setattr("registry.api.v1.mcp.consent_routes.initiate_device_layer_a", initiate_device_layer_a)
-    resolver = _resolver_stub(scopes=resolver_scopes)
-    if resolver_error is not None:
-        resolver.resolve.side_effect = resolver_error
-    client, device_codes, consent_store_mock = _device_approval_fixture(pending_consent_store, resolver)
-
-    response = client.post("/mcp/consent/downstream", json={"nonce": "nonce-device"})
-
-    assert response.status_code == status_code
-    assert response.json() == detail
-    assert device_codes["dev-code-1"]["status"] == device_status
-    resolver.resolve.assert_awaited_once_with(USER_ID)
-    initiate_device_layer_a.assert_not_awaited()
-    consent_store_mock.grant_client_consent.assert_not_called()

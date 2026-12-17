@@ -307,15 +307,15 @@ class TokenGrantService:
         self,
         request: DeviceCodeTokenRequest,
     ) -> DeviceTokenResponse | JSONResponse:
+        client_error = await self._validate_client(request.client_id, request.client_secret, DEVICE_CODE_GRANT_TYPE)
+        if client_error is not None:
+            return client_error
+
         device_data = await self._store.get_device_code(request.device_code)
         if not device_data:
             return _oauth_error("invalid_grant", "device_code not found")
         if device_data["client_id"] != request.client_id:
             return _oauth_error("invalid_client", "client_id mismatch")
-
-        client_error = await self._validate_client(request.client_id, request.client_secret, DEVICE_CODE_GRANT_TYPE)
-        if client_error is not None:
-            return client_error
 
         issued_at = int(time.time())
         if issued_at > device_data["expires_at"]:

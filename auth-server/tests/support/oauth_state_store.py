@@ -135,28 +135,6 @@ class InMemoryOAuthStateStore(OAuthStateStoreProtocol):
     async def consume_device_code(self, device_code: str) -> dict[str, Any] | None:
         return self.device_codes_storage.pop(device_code, None)
 
-    async def consume_device_code_and_save_refresh_token(
-        self,
-        device_code: str,
-        refresh_token: str,
-        refresh_data: dict[str, Any],
-        *,
-        expected_client_id: str,
-        expected_user_id: str,
-        expected_server_path: str,
-    ) -> dict[str, Any] | None:
-        device = self.device_codes_storage.get(device_code)
-        if (
-            not device
-            or device.get("status") != "approved"
-            or device.get("client_id") != expected_client_id
-            or device.get("user_id") != expected_user_id
-            or device.get("server_path") != expected_server_path
-        ):
-            return None
-        await self.save_refresh_token(refresh_token, refresh_data)
-        return self.device_codes_storage.pop(device_code)
-
 
 test_oauth_state_store = InMemoryOAuthStateStore()
 registered_clients = test_oauth_state_store.registered_clients

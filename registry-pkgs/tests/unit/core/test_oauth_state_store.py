@@ -274,74 +274,6 @@ async def test_consume_device_code_is_single_use(store: OAuthStateStore) -> None
     assert await store.get_device_code("device-1") is None
 
 
-async def test_atomically_consumes_approved_device_and_saves_refresh_token(
-    store: OAuthStateStore,
-    redis_client: FakeAsyncRedis,
-) -> None:
-    await store.save_device_code(
-        "device-1",
-        {
-            "status": "approved",
-            "client_id": "client-1",
-            "user_id": "user-1",
-            "server_path": "github",
-        },
-        600,
-    )
-
-    consumed = await store.consume_device_code_and_save_refresh_token(
-        "device-1",
-        "refresh-1",
-        {"client_id": "client-1", "user_id": "user-1", "server_path": "github"},
-        expected_client_id="client-1",
-        expected_user_id="user-1",
-        expected_server_path="github",
-    )
-
-    assert consumed is not None
-    assert consumed["status"] == "approved"
-    assert await store.get_device_code("device-1") is None
-    refresh_data = await store.get_refresh_token("refresh-1")
-    assert refresh_data is not None
-    assert refresh_data["client_id"] == "client-1"
-    assert "expires_at" in refresh_data
-    assert (
-        REFRESH_TOKEN_TTL_SECONDS - 1
-        <= await redis_client.ttl("jarvis-auth-server-test:oauth:refresh:refresh-1")
-        <= REFRESH_TOKEN_TTL_SECONDS
-    )
-
-
-@pytest.mark.parametrize(
-    ("field", "changed"),
-    [
-        ("status", "denied"),
-        ("client_id", "another-client"),
-        ("user_id", "another-user"),
-        ("server_path", "another-server"),
-    ],
-)
-async def test_atomic_device_issue_preserves_code_when_binding_changed(
-    store: OAuthStateStore, field: str, changed: str
-) -> None:
-    device = {"status": "approved", "client_id": "client-1", "user_id": "user-1", "server_path": "github"}
-    device[field] = changed
-    await store.save_device_code("device-1", device, 600)
-
-    consumed = await store.consume_device_code_and_save_refresh_token(
-        "device-1",
-        "refresh-1",
-        {"client_id": "client-1", "user_id": "user-1", "server_path": "github"},
-        expected_client_id="client-1",
-        expected_user_id="user-1",
-        expected_server_path="github",
-    )
-
-    assert consumed is None
-    assert await store.get_device_code("device-1") == device
-    assert await store.get_refresh_token("refresh-1") is None
-
-
 @pytest.mark.parametrize("ttl_value", [-2, -1, 0])
 async def test_update_device_code_returns_false_when_ttl_is_not_positive(
     store: OAuthStateStore,
@@ -417,22 +349,12 @@ async def test_downstream_oauth_state_store_composes_client_and_refresh_stores(r
     downstream_store = DownstreamOAuthStateStore(
         client_store=client_store,
         refresh_token_store=refresh_store,
-        device_store=refresh_store,
     )
 
     await client_store.save_client("client-1", {"client_id": "client-1", "token_endpoint_auth_method": "none"})
     await downstream_store.save_refresh_token("rt-1", {"client_id": "client-1", "user_id": "u1"})
-    await downstream_store.save_device_authorization(
-        "device-1",
-        "ABCD-EFGH",
-        {"client_id": "client-1", "status": "pending"},
-        900,
-    )
 
     assert await downstream_store.get_client("client-1") is not None
     assert (await downstream_store.get_refresh_token("rt-1"))["user_id"] == "u1"
-    assert await downstream_store.get_user_code("ABCD-EFGH") == "device-1"
-    assert (await downstream_store.get_device_code("device-1"))["status"] == "pending"
     assert await redis_client.exists("jarvis-auth-server:oauth:client:client-1")
     assert await redis_client.exists("jarvis-registry:oauth:refresh:rt-1")
-    assert await redis_client.exists("jarvis-registry:oauth:device:device-1")

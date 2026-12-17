@@ -10,7 +10,6 @@ A user can sign in to that account in another browser.
 |---|---|
 | Registry frontend, `GET /api/v1/mcp/{server_id}/oauth/initiate` | The browser opens the Registry success page. |
 | Downstream MCP client, `GET /api/v1/mcp/downstream/oauth/authorize/{user_id}/{server_path}` | Registry returns a new downstream authorization code and the client's state to its registered redirect URI. |
-| Device authorization after consent | Registry marks the associated device code approved for the polling client and shows the success page. |
 | Gateway request requiring reauthorization | The interactive client opens the authorization URL in a browser. After success the user can return to the client and retry the tool call. |
 
 ## Session and permissions
@@ -38,13 +37,12 @@ The provider returns the original `state` and either an authorization `code` or 
 1. Registry decodes the state and loads the saved flow. If the flow exists, its user ID must
    match the authenticated Registry user **before** handling provider errors, missing codes,
    completed flows or token exchange. A mismatch returns the local `account_mismatch` page.
-   It leaves the pending flow available to its owner, skips device approval and never redirects
+   It leaves the pending flow available to its owner and never redirects
    to a downstream client.
 2. For a provider error or missing code, Registry checks the pending status, expiry and full
    state before recording failure or relaying the error to a client. Missing, expired or
    unverifiable flows cannot supply a client redirect.
-3. A retry of a completed flow with a code can finish device approval and show local success
-   without another exchange. An expired device code does not undo upstream authorization.
+3. A retry of a completed flow with a code shows local success without another exchange.
 4. For a new exchange the service independently checks the flow ID, exact state, owner,
    expiry and metadata. It exchanges the code using PKCE and stores the tokens for the
    initiating user and server. The route reloads the flow and checks ownership again before
@@ -56,7 +54,7 @@ Registry uses `307` for the following destinations after authentication. Query v
 
 | Result | Destination |
 |---|---|
-| Registry, device or gateway success | `/oauth-callback?type=success&serverPath={server_path}`. Gateway flows can append `clientBranding` for a supported client deep link. |
+| Registry or gateway success | `/oauth-callback?type=success&serverPath={server_path}`. Gateway flows can append `clientBranding` for a supported client deep link. |
 | Completed-flow retry | `/oauth-callback?type=success&serverPath={server_path}` |
 | Local failure | `/oauth-callback?type=error&serverPath={server_path}&error={error}` |
 | Downstream client success | The client's verified `redirect_uri` with a fresh downstream `code` and its original `state`. The client redeems this code at the downstream token endpoint. |
