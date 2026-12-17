@@ -1292,6 +1292,12 @@ treat them as interchangeable.
 - `cancel` additionally calls `agno.run.cancel.acancel_run(run_id)` via the
   `MongoBackedCancellationManager`, so any agno-internal code path that checks
   `raise_if_cancelled` also stops.
+- `resume` re-checks the run-time executor ACL rule for the run's principal
+  (`triggering_user_id`) before the paused run continues. The `/resume` request
+  itself still returns 200. If the principal lost VIEW on a referenced MCP server,
+  A2A agent, or enabled A2A pool member during the pause, or was deleted, or the
+  ACL lookup is unavailable, the run transitions to `FAILED` (even on an
+  `onError: skip` step) and no further step executes.
 
 ### `/retry`
 
