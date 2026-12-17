@@ -214,8 +214,10 @@ async def _prepare_grant(
     *,
     stored_grant_id: str | None = LEGACY_CONSENT_GRANT_ID,
     presented_grant_id: str | None = None,
-    client_id: str = "mcp-client-identity",
+    client_id: str | None = None,
 ) -> tuple[TokenGrantService, OAuthTokenRequest]:
+    if client_id is None:
+        client_id = REGISTRY_CLI_CLIENT_ID if kind == DEVICE_CODE_GRANT_TYPE else "mcp-client-identity"
     store = InMemoryOAuthStateStore()
     await store.save_client(client_id, {"grant_types": [kind], "token_endpoint_auth_method": "none"})
     context = {"client_id": client_id, "expires_at": int(time.time()) + 600}
@@ -243,7 +245,7 @@ async def _prepare_grant(
             {
                 **context,
                 "mapped_user": user_info,
-                "resolved_scope": ["mcp-proxy-ops"],
+                "resolved_scope": ["skills-read"],
                 "status": "approved",
                 "user_code": "USER-CODE",
             },
@@ -253,10 +255,11 @@ async def _prepare_grant(
     else:
         await store.save_refresh_token("refresh", {**context, "user_info": user_info, "scope": "mcp-proxy-ops"})
         request = RefreshTokenRequest(grant_type=kind, client_id=client_id, refresh_token="refresh")
+    default_scopes = ["skills-read"] if client_id == REGISTRY_CLI_CLIENT_ID else ["mcp-proxy-ops"]
     return TokenGrantService(
         store,
         Mock(spec=ConsentStore, **{"get_client_grant_id.return_value": stored_grant_id}),
-        _stub_resolver(),
+        _stub_resolver(scopes=default_scopes),
     ), request
 
 
@@ -410,7 +413,8 @@ async def test_grants_preserve_stored_identity_in_access_and_refresh_tokens(kind
     assert claims["sub"] == claims["user_id"] == user_info["user_id"]
     assert claims["preferred_username"] == user_info["username"]
     assert claims["email"] == email
-    assert claims["scope"] == response.scope == "mcp-proxy-ops"
+    expected_scope = "skills-read" if kind == DEVICE_CODE_GRANT_TYPE else "mcp-proxy-ops"
+    assert claims["scope"] == response.scope == expected_scope
     if kind == REFRESH_TOKEN_GRANT_TYPE:
         assert "name" not in claims
         assert "idp_id" not in claims
@@ -454,7 +458,10 @@ async def test_refresh_without_consent_does_not_mint_or_rotate() -> None:
 @pytest.mark.parametrize("kind", [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE])
 async def test_grants_reject_wrong_client_without_minting(kind: str) -> None:
     service, request = await _prepare_grant(kind, {"user_id": "user-123", "username": "user"})
-    request.client_id = "other-client"
+    if kind == DEVICE_CODE_GRANT_TYPE:
+        service._store.device_codes_storage["device"]["client_id"] = "other-client"
+    else:
+        request.client_id = "other-client"
     with patch.object(service, "_mint_response") as mint:
         response = await service.exchange(request)
     assert response.status_code == 400
@@ -595,3 +602,18 @@ async def test_refresh_never_widens_scopes_after_promotion() -> None:
     assert response.scope == "mcp-proxy-ops"
     claims = verify_managed_agent_token(service._token_config, response.access_token)
     assert claims["groups"] == ["jarvis-registry-admin"]
+
+
+@pytest.mark.parametrize("client_id", ["mcp-client-legacy", "a2a-client-legacy"])
+async def test_device_code_grant_rejects_dcr_client_even_when_registered(client_id: str) -> None:
+    service, request = await _prepare_grant(
+        DEVICE_CODE_GRANT_TYPE,
+        {"user_id": "user-123", "username": "user"},
+        client_id=client_id,
+    )
+
+    response = await service.exchange(request)
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"] == "unauthorized_client"

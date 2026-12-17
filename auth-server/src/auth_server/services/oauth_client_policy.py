@@ -34,6 +34,17 @@ async def resolve_client_metadata(client_id: str, store: OAuthStateStoreProtocol
     return await store.get_client(client_id)
 
 
+def is_grant_allowed_for_client_category(
+    client_id: str,
+    grant_type: str,
+    config: JwtTokenConfig,
+) -> bool:
+    """Return True iff the client's resolved category policy permits ``grant_type``."""
+    category = resolve_client_category(client_id, config)
+    policy = get_client_policy(category)
+    return policy is not None and grant_type in policy.allowed_grant_types
+
+
 async def resolve_authorized_client_metadata(
     client_id: str,
     client_secret: str | None,
@@ -57,9 +68,7 @@ async def resolve_authorized_client_metadata(
     if metadata is None:
         return ClientAuthorizationResult(False, False)
 
-    category = resolve_client_category(client_id, config)
-    policy = get_client_policy(category)
-    if policy is None or grant_type not in policy.allowed_grant_types:
+    if not is_grant_allowed_for_client_category(client_id, grant_type, config):
         return ClientAuthorizationResult(True, False)
 
     return ClientAuthorizationResult(True, grant_type in (metadata.get("grant_types") or []))

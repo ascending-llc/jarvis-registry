@@ -145,8 +145,8 @@ async def _seed_legacy_client_without_device_grant() -> None:
 def _start_device_flow(
     test_client: TestClient,
     *,
-    client_id: str = "mcp-client-test",
-    scope: str | None = "mcp-proxy-ops",
+    client_id: str = "jarvis-registry-cli",
+    scope: str | None = "skills-read",
 ) -> dict[str, str | int]:
     data = {"client_id": client_id}
     if scope is not None:
@@ -157,7 +157,7 @@ def _start_device_flow(
     return response.json()
 
 
-def _approve_device_directly(device_code: str, resolved_scope: str = "mcp-proxy-ops") -> None:
+def _approve_device_directly(device_code: str, resolved_scope: str = "skills-read") -> None:
     device_data = dict(device_codes_storage[device_code])
     device_data["status"] = "approved"
     device_data["mapped_user"] = {
@@ -178,7 +178,7 @@ def _approve_device_directly(device_code: str, resolved_scope: str = "mcp-proxy-
 class TestDynamicClientRegistration:
     """Integration tests for RFC 7591 Dynamic Client Registration."""
 
-    def test_register_client_includes_device_grant_by_default(self, test_client: TestClient, clear_device_storage):
+    def test_register_client_excludes_device_grant_by_default(self, test_client: TestClient, clear_device_storage):
         response = test_client.post(
             f"{API_PREFIX}/oauth2/register",
             json={"redirect_uris": ["https://example.com/callback"]},
@@ -187,10 +187,25 @@ class TestDynamicClientRegistration:
         assert response.status_code == 200
         data = response.json()
         assert data["client_id"].startswith("mcp-client-")
-        assert data["grant_types"] == ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE]
+        assert data["grant_types"] == ["authorization_code", "refresh_token"]
+        assert DEVICE_CODE_GRANT_TYPE not in data["grant_types"]
         assert data["response_types"] == ["code"]
         assert data["token_endpoint_auth_method"] == "none"
         assert data["client_id"] in registered_clients
+
+    def test_register_client_strips_requested_device_grant(self, test_client: TestClient, clear_device_storage):
+        response = test_client.post(
+            f"{API_PREFIX}/oauth2/register",
+            json={
+                "redirect_uris": ["https://example.com/callback"],
+                "grant_types": ["authorization_code", DEVICE_CODE_GRANT_TYPE],
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["grant_types"] == ["authorization_code"]
+        assert DEVICE_CODE_GRANT_TYPE not in data["grant_types"]
 
     def test_register_client_full_metadata_persists_declared_grant_types(
         self,
@@ -369,12 +384,27 @@ class TestA2ADynamicClientRegistration:
         assert response.status_code == 200
         data = response.json()
         assert data["client_id"].startswith("a2a-client-")
-        assert data["grant_types"] == ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE]
+        assert data["grant_types"] == ["authorization_code", "refresh_token"]
+        assert DEVICE_CODE_GRANT_TYPE not in data["grant_types"]
         assert data["response_types"] == ["code"]
         assert data["token_endpoint_auth_method"] == "none"
         assert data["scope"] == "a2a-proxy-ops"
         assert data["client_name"] == "A2A Client"
         assert data["client_id"] in registered_clients
+
+    def test_register_a2a_client_strips_requested_device_grant(self, test_client: TestClient, clear_device_storage):
+        response = test_client.post(
+            f"{API_PREFIX}/oauth2/register/a2a",
+            json={
+                "redirect_uris": ["https://example.com/callback"],
+                "grant_types": ["authorization_code", DEVICE_CODE_GRANT_TYPE],
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["grant_types"] == ["authorization_code"]
+        assert DEVICE_CODE_GRANT_TYPE not in data["grant_types"]
 
     def test_register_a2a_client_full_metadata(self, test_client: TestClient, clear_device_storage):
         response = test_client.post(
@@ -960,7 +990,7 @@ class TestDeviceFlowRoutes:
     def test_device_authorization_success(self, test_client: TestClient, clear_device_storage):
         response = test_client.post(
             f"{API_PREFIX}/oauth2/device/code",
-            data={"client_id": "mcp-client-test", "scope": "mcp-proxy-ops"},
+            data={"client_id": "jarvis-registry-cli", "scope": "skills-read"},
         )
 
         assert response.status_code == 200
@@ -975,10 +1005,35 @@ class TestDeviceFlowRoutes:
         assert data["user_code"] in data["verification_uri_complete"]
 
         stored = device_codes_storage[data["device_code"]]
-        assert stored["scope"] == "mcp-proxy-ops"
+        assert stored["scope"] == "skills-read"
         assert stored["mapped_user"] is None
         assert stored["resolved_scope"] is None
         assert "token" not in stored
+
+    @pytest.mark.parametrize("client_id", ["mcp-client-legacy-device", "a2a-client-legacy-device"])
+    async def test_device_authorization_rejects_preexisting_dcr_client_with_device_grant(
+        self,
+        test_client: TestClient,
+        clear_device_storage,
+        client_id: str,
+    ):
+        await test_oauth_state_store.save_client(
+            client_id,
+            {
+                "client_id": client_id,
+                "client_name": "Legacy DCR Client",
+                "grant_types": ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+
+        response = test_client.post(f"{API_PREFIX}/oauth2/device/code", data={"client_id": client_id})
+
+        assert response.status_code == 400
+        assert response.json()["error"] == "unauthorized_client"
+        assert device_codes_storage == {}
+        assert user_codes_storage == {}
 
     async def test_device_authorization_rejects_client_without_device_grant(
         self,
@@ -1192,7 +1247,7 @@ class TestDeviceFlowRoutes:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1210,7 +1265,7 @@ class TestDeviceFlowRoutes:
                 data={
                     "grant_type": DEVICE_CODE_GRANT_TYPE,
                     "device_code": "device-code",
-                    "client_id": "mcp-client-test",
+                    "client_id": "jarvis-registry-cli",
                 },
             )
 
@@ -1226,7 +1281,7 @@ class TestDeviceFlowRoutes:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1242,7 +1297,7 @@ class TestDeviceFlowRoutes:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1250,23 +1305,15 @@ class TestDeviceFlowRoutes:
         assert response.json()["error"] == "expired_token"
 
     async def test_device_token_client_mismatch(self, test_client: TestClient, clear_device_storage):
-        await test_oauth_state_store.save_client(
-            "client-2",
-            {
-                "client_id": "client-2",
-                "grant_types": ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "none",
-            },
-        )
         data = _start_device_flow(test_client)
+        device_codes_storage[data["device_code"]]["client_id"] = "other-client"
 
         response = test_client.post(
             f"{API_PREFIX}/oauth2/token",
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "client-2",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1280,7 +1327,7 @@ class TestDeviceFlowRoutes:
         test_client: TestClient,
         clear_device_storage,
     ):
-        mock_mint_token.return_value = MintedManagedAgentToken("mock-access-token", "mcp-proxy-ops")
+        mock_mint_token.return_value = MintedManagedAgentToken("mock-access-token", "skills-read")
         _configure_identity_service(test_client)
         data = _start_device_flow(test_client)
         _approve_device_directly(str(data["device_code"]))
@@ -1290,7 +1337,7 @@ class TestDeviceFlowRoutes:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1299,7 +1346,7 @@ class TestDeviceFlowRoutes:
         assert token_data["access_token"] == "mock-access-token"
         assert token_data["token_type"] == "Bearer"
         assert token_data["expires_in"] == 3600
-        assert token_data["scope"] == "mcp-proxy-ops"
+        assert token_data["scope"] == "skills-read"
         assert token_data["refresh_token"] in refresh_tokens_storage
         assert refresh_tokens_storage[token_data["refresh_token"]]["scope"] == token_data["scope"]
         assert data["device_code"] not in device_codes_storage
@@ -1316,7 +1363,7 @@ class TestDeviceFlowRoutes:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
         assert second_response.status_code == 400
@@ -1339,7 +1386,7 @@ class TestDeviceFlowRoutes:
                 data={
                     "grant_type": DEVICE_CODE_GRANT_TYPE,
                     "device_code": data["device_code"],
-                    "client_id": "mcp-client-test",
+                    "client_id": "jarvis-registry-cli",
                 },
             )
 
@@ -1348,79 +1395,56 @@ class TestDeviceFlowRoutes:
         assert response.json()["error"] == "invalid_grant"
         assert data["device_code"] in device_codes_storage
 
-    async def test_device_token_rejects_invalid_client_secret(
-        self, test_client: TestClient, clear_device_storage: None, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize("client_id", ["mcp-client-legacy-device", "a2a-client-legacy-device"])
+    async def test_device_token_rejects_preexisting_dcr_client_with_device_grant(
+        self, test_client: TestClient, clear_device_storage: None, client_id: str
     ) -> None:
-        """A client_secret_post-registered device client must present its registered secret."""
+        """A DCR client registered before AS-2090 with device_code is rejected at the token endpoint."""
         await test_oauth_state_store.save_client(
-            "mcp-client-confidential",
+            client_id,
             {
-                "client_id": "mcp-client-confidential",
-                "client_secret": "correct-secret",
+                "client_id": client_id,
                 "grant_types": ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE],
                 "response_types": ["code"],
-                "token_endpoint_auth_method": "client_secret_post",
+                "token_endpoint_auth_method": "none",
             },
         )
-        data = _start_device_flow(test_client, client_id="mcp-client-confidential")
-        _approve_device_directly(str(data["device_code"]))
+        await test_oauth_state_store.save_device_code(
+            "legacy-device-code",
+            {
+                "client_id": client_id,
+                "status": "approved",
+                "expires_at": int(time.time()) + 600,
+                "mapped_user": {"user_id": "user-123", "username": "test-user", "groups": []},
+                "resolved_scope": ["mcp-proxy-ops"],
+            },
+            600,
+        )
 
         response = test_client.post(
             f"{API_PREFIX}/oauth2/token",
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
-                "device_code": data["device_code"],
-                "client_id": "mcp-client-confidential",
-                "client_secret": "wrong-secret",
+                "device_code": "legacy-device-code",
+                "client_id": client_id,
             },
         )
 
         assert response.status_code == 400
-        assert response.json()["error"] == "invalid_client"
-        assert data["device_code"] in device_codes_storage
-        assert any(
-            "mcp-client-confidential" in message and DEVICE_CODE_GRANT_TYPE in message and "invalid_client" in message
-            for message in caplog.messages
-        )
-        assert "wrong-secret" not in caplog.text
-        assert "correct-secret" not in caplog.text
+        assert response.json()["error"] == "unauthorized_client"
+        assert "legacy-device-code" in device_codes_storage
 
-    @patch("auth_server.services.token_grant_service.mint_managed_agent_token_with_scope")
-    async def test_device_token_accepts_valid_client_secret(
-        self,
-        mock_mint_token,
-        test_client: TestClient,
-        clear_device_storage,
-    ):
-        """A client_secret_post-registered device client mints a token when its secret matches."""
-        mock_mint_token.return_value = MintedManagedAgentToken("mock-access-token", "mcp-proxy-ops")
-        await test_oauth_state_store.save_client(
-            "mcp-client-confidential",
-            {
-                "client_id": "mcp-client-confidential",
-                "client_secret": "correct-secret",
-                "grant_types": ["authorization_code", "refresh_token", DEVICE_CODE_GRANT_TYPE],
-                "response_types": ["code"],
-                "token_endpoint_auth_method": "client_secret_post",
-            },
-        )
-        _configure_identity_service(test_client)
-        data = _start_device_flow(test_client, client_id="mcp-client-confidential")
-        _approve_device_directly(str(data["device_code"]))
-
-        response = test_client.post(
+        # Even without a stored device_code, client/category policy rejects before touching device state.
+        missing_code_response = test_client.post(
             f"{API_PREFIX}/oauth2/token",
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
-                "device_code": data["device_code"],
-                "client_id": "mcp-client-confidential",
-                "client_secret": "correct-secret",
+                "device_code": "nonexistent-device-code",
+                "client_id": client_id,
             },
         )
-
-        assert response.status_code == 200
-        assert response.json()["access_token"] == "mock-access-token"
-        mock_mint_token.assert_called_once()
+        assert missing_code_response.status_code == 400
+        assert missing_code_response.json()["error"] == "unauthorized_client"
 
 
 @pytest.mark.integration
@@ -1533,7 +1557,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1581,7 +1605,7 @@ class TestDeviceFlowCallbackAndConsent:
             data={
                 "grant_type": DEVICE_CODE_GRANT_TYPE,
                 "device_code": data["device_code"],
-                "client_id": "mcp-client-test",
+                "client_id": "jarvis-registry-cli",
             },
         )
 
@@ -1606,7 +1630,7 @@ class TestDeviceFlowCallbackAndConsent:
         }
         test_client.app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
         _configure_identity_service(test_client)
-        grant_id = await test_consent_store.grant_client_consent("user-123", "mcp-client-test")
+        grant_id = await test_consent_store.grant_client_consent("user-123", "jarvis-registry-cli")
         data = _start_device_flow(test_client, scope="servers-read")
         verify_response = test_client.post(
             f"{API_PREFIX}/oauth2/device/verify",
@@ -1697,8 +1721,8 @@ class TestDeviceFlowCallbackAndConsent:
                     "groups": [],
                     "user_id": "user-123",
                 },
-                "resolved_scopes": ["servers-read"],
-                "session_data": {"client_id": "mcp-client-test"},
+                "resolved_scopes": ["skills-read"],
+                "session_data": {"client_id": "jarvis-registry-cli"},
             },
         )
 
@@ -1711,10 +1735,10 @@ class TestDeviceFlowCallbackAndConsent:
         assert response.status_code == 200
         assert "Your device is connected" in response.text
         assert device_codes_storage[data["device_code"]]["status"] == "approved"
-        assert ("user-123", "mcp-client-test") in test_consent_store.client_consents
+        assert ("user-123", "jarvis-registry-cli") in test_consent_store.client_consents
         assert device_codes_storage[data["device_code"]][
             "consent_grant_id"
-        ] == await test_consent_store.get_client_grant_id("user-123", "mcp-client-test")
+        ] == await test_consent_store.get_client_grant_id("user-123", "jarvis-registry-cli")
 
     @pytest.mark.usefixtures("clear_device_storage")
     async def test_approve_device_consent_when_code_expires_during_update(self, test_client: TestClient) -> None:
@@ -1726,8 +1750,8 @@ class TestDeviceFlowCallbackAndConsent:
                 "flow_type": "device",
                 "device_code": device_code,
                 "mapped_user": {"user_id": "user-123"},
-                "resolved_scopes": ["servers-read"],
-                "session_data": {"client_id": "mcp-client-test"},
+                "resolved_scopes": ["skills-read"],
+                "session_data": {"client_id": "jarvis-registry-cli"},
             },
         )
         test_client.cookies.set("oauth2_consent_nonce", nonce)
@@ -1751,8 +1775,8 @@ class TestDeviceFlowCallbackAndConsent:
                 "flow_type": "device",
                 "device_code": data["device_code"],
                 "mapped_user": {"user_id": "user-123"},
-                "resolved_scopes": ["servers-read"],
-                "session_data": {"client_id": "mcp-client-test"},
+                "resolved_scopes": ["skills-read"],
+                "session_data": {"client_id": "jarvis-registry-cli"},
             },
         )
 

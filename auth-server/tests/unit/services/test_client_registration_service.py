@@ -88,7 +88,7 @@ async def test_register_defaults_to_policy_grant_types_when_omitted(
         ip_address="127.0.0.1",
     )
 
-    expected = [AUTHORIZATION_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE]
+    expected = [AUTHORIZATION_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE]
     assert response.grant_types == expected
     assert store.registered_clients[response.client_id]["grant_types"] == expected
 
@@ -101,10 +101,11 @@ async def test_register_orders_and_deduplicates_supported_grant_types(
         ClientRegistrationRequest(
             redirect_uris=["https://example.com/callback"],
             grant_types=[
+                REFRESH_TOKEN_GRANT_TYPE,
                 DEVICE_CODE_GRANT_TYPE,
                 "client_credentials",
                 AUTHORIZATION_CODE_GRANT_TYPE,
-                DEVICE_CODE_GRANT_TYPE,
+                REFRESH_TOKEN_GRANT_TYPE,
             ],
         ),
         category=ClientCategory.MCP_DCR,
@@ -112,7 +113,7 @@ async def test_register_orders_and_deduplicates_supported_grant_types(
         ip_address="127.0.0.1",
     )
 
-    expected = [AUTHORIZATION_CODE_GRANT_TYPE, DEVICE_CODE_GRANT_TYPE]
+    expected = [AUTHORIZATION_CODE_GRANT_TYPE, REFRESH_TOKEN_GRANT_TYPE]
     assert response.grant_types == expected
     assert store.registered_clients[response.client_id]["grant_types"] == expected
 

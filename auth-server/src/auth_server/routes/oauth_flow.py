@@ -73,6 +73,9 @@ from ..providers.base import AuthProvider
 from ..providers.google import GoogleDomainNotAllowedError, GoogleEmailNotVerifiedError
 from ..services.client_registration_service import ClientRegistrationError, ClientRegistrationService
 from ..services.oauth_client_policy import (
+    is_grant_allowed_for_client_category,
+)
+from ..services.oauth_client_policy import (
     is_registry_client as _is_registry_client,
 )
 from ..services.oauth_client_policy import (
@@ -507,8 +510,11 @@ async def device_authorization(
         if client_error is not None:
             return client_error
 
-        client_metadata = await _resolve_client_metadata(client_id, store) or {}
-        if DEVICE_CODE_GRANT_TYPE not in (client_metadata.get("grant_types") or []):
+        if not is_grant_allowed_for_client_category(
+            client_id, DEVICE_CODE_GRANT_TYPE, settings.jwt_token_config
+        ) or DEVICE_CODE_GRANT_TYPE not in ((await _resolve_client_metadata(client_id, store)) or {}).get(
+            "grant_types", []
+        ):
             return oauth_error_response(
                 "unauthorized_client",
                 "client is not registered for the device_code grant type",

@@ -7,6 +7,7 @@ from tests.support.oauth_state_store import InMemoryOAuthStateStore
 
 from auth_server.core.config import settings
 from auth_server.services.oauth_client_policy import (
+    is_grant_allowed_for_client_category,
     resolve_authorized_client_metadata,
     resolve_client_metadata,
 )
@@ -138,7 +139,7 @@ class TestResolveAuthorizedClientMetadata:
 
     async def test_dcr_grant_requires_category_policy_and_registered_metadata(self) -> None:
         store = InMemoryOAuthStateStore()
-        await store.save_client("mcp-client-y", {"grant_types": ["authorization_code"]})
+        await store.save_client("mcp-client-y", {"grant_types": ["authorization_code", DEVICE_CODE_GRANT_TYPE]})
 
         authorized = await resolve_authorized_client_metadata(
             "mcp-client-y", None, "authorization_code", store, settings.jwt_token_config
@@ -154,3 +155,23 @@ class TestResolveAuthorizedClientMetadata:
         assert unauthorized.credentials_valid is True
         assert unauthorized.grant_authorized is False
         assert unknown.credentials_valid is False
+
+
+class TestIsGrantAllowedForClientCategory:
+    @pytest.mark.parametrize(
+        ("client_id", "grant_type", "expected"),
+        [
+            (REGISTRY_CLI_CLIENT_ID, DEVICE_CODE_GRANT_TYPE, True),
+            (REGISTRY_CLI_CLIENT_ID, "refresh_token", True),
+            (REGISTRY_CLI_CLIENT_ID, "authorization_code", False),
+            ("mcp-client-abc", "authorization_code", True),
+            ("mcp-client-abc", "refresh_token", True),
+            ("mcp-client-abc", DEVICE_CODE_GRANT_TYPE, False),
+            ("a2a-client-xyz", "authorization_code", True),
+            ("a2a-client-xyz", DEVICE_CODE_GRANT_TYPE, False),
+            (CLAUDE_DESKTOP_CLIENT_ID, DEVICE_CODE_GRANT_TYPE, False),
+            ("unknown-client", DEVICE_CODE_GRANT_TYPE, False),
+        ],
+    )
+    def test_category_grant_policy(self, client_id: str, grant_type: str, expected: bool) -> None:
+        assert is_grant_allowed_for_client_category(client_id, grant_type, settings.jwt_token_config) is expected

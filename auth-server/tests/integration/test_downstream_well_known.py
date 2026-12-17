@@ -56,7 +56,7 @@ def test_downstream_as_metadata_issuer_and_endpoints(test_client: TestClient):
     assert body["issuer"] == downstream_mcp_issuer(settings.jwt_issuer, USER_ID, "github")
     assert body["authorization_endpoint"].endswith(f"/downstream/oauth/authorize/{USER_ID}/github")
     assert body["token_endpoint"].endswith(f"/downstream/oauth/token/{USER_ID}/github")
-    assert body["device_authorization_endpoint"].endswith(f"/downstream/oauth/device/{USER_ID}/github")
+    assert "device_authorization_endpoint" not in body
     assert body["jwks_uri"] == f"{settings.jwt_issuer}/.well-known/jwks.json"
     assert body["code_challenge_methods_supported"] == ["S256"]
 
@@ -65,9 +65,8 @@ def test_downstream_as_metadata_advertises_refresh_token_grant(test_client: Test
     # RFC 8414 §2: absent grant_types_supported implies authorization_code only — a strict MCP
     # client would not attempt refresh_token. The field must be present and include refresh_token.
     body = test_client.get(f"/.well-known/oauth-authorization-server/proxy/server/oauth/{USER_ID}/github").json()
-    assert "refresh_token" in body["grant_types_supported"]
-    assert "authorization_code" in body["grant_types_supported"]
-    assert DEVICE_CODE_GRANT_TYPE in body["grant_types_supported"]
+    assert body["grant_types_supported"] == ["authorization_code", "refresh_token"]
+    assert DEVICE_CODE_GRANT_TYPE not in body["grant_types_supported"]
 
 
 def test_downstream_as_metadata_advertises_public_client_auth_method(test_client: TestClient):
