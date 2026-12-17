@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-16T14:37:27Z
+Last updated: 2026-12-17T02:29:08Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -1925,8 +1925,8 @@ Rather than building its own identity store, the auth server is designed to fede
 
 The auth server implements standard OIDC and OAuth 2.0 flows:
 
-- **Authorization Code Flow** — for browser-based users logging into the Jarvis Registry UI
-- **Device Authorization Flow** — for CLI tools and headless AI agents
+- **Authorization Code Flow (with PKCE)** — for browser-based users logging into the Jarvis Registry UI, as well as MCP and A2A clients
+- **Device Authorization Flow** — for the Jarvis Registry CLI
 - **Client Credentials Flow(Roadmap)** — for machine-to-machine (M2M) service accounts and AI copilots
 - **Token Refresh** — automatic access token renewal via refresh tokens, without re-authentication
 
@@ -3330,7 +3330,7 @@ Use a nonproduction Registry, an approved private GitHub test repository, and th
 
 | Identity | Access for this exercise |
 | --- | --- |
-| Owner | Creates and manages the GitHub source, imports the skill, and manages sharing |
+| Owner | A Registry administrator with `skill-sync-write` who creates and manages the GitHub source, imports the skill, and manages sharing |
 | Developer A | Has a direct Viewer grant on the imported skill |
 | Developer B | Has no direct, group, or public grant on that skill |
 
@@ -3575,7 +3575,7 @@ Incoming Request
 - **JWT Bearer token** — signed HS256 or RS256 token issued by the auth server or a trusted IdP (Keycloak, Cognito, Entra ID). Verified via `verify_access_token()` / `decode_jwt()`.
 - **Session cookies** (`jarvis_registry_session` and `jarvis_registry_refresh` by default) — for browser users who went through the OAuth2 login flow. These cookie names are configurable via application settings, so deployed environments may use different names.
 
-On success, identity and group membership are stored in `request.state.user` as a `UserContextDict`. Public paths (health check, OAuth callbacks, login) are exempted and never reach the layers below.
+On success, identity and group membership are stored in `request.state.user` as a `UserContextDict`. Public paths include health checks and the Registry login redirect. The [MCP OAuth callback](mcp-oauth-callback-api.md) and [GitHub skill sync callback](skill-sync-source-api.md#8-oauth-callback) require a Registry session. A browser without a valid session goes through login before Registry checks the endpoint scope and flow owner.
 
 Identity provider setup: [Entra ID Implementation](entra-id-implementation.md) | [`docs/cognito.md`](../cognito.md)
 
@@ -3686,6 +3686,9 @@ Each scope maps to one or more API endpoints. `ScopePermissionMiddleware` compil
 | `federations-read` | List/get federations |
 | `federations-write` | Manage and sync federations (admin only) |
 | `federations-share` | Manage ACLs on federations (admin only) |
+| `skills-read` | Read skills, accessible sync sources and their jobs |
+| `skills-write` | Create, edit, scan, toggle and delete individual skills |
+| `skill-sync-write` | Manage [GitHub sync sources](skill-sync-source-api.md#access-control), test connections, sync, share and complete GitHub OAuth (admin only) |
 | `servers-share` | Manage ACL on MCP server resources |
 | `agents-share` | Manage ACL on A2A agent resources |
 | `acl-read` | Search principals, read resource permissions |
