@@ -251,7 +251,7 @@ or a Helm upgrade / pod restart is needed to pick up the change).
 - [ ] A login attempt from outside `famulei.us` is rejected cleanly.
 - [ ] A famulei.us test group, shared to a resource via ShareModal, correctly shares with a member of that
       group.
-- [ ] Revoking the service account's role — test both the browser-login and MCP/device-flow paths
+- [ ] Revoking the service account's role — test both the browser-login and MCP (authorization code) and CLI device-flow paths
       separately; see §1.8's last item for why they behave differently (zero-scope session vs. outright
       rejection).
 - [ ] Google Auth Platform → Audience → Test users includes every team member currently testing (Testing

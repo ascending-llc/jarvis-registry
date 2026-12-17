@@ -10,8 +10,8 @@ Rather than building its own identity store, the auth server is designed to fede
 
 The auth server implements standard OIDC and OAuth 2.0 flows:
 
-- **Authorization Code Flow** — for browser-based users logging into the Jarvis Registry UI
-- **Device Authorization Flow** — for CLI tools and headless AI agents
+- **Authorization Code Flow (with PKCE)** — for browser-based users logging into the Jarvis Registry UI, as well as MCP and A2A clients
+- **Device Authorization Flow** — for the Jarvis Registry CLI
 - **Client Credentials Flow(Roadmap)** — for machine-to-machine (M2M) service accounts and AI copilots
 - **Token Refresh** — automatic access token renewal via refresh tokens, without re-authentication
 

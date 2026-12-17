@@ -1,10 +1,10 @@
 # Auth Server
 
-OAuth 2.0 Authorization Server with Device Flow support (RFC 8628) and OIDC Discovery.
+OAuth 2.0 Authorization Server with Device Flow support (RFC 8628, limited to the Jarvis Registry CLI) and OIDC Discovery.
 
 ## Features
 
-- ✅ **OAuth 2.0 Device Authorization Grant** (RFC 8628)
+- ✅ **OAuth 2.0 Device Authorization Grant** (RFC 8628, limited to the Jarvis Registry CLI)
 - ✅ **OAuth 2.0 Authorization Server Metadata** (RFC 8414)
 - ✅ **OpenID Connect Discovery**
 - ✅ **JWKS Endpoint** for token verification
