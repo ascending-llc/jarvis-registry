@@ -56,7 +56,7 @@ _APPROVAL_RESPONSES = {
 
 def _pending_consent_flow(pending: dict[str, Any]) -> PendingConsentFlow | None:
     """Return the Registry consent page that owns a record from the shared pending-consent store."""
-    if not pending.get("client_id"):
+    if not pending.get("client_id") or pending.get("flow_type") == "device" or "device_code" in pending:
         return None
     if PENDING_CONSENT_FLOW_FIELD not in pending:
         return _untagged_pending_consent_flow(pending)

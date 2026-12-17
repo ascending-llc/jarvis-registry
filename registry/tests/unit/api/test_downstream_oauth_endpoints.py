@@ -515,6 +515,11 @@ def test_regular_downstream_approval_rejects_error_payload_without_consuming(
         pytest.param(
             "downstream", {"consent_flow": "downstream", **_downstream_consent()}, id="tagged-authorization-code"
         ),
+        pytest.param(
+            None,
+            {"consent_flow": "downstream", "flow_type": "device", "server_path": "github", "device_code": "device-1"},
+            id="tagged-device",
+        ),
         # The tag wins over a record shape that the untagged fallback would reject.
         pytest.param("server", {"consent_flow": "server", "server_path": "/github", "state": "s"}, id="tagged-server"),
         pytest.param("agent", {"consent_flow": "agent", "agent_path": "/research", "state": "s"}, id="tagged-agent"),
