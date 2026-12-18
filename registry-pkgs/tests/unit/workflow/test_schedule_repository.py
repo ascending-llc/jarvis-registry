@@ -152,11 +152,15 @@ async def test_advance_and_insert_run_is_transactional_and_fenced(
     client = SimpleNamespace(start_session=lambda: _AsyncContext(session))
     collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(matched_count=matched_count)))
     repository = _repository(monkeypatch, collection, client)
+    run_as_user_id = PydanticObjectId()
     claimed = SimpleNamespace(
         id=PydanticObjectId(),
         lease_token="lease-1",
         cron_expression="0 2 * * *",
         timezone="UTC",
+        workflow_version=2,
+        run_as_user_id=run_as_user_id,
+        initial_input={"env": "prod"},
     )
     run = SimpleNamespace(insert=AsyncMock())
     next_run_at = datetime.now(UTC) + timedelta(days=1)
@@ -166,6 +170,9 @@ async def test_advance_and_insert_run_is_transactional_and_fenced(
     assert inserted is bool(matched_count)
     query = collection.update_one.await_args.args[0]
     assert query["lease_token"] == "lease-1"
+    assert query["workflow_version"] == 2
+    assert query["run_as_user_id"] == run_as_user_id
+    assert query["initial_input"] == {"env": "prod"}
     assert collection.update_one.await_args.kwargs["session"] is session
     if matched_count:
         run.insert.assert_awaited_once_with(session=session)
