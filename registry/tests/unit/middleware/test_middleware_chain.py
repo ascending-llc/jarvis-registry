@@ -16,11 +16,11 @@ from starlette.types import Message, Scope
 
 from registry.app_factory import _configure_middleware
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.middleware.rbac import ScopePermissionMiddleware
 from registry.utils.crypto_utils import generate_access_token
 from registry.utils.csrf import compute_csrf_token
 
-_COOKIE = settings.session_cookie_name
 _original_has_permission = ScopePermissionMiddleware._has_permission
 
 
@@ -98,7 +98,7 @@ def _disconnect_scope(session_cookie: str) -> Scope:
         "root_path": "",
         "headers": [
             (b"host", b"testserver"),
-            (b"cookie", f"{_COOKIE}={session_cookie}".encode()),
+            (b"cookie", f"{SESSION_COOKIE_NAME}={session_cookie}".encode()),
         ],
         "client": ("127.0.0.1", 12345),
         "server": ("testserver", 80),
@@ -106,7 +106,7 @@ def _disconnect_scope(session_cookie: str) -> Scope:
 
 
 def test_get_with_valid_cookie_and_matching_scope_returns_200(client: TestClient) -> None:
-    client.cookies.set(_COOKIE, _session_cookie(["widgets-read"]))
+    client.cookies.set(SESSION_COOKIE_NAME, _session_cookie(["widgets-read"]))
 
     response = client.get(f"/api/{settings.api_version}/widgets")
 
@@ -114,7 +114,7 @@ def test_get_with_valid_cookie_and_matching_scope_returns_200(client: TestClient
 
 
 def test_post_without_csrf_header_is_blocked_before_auth_or_rbac(client: TestClient) -> None:
-    client.cookies.set(_COOKIE, _session_cookie(["widgets-write"]))
+    client.cookies.set(SESSION_COOKIE_NAME, _session_cookie(["widgets-write"]))
 
     response = client.post(f"/api/{settings.api_version}/widgets")
 
@@ -124,7 +124,7 @@ def test_post_without_csrf_header_is_blocked_before_auth_or_rbac(client: TestCli
 
 def test_post_with_csrf_header_and_matching_scope_returns_200(client: TestClient) -> None:
     session_cookie = _session_cookie(["widgets-write"])
-    client.cookies.set(_COOKIE, session_cookie)
+    client.cookies.set(SESSION_COOKIE_NAME, session_cookie)
 
     response = client.post(
         f"/api/{settings.api_version}/widgets",
@@ -136,7 +136,7 @@ def test_post_with_csrf_header_and_matching_scope_returns_200(client: TestClient
 
 def test_post_with_csrf_header_but_wrong_scope_returns_403(client: TestClient) -> None:
     session_cookie = _session_cookie(["widgets-read"])
-    client.cookies.set(_COOKIE, session_cookie)
+    client.cookies.set(SESSION_COOKIE_NAME, session_cookie)
 
     response = client.post(
         f"/api/{settings.api_version}/widgets",

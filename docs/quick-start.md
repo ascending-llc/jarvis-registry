@@ -47,7 +47,6 @@ AUTH_SERVER_URL=http://auth-server:8888
 AUTH_SERVER_EXTERNAL_URL=http://localhost:8888
 AUTH_SERVER_API_PREFIX=
 SESSION_COOKIE_SECURE=false
-SESSION_COOKIE_DOMAIN=
 ```
 
 The callback URLs below use an empty `AUTH_SERVER_API_PREFIX`. If you configure a prefix such as `/auth`, include it before `/oauth2/callback/` in the registered callback URLs.

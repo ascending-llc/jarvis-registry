@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from registry.api.v1.consent_management_routes import router as consent_router
 from registry.app_factory import _customize_openapi
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.main import app, lifespan
 
 
@@ -191,8 +192,7 @@ class TestMainApplication:
         assert app.description == "A registry and management system for Model Context Protocol (MCP) servers"
         assert app.version == settings.build_version
 
-    def test_consent_list_openapi_contract(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(settings, "session_cookie_name", "custom_registry_session")
+    def test_consent_list_openapi_contract(self) -> None:
         test_app = FastAPI()
         test_app.include_router(consent_router, prefix="/api/v1")
 
@@ -202,7 +202,7 @@ class TestMainApplication:
         scheme = schema["components"]["securitySchemes"]["SessionCookie"]
         assert scheme["type"] == "apiKey"
         assert scheme["in"] == "cookie"
-        assert scheme["name"] == "custom_registry_session"
+        assert scheme["name"] == SESSION_COOKIE_NAME
 
         responses = operation["responses"]
         for status_code in ("401", "403", "500"):

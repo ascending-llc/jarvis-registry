@@ -71,6 +71,7 @@ load_dotenv(REPO / ".env")
 sys.path.insert(0, str(REPO))
 
 from registry import settings  # noqa: E402
+from registry.core.cookies import SESSION_COOKIE_NAME  # noqa: E402
 from registry.utils.csrf import compute_csrf_token  # noqa: E402
 from registry_pkgs.core.config import MongoConfig  # noqa: E402
 from registry_pkgs.core.jwt_tokens import mint_crud_session_token  # noqa: E402
@@ -114,7 +115,7 @@ def _token() -> str:
 
 def _headers(token: str) -> dict[str, str]:
     return {
-        "Cookie": f"{settings.session_cookie_name}={token}",
+        "Cookie": f"{SESSION_COOKIE_NAME}={token}",
         settings.csrf_header_name: compute_csrf_token(token),
     }
 

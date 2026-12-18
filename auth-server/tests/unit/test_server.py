@@ -12,13 +12,15 @@ from auth_server.deps import get_pending_consent_store
 from auth_server.server import _initialize_telemetry, api_prefix, lifespan
 
 
-def _assert_anti_frame_headers(response: Response) -> None:
+def _assert_security_headers(response: Response) -> None:
     assert response.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
     assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
 
 
 @pytest.mark.unit
-class TestAntiFrameHeaders:
+class TestSecurityHeaders:
     @pytest.mark.parametrize(
         ("path", "status_code", "content_type"),
         [
@@ -34,7 +36,7 @@ class TestAntiFrameHeaders:
 
         assert response.status_code == status_code
         assert response.headers["content-type"].startswith(content_type)
-        _assert_anti_frame_headers(response)
+        _assert_security_headers(response)
 
     def test_cors_preflight(self, auth_server_app: FastAPI) -> None:
         response = TestClient(auth_server_app).options(
@@ -43,7 +45,7 @@ class TestAntiFrameHeaders:
         )
 
         assert "GET" in response.headers["Access-Control-Allow-Methods"]
-        _assert_anti_frame_headers(response)
+        _assert_security_headers(response)
 
     def test_unhandled_error(self, auth_server_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
         def unavailable_store() -> None:
@@ -55,7 +57,7 @@ class TestAntiFrameHeaders:
 
         assert response.status_code == 500
         assert response.text == "Internal Server Error"
-        _assert_anti_frame_headers(response)
+        _assert_security_headers(response)
 
 
 @pytest.mark.unit

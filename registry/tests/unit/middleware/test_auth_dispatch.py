@@ -12,11 +12,10 @@ from tests.oauth_callback_support import full_length_callback
 
 from registry.constants import MAX_RETURN_PATH_LENGTH
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.middleware.auth import UnifiedAuthMiddleware
 from registry.utils.crypto_utils import generate_access_token
 from registry_pkgs.core.jwt_tokens import mint_crud_session_token, mint_managed_agent_token, verify_managed_agent_token
-
-_COOKIE = settings.session_cookie_name
 
 USER_A = "507f1f77bcf86cd799439011"
 USER_B = "507f1f77bcf86cd799439012"
@@ -170,7 +169,7 @@ def _request_with_identity(client: TestClient, token_kind: str, subject: str, cl
         expires_in_seconds=3600,
         extra_claims={"scope": "servers-read", **claims},
     )
-    client.cookies.set(_COOKIE, token)
+    client.cookies.set(SESSION_COOKIE_NAME, token)
     return client.get("/api/identity")
 
 
@@ -238,7 +237,7 @@ def test_proxy_rejects_crud_token_as_bearer(client):
 
 def test_proxy_ignores_cookie(client):
     # A valid CRUD cookie must not authenticate a proxy route.
-    client.cookies.set(_COOKIE, _crud_cookie_token())
+    client.cookies.set(SESSION_COOKIE_NAME, _crud_cookie_token())
     resp = client.get("/proxy/mcpgw/mcp")
     assert resp.status_code == 401
 
@@ -259,15 +258,21 @@ def test_proxy_accepts_bearer_scheme_case_insensitively(client):
     assert resp.status_code == 200
 
 
-def test_crud_accepts_session_cookie(client):
-    client.cookies.set(_COOKIE, _crud_cookie_token())
-    resp = client.get("/api/v1/servers")
-    assert resp.status_code == 200
+def test_crud_accepts_only_the_configured_session_cookie(client: TestClient) -> None:
+    token = _crud_cookie_token()
+    other_name = "jarvis_registry_session" if settings.session_cookie_secure else "__Host-jarvis_registry_session"
+
+    client.cookies.set(other_name, token)
+    assert client.get("/api/v1/servers").status_code == 401
+
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE_NAME, token)
+    assert client.get("/api/v1/servers").status_code == 200
 
 
 def test_crud_rejects_managed_agent_token_in_cookie(client):
     # Epic regression: leaked managed-agent token replayed as session cookie must fail.
-    client.cookies.set(_COOKIE, _managed_agent_token())
+    client.cookies.set(SESSION_COOKIE_NAME, _managed_agent_token())
     resp = client.get("/api/v1/servers")
     assert resp.status_code == 401
 
@@ -312,7 +317,7 @@ def test_skill_sync_reads_accept_managed_agent_bearer(client, path):
 
 
 def test_skill_sync_read_accepts_session_cookie(client):
-    client.cookies.set(_COOKIE, _crud_cookie_token())
+    client.cookies.set(SESSION_COOKIE_NAME, _crud_cookie_token())
 
     resp = client.get("/api/v1/skills")
 
@@ -532,7 +537,7 @@ def test_downstream_authorize_oversized_return_url_is_rejected(client):
 
 
 def test_downstream_authorize_get_with_session_reaches_route(client):
-    client.cookies.set(_COOKIE, _crud_cookie_token())
+    client.cookies.set(SESSION_COOKIE_NAME, _crud_cookie_token())
     resp = client.get(f"/api/v1/mcp/downstream/oauth/authorize/{USER_A}/github")
 
     assert resp.status_code == 200
@@ -546,7 +551,7 @@ def test_callback_requires_session_and_preserves_query(path: str, credential: st
             token = mint_crud_session_token(
                 settings.jwt_token_config, subject=USER_A, token_type="access_token", expires_in_seconds=-300
             )
-            client.cookies.set(_COOKIE, token)
+            client.cookies.set(SESSION_COOKIE_NAME, token)
         elif credential == "bearer":
             client.headers["Authorization"] = f"Bearer {_managed_agent_token()}"
 
@@ -584,7 +589,7 @@ def test_callback_rebuilds_missing_or_inconsistent_raw_path(raw_path: bytes | No
 
 @pytest.mark.parametrize("path", CALLBACK_PATHS)
 def test_callback_with_session_skips_login_even_with_long_query(client: TestClient, path: str) -> None:
-    client.cookies.set(_COOKIE, _crud_cookie_token())
+    client.cookies.set(SESSION_COOKIE_NAME, _crud_cookie_token())
     response = client.get(path, params={"state": "x" * MAX_RETURN_PATH_LENGTH}, follow_redirects=False)
 
     assert response.status_code == 200
@@ -664,7 +669,7 @@ def test_skill_non_sync_reads_reject_bearer(client, path):
     ],
 )
 def test_skill_non_sync_reads_accept_session_cookie(client, path):
-    client.cookies.set(_COOKIE, _crud_cookie_token())
+    client.cookies.set(SESSION_COOKIE_NAME, _crud_cookie_token())
 
     resp = client.get(path)
 

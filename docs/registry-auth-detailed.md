@@ -1317,7 +1317,7 @@ class Settings(BaseSettings):
 ```bash
 # Session Management
 SECRET_KEY=your-secure-random-secret-key-here
-SESSION_COOKIE_NAME=mcp_gateway_session
+SESSION_COOKIE_SECURE=true  # Use false only for local HTTP development
 SESSION_MAX_AGE_SECONDS=28800  # 8 hours default
 
 # Traditional Authentication (for local development)
@@ -1434,14 +1434,15 @@ def __init__(self, **kwargs):
 #### Session Security Settings
 
 ```python
-# Session cookie configuration
-response.set_cookie(
-    key=settings.session_cookie_name,
-    value=session_data,
-    max_age=settings.session_max_age_seconds,
-    httponly=True,        # Prevent XSS access
-    samesite="lax",       # CSRF protection
-    secure=False          # Set to True in production with HTTPS
+from registry.core.cookies import SESSION_COOKIE_NAME
+from registry_pkgs.core.cookies import set_host_cookie
+
+set_host_cookie(
+    response,
+    SESSION_COOKIE_NAME,
+    access_token,
+    ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
+    secure=settings.session_cookie_secure,
 )
 ```
 
@@ -1535,6 +1536,8 @@ def get_user_session_data(session: str = None) -> Dict[str, Any]:
 
 **Diagnosis**:
 ```python
+from registry.core.cookies import SESSION_COOKIE_NAME
+
 # Debug OAuth2 callback handling
 @router.get("/auth/callback")
 async def oauth2_callback(request: Request, error: str = None, details: str = None):
@@ -1544,8 +1547,7 @@ async def oauth2_callback(request: Request, error: str = None, details: str = No
         logger.error(f"OAuth2 authentication error: {error} - {details}")
         return RedirectResponse(url=f"/login?error={urllib.parse.quote(error)}")
 
-    # Check session cookie from auth server
-    session_cookie = request.cookies.get(settings.session_cookie_name)
+    session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
     logger.info(f"OAuth2 callback session cookie: {'Present' if session_cookie else 'Missing'}")
 
     if session_cookie:

@@ -18,6 +18,7 @@ from ..constants import (
     OAUTH_AUTHORIZE_RETURN_URL_TOO_LONG_DETAIL,
 )
 from ..core.config import settings
+from ..core.cookies import SESSION_COOKIE_NAME
 from ..core.telemetry_decorators import AuthMetricsContext
 from ..utils.crypto_utils import identity_from_claims, verify_access_token
 
@@ -397,7 +398,7 @@ class UnifiedAuthMiddleware:
     async def _try_session_auth(self, request: Request) -> UserContextDict | None:
         """JWT-based session authentication from httpOnly cookie"""
         try:
-            session_cookie = request.cookies.get(settings.session_cookie_name)
+            session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
             if not session_cookie:
                 return None
 

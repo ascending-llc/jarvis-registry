@@ -465,7 +465,8 @@ This endpoint:
 **Endpoint**: `GET /api/v1/skill-sync-sources/oauth/callback`
 
 GitHub redirects the browser to a single callback URL shared by all sources. The browser must
-have a valid Registry session cookie (default `jarvis_registry_session`) with `skill-sync-write`.
+have a valid Registry session with `skill-sync-write`. The session cookie is
+`__Host-jarvis_registry_session` in secure mode or `jarvis_registry_session` when `SESSION_COOKIE_SECURE=false`.
 The callback uses the saved flow to identify the source and the Registry user who started it.
 
 **Query Parameters** (set by GitHub):

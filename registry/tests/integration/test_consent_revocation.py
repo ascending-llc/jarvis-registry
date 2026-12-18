@@ -12,6 +12,7 @@ from httpx2 import Response
 from registry.constants import DownstreamOAuthConstants, UrlElicitationInputKey
 from registry.container import RegistryContainer
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.utils.csrf import compute_csrf_token
 from registry_pkgs.core.jwt_tokens import mint_crud_session_token, mint_managed_agent_token
 from registry_pkgs.directory import CurrentAuthorization
@@ -102,7 +103,7 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
         extra_claims={"scope": "user-read"},
     )
     browser = {
-        "Cookie": f"{settings.session_cookie_name}={session}",
+        "Cookie": f"{SESSION_COOKIE_NAME}={session}",
         settings.csrf_header_name: compute_csrf_token(session),
     }
     app = _make_pod(container)

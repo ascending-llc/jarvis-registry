@@ -13,6 +13,7 @@ from fastapi import APIRouter, Cookie, Depends, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from registry_pkgs.core.client_categories import resolve_granted_scopes
+from registry_pkgs.core.cookies import delete_host_cookie, set_host_cookie
 from registry_pkgs.core.egress import internal_httpx2_client
 from registry_pkgs.core.jwt_utils import decode_jwt
 from registry_pkgs.core.scopes import filter_known_groups
@@ -25,7 +26,14 @@ from registry_pkgs.oauth.user_service import UserService
 
 from ..constants import MAX_RETURN_PATH_LENGTH
 from ..core.config import settings
-from ..deps import check_if_https, get_authorization_resolver, get_user_service
+from ..core.cookies import (
+    CSRF_COOKIE_NAME,
+    OAUTH2_CODE_VERIFIER_COOKIE_NAME,
+    OAUTH2_STATE_NONCE_COOKIE_NAME,
+    REFRESH_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+)
+from ..deps import get_authorization_resolver, get_user_service
 from ..utils.crypto_utils import (
     ABSOLUTE_SESSION_EXPIRES_SECONDS,
     REFRESH_TOKEN_EXPIRES_SECONDS,
@@ -47,27 +55,31 @@ ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS = 86400
 SESSION_STARTED_AT_CLOCK_SKEW_SECONDS = 300
 
 
-def _set_csrf_cookie(response: Response, access_token: str, cookie_secure: bool) -> None:
-    response.set_cookie(
-        key=settings.csrf_cookie_name,
-        value=compute_csrf_token(access_token),
-        max_age=ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
+def _set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
+    secure = settings.session_cookie_secure
+    set_host_cookie(response, SESSION_COOKIE_NAME, access_token, ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS, secure=secure)
+    set_host_cookie(
+        response,
+        CSRF_COOKIE_NAME,
+        compute_csrf_token(access_token),
+        ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
+        secure=secure,
         httponly=False,
-        samesite="lax",
-        secure=cookie_secure,
-        path="/",
     )
+    set_host_cookie(response, REFRESH_COOKIE_NAME, refresh_token, REFRESH_TOKEN_EXPIRES_SECONDS, secure=secure)
 
 
 def _delete_auth_cookies(response: Response) -> None:
-    response.delete_cookie(key=settings.session_cookie_name, path="/")
-    response.delete_cookie(key=settings.refresh_cookie_name, path="/")
-    response.delete_cookie(key=settings.csrf_cookie_name, path="/")
+    secure = settings.session_cookie_secure
+    delete_host_cookie(response, SESSION_COOKIE_NAME, secure=secure)
+    delete_host_cookie(response, REFRESH_COOKIE_NAME, secure=secure)
+    delete_host_cookie(response, CSRF_COOKIE_NAME, secure=secure, httponly=False)
 
 
 def _delete_oauth2_login_cookies(response: Response) -> None:
-    response.delete_cookie(settings.oauth2_code_verifier_cookie_name)
-    response.delete_cookie(settings.oauth2_state_nonce_cookie_name)
+    secure = settings.session_cookie_secure
+    delete_host_cookie(response, OAUTH2_CODE_VERIFIER_COOKIE_NAME, secure=secure)
+    delete_host_cookie(response, OAUTH2_STATE_NONCE_COOKIE_NAME, secure=secure)
 
 
 def _oauth2_login_error_response(
@@ -186,7 +198,6 @@ async def get_oauth2_providers():
 async def oauth2_login_redirect(
     provider: str,
     next_path: Annotated[str | None, Query(alias="next")] = None,
-    is_https: bool = Depends(check_if_https),
 ):
     """Redirect to auth server for OAuth2 login"""
     try:
@@ -211,22 +222,10 @@ async def oauth2_login_redirect(
         auth_url = f"{auth_external_url}/oauth2/login/{provider}?{urlencode(auth_params)}"
         logger.info("Redirecting to OAuth2 login for provider %s", provider)
         resp = RedirectResponse(url=auth_url, status_code=302)
-        resp.set_cookie(
-            key=settings.oauth2_code_verifier_cookie_name,
-            value=encrypt_value(code_verifier),
-            max_age=settings.oauth_session_ttl_seconds,
-            httponly=True,
-            secure=settings.session_cookie_secure and is_https,
-            samesite="lax",
-        )
-        resp.set_cookie(
-            key=settings.oauth2_state_nonce_cookie_name,
-            value=state_nonce,
-            max_age=settings.oauth_session_ttl_seconds,
-            httponly=True,
-            secure=settings.session_cookie_secure and is_https,
-            samesite="lax",
-        )
+        secure = settings.session_cookie_secure
+        max_age = settings.oauth_session_ttl_seconds
+        set_host_cookie(resp, OAUTH2_CODE_VERIFIER_COOKIE_NAME, encrypt_value(code_verifier), max_age, secure=secure)
+        set_host_cookie(resp, OAUTH2_STATE_NONCE_COOKIE_NAME, state_nonce, max_age, secure=secure)
         return resp
     except Exception as e:
         logger.error(f"Error redirecting to OAuth2 login for {provider}: {e}")
@@ -240,10 +239,9 @@ async def oauth2_callback(
     state: str | None = None,
     error: str | None = None,
     details: str | None = None,
-    registry_oauth2_code_verifier: str | None = Cookie(None, alias=settings.oauth2_code_verifier_cookie_name),
-    registry_oauth2_state_nonce: str | None = Cookie(None, alias=settings.oauth2_state_nonce_cookie_name),
+    registry_oauth2_code_verifier: str | None = Cookie(None, alias=OAUTH2_CODE_VERIFIER_COOKIE_NAME),
+    registry_oauth2_state_nonce: str | None = Cookie(None, alias=OAUTH2_STATE_NONCE_COOKIE_NAME),
     user_service: UserService = Depends(get_user_service),
-    is_https: bool = Depends(check_if_https),
 ):
     """Handle OAuth2 callback from auth server
     This endpoint receives an authorization code and exchanges it for a JWT access token.
@@ -379,32 +377,7 @@ async def oauth2_callback(
 
         # Delete ephemeral cookies that bind this OAuth login attempt.
         _delete_oauth2_login_cookies(resp)
-
-        # Determine cookie security settings
-        cookie_secure = settings.session_cookie_secure and is_https
-
-        # Set access token cookie (1 day)
-        resp.set_cookie(
-            key=settings.session_cookie_name,  # jarvis_registry_session
-            value=access_token,
-            max_age=ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,  # 1 day in seconds
-            httponly=True,
-            samesite="lax",
-            secure=cookie_secure,
-            path="/",
-        )
-        _set_csrf_cookie(resp, access_token, cookie_secure)
-
-        # Set refresh token cookie (48 hours sliding)
-        resp.set_cookie(
-            key=settings.refresh_cookie_name,
-            value=refresh_token,
-            max_age=REFRESH_TOKEN_EXPIRES_SECONDS,
-            httponly=True,
-            samesite="lax",
-            secure=cookie_secure,
-            path="/",
-        )
+        _set_auth_cookies(resp, access_token, refresh_token)
 
         logger.info(f"OAuth2 login successful for user {user_obj.username}, JWT tokens set in httpOnly cookies")
         return resp
@@ -428,8 +401,7 @@ async def logout_post():
 @router.post("/redirect/refresh")
 async def refresh_token(
     request: Request,
-    refresh: Annotated[str | None, Cookie(alias=settings.refresh_cookie_name)] = None,
-    is_https: bool = Depends(check_if_https),
+    refresh: Annotated[str | None, Cookie(alias=REFRESH_COOKIE_NAME)] = None,
     resolver: UserAuthorizationResolver = Depends(get_authorization_resolver),
 ):
     """
@@ -548,34 +520,8 @@ async def refresh_token(
                 session_started_at=session_started_at,
             )
 
-            # Determine cookie security settings
-            cookie_secure = settings.session_cookie_secure and is_https
-
-            # Create response with new tokens
             response = JSONResponse(status_code=200, content={"detail": "Token refreshed successfully"})
-
-            # Update access token cookie (1 day)
-            response.set_cookie(
-                key=settings.session_cookie_name,  # jarvis_registry_session
-                value=new_access_token,
-                max_age=ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,  # 1 day in seconds
-                httponly=True,
-                samesite="lax",
-                secure=cookie_secure,
-                path="/",
-            )
-            _set_csrf_cookie(response, new_access_token, cookie_secure)
-
-            # Reissue refresh token cookie (48 hours sliding)
-            response.set_cookie(
-                key=settings.refresh_cookie_name,
-                value=new_refresh_token,
-                max_age=REFRESH_TOKEN_EXPIRES_SECONDS,
-                httponly=True,
-                samesite="lax",
-                secure=cookie_secure,
-                path="/",
-            )
+            _set_auth_cookies(response, new_access_token, new_refresh_token)
 
             logger.info(f"Successfully refreshed tokens for user {username}")
             return response

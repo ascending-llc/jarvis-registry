@@ -24,6 +24,8 @@ import time
 import dotenv
 import httpx2
 
+from scripts._skill_sync_cookies import extract_csrf
+
 dotenv.load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("skill_sync_e2e")
@@ -50,21 +52,14 @@ class SkillSyncE2E:
     def __init__(self) -> None:
         base_url = os.environ.get("BASE_URL", "http://localhost")
         cookie = os.environ.get("COOKIE", "")
-        csrf = os.environ.get("CSRF", "")
 
         if not cookie:
             logger.error("COOKIE env var required")
             sys.exit(1)
 
+        csrf = os.environ.get("CSRF") or extract_csrf(cookie)
         if not csrf:
-            for part in cookie.split(";"):
-                part = part.strip()
-                if part.startswith("jarvis_registry_csrf="):
-                    csrf = part.split("=", 1)[1]
-                    logger.info("Auto-extracted CSRF from cookie string")
-                    break
-        if not csrf:
-            logger.error("CSRF env var required (or include jarvis_registry_csrf in COOKIE)")
+            logger.error("Set CSRF or include __Host-jarvis_registry_csrf or jarvis_registry_csrf in COOKIE")
             sys.exit(1)
 
         self.github_client_id = os.environ.get("GITHUB_CLIENT_ID", "")

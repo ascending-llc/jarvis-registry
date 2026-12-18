@@ -5,11 +5,20 @@ import { APP_ROUTES, getBrowserPath, isLoginBrowserPath } from '@/routes';
 import API from '@/services/api';
 import type { GetTokenResponse } from './auth/type';
 
+const CSRF_COOKIE_NAME = 'jarvis_registry_csrf';
+const HOST_CSRF_COOKIE_NAME = `__Host-${CSRF_COOKIE_NAME}`;
+
+function resolveCsrfCookieName(): string {
+  // A sibling subdomain can set a bare cookie, so the host-bound name must win.
+  const cookies = globalThis.document?.cookie ?? '';
+  const hasHostCookie = cookies.split(';').some(cookie => cookie.trimStart().startsWith(`${HOST_CSRF_COOKIE_NAME}=`));
+  return hasHostCookie ? HOST_CSRF_COOKIE_NAME : CSRF_COOKIE_NAME;
+}
+
 const cancelSources: Record<string, () => void> = {};
 const service = axios.create({
   baseURL: getBasePath() || '/',
   timeout: 20000,
-  xsrfCookieName: 'jarvis_registry_csrf',
   xsrfHeaderName: 'X-Jarvis-CSRF',
 });
 
@@ -56,6 +65,7 @@ service.interceptors.request.use(
       });
     }
 
+    config.xsrfCookieName = resolveCsrfCookieName();
     config.headers = config.headers || {};
     config.headers['Content-Type'] = 'application/json; charset=utf-8';
 
