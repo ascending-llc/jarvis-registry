@@ -19,6 +19,11 @@ from registry_pkgs.workflows.runner import WorkflowRunner
 from registry_pkgs.workflows.schedule_repository import WorkflowScheduleRepository
 from registry_pkgs.workflows.scheduling import calculate_next_run_at
 from registry_pkgs.workflows.types import WorkflowConfigError
+from registry_pkgs.workflows.versions import (
+    PreparedWorkflowRunDefinition,
+    WorkflowVersionNotFoundError,
+    resolve_workflow_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +137,7 @@ async def _load_current_claim(
 
 async def _create_scheduled_run(
     claimed: WorkflowSchedule,
-    definition: WorkflowDefinition,
+    prepared: PreparedWorkflowRunDefinition,
     repository: WorkflowScheduleRepository,
     lease_owner: str,
 ) -> tuple[WorkflowRun, Lease] | None:
@@ -140,8 +145,9 @@ async def _create_scheduled_run(
 
     The run is minted with lease fields (owner/token/expires_at) so it has an owner the instant it
     is inserted — AS-1909's reaper never treats a worker-executed run as an unowned orphan. The
-    fenced update also checks cron_expression + timezone haven't changed since claim, preventing a
-    stale next_run_at from being written if the user updated the schedule concurrently.
+    fenced update also checks cron_expression, timezone, workflow_version, run_as_user_id, and
+    initial_input haven't changed since claim, preventing a stale next_run_at or wrong identity
+    from being written if the user updated the schedule concurrently.
 
     If shutdown cancels the insert transaction, it may still have committed. The run is then failed
     (fenced by its lease, so a no-op when it was never inserted) and recorded on the schedule, which
@@ -155,13 +161,13 @@ async def _create_scheduled_run(
     run = WorkflowRun(
         id=run_id,
         **workflow_run_lease_repository.insert_fields(lease),
-        workflow_definition_id=PydanticObjectId(definition.id),
-        workflow_version=definition.version,
+        workflow_definition_id=PydanticObjectId(prepared.workflow_id),
+        workflow_version=prepared.version,
         status=WorkflowRunStatus.PENDING,
         trigger_source="schedule",
         initial_input=claimed.initial_input,
-        definition_snapshot=definition.model_dump(mode="json"),
-        triggering_user_id=str(claimed.created_by),
+        definition_snapshot=prepared.snapshot,
+        triggering_user_id=str(claimed.run_as_user_id),
     )
     try:
         inserted = await repository.advance_and_insert_run(claimed, run, next_run_at)
@@ -185,13 +191,15 @@ async def _prepare_scheduled_run(
     schedule: WorkflowSchedule,
     repository: WorkflowScheduleRepository,
     lease_owner: str,
-) -> tuple[WorkflowSchedule, WorkflowDefinition, WorkflowRun, Lease] | None:
-    """Validate the claim, load the workflow, and create the leased run record.
+) -> tuple[WorkflowSchedule, PreparedWorkflowRunDefinition, WorkflowRun, Lease] | None:
+    """Validate the claim, resolve the pinned workflow version, and create the leased run record.
 
-    Returns None (skip, no error) in three cases:
+    Returns None (skip, no error) when:
     1. Lease was lost or schedule disabled between claim and execution
     2. Workflow definition is missing or disabled — auto-disables the schedule
-    3. Schedule was concurrently modified (cron/tz changed) — skip this cycle
+    3. Schedule has no pinned version or run_as_user_id — fail-closed auto-disable
+    4. Pinned workflow version no longer exists — auto-disables the schedule
+    5. Schedule was concurrently modified (cron/tz/version/run_as/input changed) — skip this cycle
     """
     claimed = await _load_current_claim(schedule, repository)
     if claimed is None:
@@ -205,12 +213,30 @@ async def _prepare_scheduled_run(
             claimed.workflow_definition_id,
         )
         return None
-    created = await _create_scheduled_run(claimed, definition, repository, lease_owner)
+    if claimed.workflow_version is None or claimed.run_as_user_id is None:
+        await repository.disable_claim(claimed.id, claimed.lease_token)
+        logger.warning(
+            "Schedule %s has no pinned version; re-confirm required",
+            claimed.id,
+        )
+        return None
+    try:
+        prepared = await resolve_workflow_version(definition, claimed.workflow_version)
+    except WorkflowVersionNotFoundError:
+        await repository.disable_claim(claimed.id, claimed.lease_token)
+        logger.warning(
+            "Schedule %s skipped: pinned version %s of workflow %s not found",
+            claimed.id,
+            claimed.workflow_version,
+            claimed.workflow_definition_id,
+        )
+        return None
+    created = await _create_scheduled_run(claimed, prepared, repository, lease_owner)
     if created is None:
         logger.info("Schedule %s was modified during claim; skipping this cycle", claimed.id)
         return None
     run, lease = created
-    return claimed, definition, run, lease
+    return claimed, prepared, run, lease
 
 
 async def _read_run_status(run_id: PydanticObjectId) -> WorkflowRunStatus:
@@ -245,16 +271,16 @@ async def _finish_schedule(
         logger.info("Schedule %s was deleted or its lease was superseded before completion", schedule.id)
 
 
-def _scheduled_run_auth_context(created_by: PydanticObjectId) -> UserContextDict:
+def _scheduled_run_auth_context(run_as_user_id: PydanticObjectId) -> UserContextDict:
     """Build the auth_context a scheduled run presents to mcp_headers_provider.
 
     There is no live user session for a schedule-triggered run; user_id (the only field
-    build_authenticated_headers requires) is the WorkflowSchedule's creator. The remaining
-    fields are placeholders — a scheduled run has no scopes/groups to contribute, and the
-    provider's OAuth path keys solely off user_id.
+    build_authenticated_headers requires) is the WorkflowSchedule's ``run_as_user_id`` (the last
+    confirmer). The remaining fields are placeholders — a scheduled run has no scopes/groups to
+    contribute, and the provider's OAuth path keys solely off user_id.
     """
     return UserContextDict(
-        user_id=str(created_by),
+        user_id=str(run_as_user_id),
         client_id="workflow-worker",
         username=None,
         groups=[],
@@ -289,15 +315,15 @@ async def _execute_schedule(
         raise
     if prepared is None:
         return
-    claimed, definition, run, lease = prepared
+    claimed, prepared_def, run, lease = prepared
     final_status = WorkflowRunStatus.FAILED
     try:
         result = await execute_leased_run(
             lease,
             runner.run(
-                definition_id=str(definition.id),
+                definition_id=str(prepared_def.workflow_id),
                 user_text=extract_user_text(claimed.initial_input),
-                auth_context=_scheduled_run_auth_context(claimed.created_by),
+                auth_context=_scheduled_run_auth_context(claimed.run_as_user_id),
                 existing_run_id=str(run.id),
                 run_writer=LeasedRunStateWriter(lease),
             ),

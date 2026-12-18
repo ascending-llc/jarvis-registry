@@ -443,6 +443,71 @@ async def test_list_workflow_versions_returns_history():
 
 
 @pytest.mark.asyncio
+async def test_get_workflow_version_returns_live_archived_and_404(monkeypatch):
+    from registry_pkgs.workflows.versions import PreparedWorkflowRunDefinition, WorkflowVersionNotFoundError
+
+    user_context = {"user_id": str(PydanticObjectId()), "username": "u", "groups": [], "scopes": []}
+    live_wf = _fake_workflow(version=3)
+    archived_wf = _fake_workflow(name="Archived v1", version=1)
+    archived_wf.id = live_wf.id
+
+    mock_service = MagicMock()
+    mock_service.get_workflow_by_id = AsyncMock(return_value=live_wf)
+    mock_acl = MagicMock()
+    mock_acl.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True))
+
+    async def _fake_resolve(workflow, version):
+        if version == 3:
+            return PreparedWorkflowRunDefinition(workflow.id, live_wf, {}, 3)
+        if version == 1:
+            return PreparedWorkflowRunDefinition(workflow.id, archived_wf, {}, 1)
+        raise WorkflowVersionNotFoundError(f"Workflow {workflow.id} version {version} not found")
+
+    monkeypatch.setattr(workflow_routes, "resolve_workflow_version", _fake_resolve)
+
+    live_resp = await workflow_routes.get_workflow_version(
+        workflow_id=str(live_wf.id),
+        version=3,
+        user_context=user_context,
+        workflow_service=mock_service,
+        acl_service=mock_acl,
+    )
+    assert live_resp.version == 3
+    assert live_resp.aclPermission == ResourcePermissions(VIEW=True)
+
+    archived_resp = await workflow_routes.get_workflow_version(
+        workflow_id=str(live_wf.id),
+        version=1,
+        user_context=user_context,
+        workflow_service=mock_service,
+        acl_service=mock_acl,
+    )
+    assert archived_resp.version == 1
+    assert archived_resp.name == "Archived v1"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await workflow_routes.get_workflow_version(
+            workflow_id=str(live_wf.id),
+            version=99,
+            user_context=user_context,
+            workflow_service=mock_service,
+            acl_service=mock_acl,
+        )
+    assert exc_info.value.status_code == 404
+
+    mock_acl.check_user_permission = AsyncMock(side_effect=HTTPException(status_code=403, detail="denied"))
+    with pytest.raises(HTTPException) as denied_exc:
+        await workflow_routes.get_workflow_version(
+            workflow_id=str(live_wf.id),
+            version=1,
+            user_context=user_context,
+            workflow_service=mock_service,
+            acl_service=mock_acl,
+        )
+    assert denied_exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_trigger_run_preflights_and_runs_requested_historical_version(monkeypatch):
     from types import SimpleNamespace
 

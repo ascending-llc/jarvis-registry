@@ -11,12 +11,14 @@ from .acl_schema import ResourcePermissions
 
 
 class ScheduleCreateRequest(BaseModel):
+    workflow_version: int = Field(ge=1)
     cron_expression: str = Field(min_length=9, max_length=120)
     timezone: str = Field(default="UTC", min_length=1, max_length=100)
     initial_input: dict[str, Any] | None = None
 
 
 class ScheduleUpdateRequest(BaseModel):
+    workflow_version: int | None = Field(default=None, ge=1)
     cron_expression: str | None = Field(default=None, min_length=9, max_length=120)
     timezone: str | None = Field(default=None, min_length=1, max_length=100)
     initial_input: dict[str, Any] | None = None
@@ -31,6 +33,9 @@ class ScheduleResponse(BaseModel):
 
     id: str
     workflow_definition_id: str
+    workflow_version: int | None = None
+    run_as_user_id: str | None = None
+    run_as_username: str | None = None
     cron_expression: str
     timezone: str
     initial_input: dict[str, Any] | None
@@ -53,11 +58,16 @@ class ScheduleListResponse(BaseModel):
 def convert_to_schedule_response(
     schedule: WorkflowSchedule,
     permissions: ResourcePermissions,
+    *,
+    run_as_username: str | None = None,
 ) -> ScheduleResponse:
     """Convert a persisted workflow schedule into its public API representation."""
     return ScheduleResponse(
         id=str(schedule.id),
         workflow_definition_id=str(schedule.workflow_definition_id),
+        workflow_version=schedule.workflow_version,
+        run_as_user_id=str(schedule.run_as_user_id) if schedule.run_as_user_id else None,
+        run_as_username=run_as_username,
         cron_expression=schedule.cron_expression,
         timezone=schedule.timezone,
         initial_input=schedule.initial_input,

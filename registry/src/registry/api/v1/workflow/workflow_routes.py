@@ -9,7 +9,7 @@ import math
 from typing import Annotated, Literal
 
 from beanie import PydanticObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi import status as http_status
 
 from registry.auth.dependencies import CurrentUser, UserContextDict, effective_scopes_from_context
@@ -64,6 +64,7 @@ from registry_pkgs.models.enums import RoleBits
 from registry_pkgs.models.extended_access_role import RegistryResourceType
 from registry_pkgs.oauth.oauth_service import MCPOAuthService
 from registry_pkgs.workflows.helpers import extract_user_text
+from registry_pkgs.workflows.versions import WorkflowVersionNotFoundError, resolve_workflow_version
 
 logger = logging.getLogger(__name__)
 
@@ -544,6 +545,58 @@ async def list_workflow_versions(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while listing versions"),
         )
+
+
+@router.get(
+    "/workflows/{workflow_id}/versions/{version}",
+    response_model=WorkflowDetailResponse,
+    response_model_by_alias=True,
+    summary="Get Workflow Version",
+    description="Get the workflow definition at a specific version",
+)
+@track_registry_operation("read", resource_type="workflow_version")
+async def get_workflow_version(
+    workflow_id: str,
+    version: Annotated[int, Path(ge=1)],
+    user_context: CurrentUser,
+    workflow_service: WorkflowService = Depends(get_workflow_service),
+    acl_service: ACLService = Depends(get_acl_service),
+):
+    """Get a single workflow version definition (requires VIEW)."""
+    try:
+        user_id = _require_user_id(user_context)
+        workflow, permissions = await _authorize_workflow(acl_service, workflow_service, user_id, workflow_id, "VIEW")
+
+        prepared = await resolve_workflow_version(workflow, version)
+        detail = convert_to_detail(prepared.definition, acl_permission=permissions)
+        detail.version = prepared.version
+        return detail
+
+    except WorkflowVersionNotFoundError as e:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=create_error_detail(ErrorCode.RESOURCE_NOT_FOUND, str(e)),
+        ) from e
+    except ValueError as e:
+        error_msg = str(e)
+        if "not found" in error_msg.lower():
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=create_error_detail(ErrorCode.RESOURCE_NOT_FOUND, error_msg),
+            ) from e
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=create_error_detail(ErrorCode.INVALID_REQUEST, error_msg),
+        ) from e
+    except HTTPException:
+        logger.exception("HTTPException in get_workflow_version")
+        raise
+    except Exception as exc:
+        logger.exception("Error getting version %s for workflow %s", version, workflow_id)
+        raise HTTPException(
+            status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while getting version"),
+        ) from exc
 
 
 # ==================== Workflow Run Endpoints ====================

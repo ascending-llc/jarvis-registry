@@ -45,8 +45,11 @@ from registry_pkgs.models.workflow import (
 from registry_pkgs.workflows.compiler import flatten_workflow_nodes
 from registry_pkgs.workflows.persistence import AGNO_RUNS_COLLECTION, AGNO_SESSION_COLLECTION
 from registry_pkgs.workflows.run_lease import workflow_run_lease_repository
-from registry_pkgs.workflows.runner import definition_from_snapshot
 from registry_pkgs.workflows.types import BUILTIN_EXECUTOR_KEYS
+from registry_pkgs.workflows.versions import (
+    PreparedWorkflowRunDefinition,
+    resolve_workflow_version,
+)
 
 from ..schemas.errors import is_transient_transaction_error
 from ..schemas.workflow_api_schemas import WorkflowCreateRequest, WorkflowUpdateRequest
@@ -63,15 +66,6 @@ class ExecutorRefResolution(NamedTuple):
 class WorkflowRunStats(NamedTuple):
     run_count: int
     last_run_at: datetime | None
-
-
-class PreparedWorkflowRunDefinition(NamedTuple):
-    """Validated definition and snapshot selected for a workflow run."""
-
-    workflow_id: PydanticObjectId
-    definition: WorkflowDefinition
-    snapshot: dict[str, Any]
-    version: int
 
 
 def _convert_human_review(api_human_review: Any) -> HumanReviewSpec | None:
@@ -908,29 +902,8 @@ class WorkflowService:
                 f"Workflow '{workflow.name}' is disabled. Please enable the workflow before triggering a run."
             )
 
-        if version is None or version == workflow.version:
-            snapshot = workflow.model_dump(mode="json")
-            return PreparedWorkflowRunDefinition(
-                workflow_id=workflow.id,
-                definition=workflow,
-                snapshot=snapshot,
-                version=workflow.version,
-            )
-
-        workflow_version = await WorkflowVersion.find_one({"workflow_id": workflow.id, "version": version})
-        if workflow_version is None:
-            raise ValueError(f"Workflow {workflow.id} version {version} not found")
-
-        snapshot = workflow_version.definition
-        definition = definition_from_snapshot(snapshot)
-        if definition.id is None:
-            definition.id = workflow.id
-        return PreparedWorkflowRunDefinition(
-            workflow_id=workflow.id,
-            definition=definition,
-            snapshot=snapshot,
-            version=version,
-        )
+        target_version = workflow.version if version is None else version
+        return await resolve_workflow_version(workflow, target_version)
 
     async def list_workflow_runs(
         self,
