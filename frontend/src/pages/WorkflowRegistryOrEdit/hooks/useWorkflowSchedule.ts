@@ -58,6 +58,10 @@ export const useWorkflowSchedule = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryKey, setRetryKey] = useState(0);
   const previousWorkflowVersionRef = useRef<number | undefined>(workflowVersion);
+  const scheduleRef = useRef<WorkflowSchedule | null>(schedule);
+  const baselineKeyRef = useRef<string>(baselineKey);
+  scheduleRef.current = schedule;
+  baselineKeyRef.current = baselineKey;
 
   const latestVersion = useMemo(() => {
     if (versions.length > 0) return versions[0].version;
@@ -128,7 +132,7 @@ export const useWorkflowSchedule = ({
         const resolvedLatest = sortedVersions[0]?.version ?? workflowVersion;
         setVersions(sortedVersions);
         setDraft(current => {
-          if (schedule != null || getScheduleDraftKey(current) !== baselineKey) {
+          if (scheduleRef.current != null || getScheduleDraftKey(current) !== baselineKeyRef.current) {
             return current;
           }
           const updated = { ...current, workflowVersion: resolvedLatest };
@@ -143,7 +147,7 @@ export const useWorkflowSchedule = ({
     return () => {
       active = false;
     };
-  }, [baselineKey, schedule, workflowId, workflowVersion]);
+  }, [workflowId, workflowVersion]);
 
   const isDirty = useMemo(() => getScheduleDraftKey(draft) !== baselineKey, [baselineKey, draft]);
   const validationErrors = useMemo(() => validateScheduleDraft(draft), [draft]);

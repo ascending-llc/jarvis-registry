@@ -214,22 +214,39 @@ async def _prepare_scheduled_run(
         )
         return None
     if claimed.workflow_version is None or claimed.run_as_user_id is None:
-        await repository.disable_claim(claimed.id, claimed.lease_token)
-        logger.warning(
-            "Schedule %s has no pinned version; re-confirm required",
+        disabled = await repository.disable_claim(
             claimed.id,
+            claimed.lease_token,
+            extra_filter={
+                "workflow_version": claimed.workflow_version,
+                "run_as_user_id": claimed.run_as_user_id,
+            },
         )
+        if disabled:
+            logger.warning(
+                "Schedule %s has no pinned version; re-confirm required",
+                claimed.id,
+            )
+        else:
+            logger.info("Schedule %s was modified before disable; skipping this cycle", claimed.id)
         return None
     try:
         prepared = await resolve_workflow_version(definition, claimed.workflow_version)
     except WorkflowVersionNotFoundError:
-        await repository.disable_claim(claimed.id, claimed.lease_token)
-        logger.warning(
-            "Schedule %s skipped: pinned version %s of workflow %s not found",
+        disabled = await repository.disable_claim(
             claimed.id,
-            claimed.workflow_version,
-            claimed.workflow_definition_id,
+            claimed.lease_token,
+            extra_filter={"workflow_version": claimed.workflow_version},
         )
+        if disabled:
+            logger.warning(
+                "Schedule %s skipped: pinned version %s of workflow %s not found",
+                claimed.id,
+                claimed.workflow_version,
+                claimed.workflow_definition_id,
+            )
+        else:
+            logger.info("Schedule %s was modified before disable; skipping this cycle", claimed.id)
         return None
     created = await _create_scheduled_run(claimed, prepared, repository, lease_owner)
     if created is None:

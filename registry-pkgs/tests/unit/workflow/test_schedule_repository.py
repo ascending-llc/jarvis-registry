@@ -172,7 +172,7 @@ async def test_advance_and_insert_run_is_transactional_and_fenced(
     assert query["lease_token"] == "lease-1"
     assert query["workflow_version"] == 2
     assert query["run_as_user_id"] == run_as_user_id
-    assert query["initial_input"] == {"env": "prod"}
+    assert query["initial_input"] == {"$eq": {"env": "prod"}}
     assert collection.update_one.await_args.kwargs["session"] is session
     if matched_count:
         run.insert.assert_awaited_once_with(session=session)
@@ -198,6 +198,19 @@ async def test_disable_and_finish_claim_are_fenced(monkeypatch: pytest.MonkeyPat
     assert disable_call.args[1]["$set"]["enabled"] is False
     assert finish_call.args[0] == {"_id": schedule_id, "lease_token": "lease-1"}
     assert finish_call.args[1]["$set"]["last_run_id"] == run_id
+
+    fenced = await repository.disable_claim(
+        schedule_id,
+        "lease-1",
+        extra_filter={"workflow_version": None, "run_as_user_id": None},
+    )
+    assert fenced is True
+    assert collection.update_one.await_args.args[0] == {
+        "_id": schedule_id,
+        "lease_token": "lease-1",
+        "workflow_version": None,
+        "run_as_user_id": None,
+    }
 
 
 @pytest.mark.asyncio

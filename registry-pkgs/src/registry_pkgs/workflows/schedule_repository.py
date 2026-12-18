@@ -113,7 +113,7 @@ class WorkflowScheduleRepository:
                         "timezone": claimed.timezone,
                         "workflow_version": claimed.workflow_version,
                         "run_as_user_id": claimed.run_as_user_id,
-                        "initial_input": claimed.initial_input,
+                        "initial_input": {"$eq": claimed.initial_input},
                     },
                     {"$set": {"next_run_at": next_run_at}},
                     session=mongo_session,
@@ -123,9 +123,18 @@ class WorkflowScheduleRepository:
                 await run.insert(session=mongo_session)
         return True
 
-    async def disable_claim(self, schedule_id: PydanticObjectId, lease_token: str) -> bool:
+    async def disable_claim(
+        self,
+        schedule_id: PydanticObjectId,
+        lease_token: str,
+        *,
+        extra_filter: dict[str, Any] | None = None,
+    ) -> bool:
+        query = _lease_filter(schedule_id, lease_token)
+        if extra_filter:
+            query.update(extra_filter)
         result = await self._collection.update_one(
-            _lease_filter(schedule_id, lease_token),
+            query,
             {
                 "$set": {
                     "enabled": False,

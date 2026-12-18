@@ -752,7 +752,14 @@ async def test_prepare_scheduled_run_disables_unpinned_or_unbound_schedule(
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
 
     assert result is None
-    repository.disable_claim.assert_awaited_once_with(claimed.id, claimed.lease_token)
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        extra_filter={
+            "workflow_version": claimed.workflow_version,
+            "run_as_user_id": claimed.run_as_user_id,
+        },
+    )
     repository.advance_and_insert_run.assert_not_awaited()
 
 
@@ -778,7 +785,11 @@ async def test_prepare_scheduled_run_disables_schedule_when_pinned_version_missi
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
 
     assert result is None
-    repository.disable_claim.assert_awaited_once_with(claimed.id, claimed.lease_token)
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        extra_filter={"workflow_version": 99},
+    )
     repository.advance_and_insert_run.assert_not_awaited()
 
 
