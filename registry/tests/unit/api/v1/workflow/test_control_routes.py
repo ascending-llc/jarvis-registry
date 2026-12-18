@@ -50,9 +50,15 @@ def mock_acl():
 
 
 @pytest.fixture
-def mock_service():
+def mock_service(sample_user_context):
     """Return a WorkflowControlService with all directive methods mocked."""
     service = MagicMock(spec=WorkflowControlService)
+    service.load_run = AsyncMock(
+        return_value=_make_run(
+            WorkflowRunStatus.RUNNING,
+            triggering_user_id=sample_user_context["user_id"],
+        )
+    )
     service.send_pause = AsyncMock()
     service.send_resume = AsyncMock()
     service.send_cancel = AsyncMock()
@@ -63,11 +69,16 @@ def mock_service():
     return service
 
 
-def _make_run(status: WorkflowRunStatus = WorkflowRunStatus.RUNNING) -> SimpleNamespace:
+def _make_run(
+    status: WorkflowRunStatus = WorkflowRunStatus.RUNNING,
+    *,
+    triggering_user_id: str | None = None,
+) -> SimpleNamespace:
     """Build a lightweight fake WorkflowRun."""
     return SimpleNamespace(
         id=PydanticObjectId(),
         status=status,
+        triggering_user_id=triggering_user_id,
     )
 
 
@@ -641,3 +652,311 @@ async def test_replay_run_wraps_unexpected_exception(wf_id, sample_user_context,
         )
 
     assert exc_info.value.status_code == 500
+
+
+# ---------------------------------------------------------------------------
+# AS-2094: Run actor authorization (approve / pause / resume / cancel)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_approve_run_forbidden_for_non_triggering_viewer(wf_id, sample_user_context, mock_service, mock_acl):
+    other_user_id = str(PydanticObjectId())
+    mock_service.load_run.return_value = _make_run(
+        WorkflowRunStatus.AWAITING_APPROVAL,
+        triggering_user_id=other_user_id,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await approve_run(
+            workflow_id=wf_id,
+            run_id="run-1",
+            body=ResolveRequirementRequest(stepId="node-1", resolution=RequirementResolution.CONFIRM),
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "triggered this run" in exc_info.value.detail
+    mock_service.resolve_requirement.assert_not_awaited()
+    # Must NOT fall back to an EDIT check on approve
+    mock_acl.check_user_permission.assert_awaited_once()
+    assert mock_acl.check_user_permission.await_args.kwargs["required_permission"] == "VIEW"
+
+
+@pytest.mark.asyncio
+async def test_approve_run_forbidden_for_non_triggering_editor_or_owner(
+    wf_id, sample_user_context, mock_service, mock_acl
+):
+    """Even workflow EDIT/OWNER holders cannot resolve another user's HITL gate."""
+    from registry_pkgs.access_control import ResourcePermissions
+
+    other_user_id = str(PydanticObjectId())
+    mock_acl.check_user_permission.return_value = ResourcePermissions(VIEW=True, EDIT=True, DELETE=True, SHARE=True)
+    mock_service.load_run.return_value = _make_run(
+        WorkflowRunStatus.AWAITING_APPROVAL,
+        triggering_user_id=other_user_id,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await approve_run(
+            workflow_id=wf_id,
+            run_id="run-1",
+            body=ResolveRequirementRequest(stepId="node-1", resolution=RequirementResolution.CONFIRM),
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 403
+    mock_service.resolve_requirement.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_approve_run_forbidden_when_triggering_user_id_is_none(
+    wf_id, sample_user_context, mock_service, mock_acl
+):
+    mock_service.load_run.return_value = _make_run(
+        WorkflowRunStatus.AWAITING_APPROVAL,
+        triggering_user_id=None,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await approve_run(
+            workflow_id=wf_id,
+            run_id="run-1",
+            body=ResolveRequirementRequest(stepId="node-1", resolution=RequirementResolution.CONFIRM),
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 403
+    mock_service.resolve_requirement.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_approve_run_propagates_404_when_run_missing(wf_id, sample_user_context, mock_service, mock_acl):
+    mock_service.load_run.side_effect = HTTPException(status_code=404, detail="WorkflowRun 'run-1' not found")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await approve_run(
+            workflow_id=wf_id,
+            run_id="run-1",
+            body=ResolveRequirementRequest(stepId="node-1", resolution=RequirementResolution.CONFIRM),
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 404
+    mock_service.resolve_requirement.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_fn", "service_method", "result_status"),
+    [
+        (pause_run, "send_pause", WorkflowRunStatus.PAUSED),
+        (resume_run, "send_resume", WorkflowRunStatus.RUNNING),
+        (cancel_run, "send_cancel", WorkflowRunStatus.CANCELLED),
+    ],
+)
+async def test_directives_allow_non_triggering_workflow_editor(
+    wf_id,
+    sample_user_context,
+    mock_service,
+    mock_acl,
+    route_fn,
+    service_method,
+    result_status,
+):
+    other_user_id = str(PydanticObjectId())
+    mock_service.load_run.return_value = _make_run(WorkflowRunStatus.RUNNING, triggering_user_id=other_user_id)
+    getattr(mock_service, service_method).return_value = _make_run(result_status, triggering_user_id=other_user_id)
+
+    result = await route_fn(
+        workflow_id=wf_id,
+        run_id="run-1",
+        current_user=sample_user_context,
+        service=mock_service,
+        acl_service=mock_acl,
+    )
+
+    assert result.status == result_status
+    assert mock_acl.check_user_permission.await_count == 2
+    perms = [call.kwargs["required_permission"] for call in mock_acl.check_user_permission.await_args_list]
+    assert perms == ["VIEW", "EDIT"]
+    getattr(mock_service, service_method).assert_awaited_once_with(wf_id, "run-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_fn", "service_method", "edit_error_status"),
+    [
+        (pause_run, "send_pause", 403),
+        (resume_run, "send_resume", 403),
+        (cancel_run, "send_cancel", 403),
+        (pause_run, "send_pause", 503),
+        (resume_run, "send_resume", 503),
+        (cancel_run, "send_cancel", 503),
+    ],
+)
+async def test_directives_reject_non_triggering_viewer_or_unavailable_edit_acl(
+    wf_id,
+    sample_user_context,
+    mock_service,
+    mock_acl,
+    route_fn,
+    service_method,
+    edit_error_status,
+):
+    other_user_id = str(PydanticObjectId())
+    mock_service.load_run.return_value = _make_run(WorkflowRunStatus.RUNNING, triggering_user_id=other_user_id)
+    mock_acl.check_user_permission.side_effect = [
+        None,  # VIEW passes
+        HTTPException(status_code=edit_error_status, detail="edit check failed"),
+    ]
+
+    with pytest.raises(HTTPException) as exc_info:
+        await route_fn(
+            workflow_id=wf_id,
+            run_id="run-1",
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == edit_error_status
+    getattr(mock_service, service_method).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        ResolveRequirementRequest(stepId="node-1", resolution=RequirementResolution.CONFIRM),
+        ResolveRequirementRequest(stepId="node-1", resolution=RequirementResolution.REJECT, feedback="nope"),
+        ResolveRequirementRequest(
+            stepId="node-1",
+            resolution=RequirementResolution.EDIT,
+            editedOutput={"content": "injected"},
+        ),
+        ResolveRequirementRequest(
+            stepId="node-1",
+            resolution=RequirementResolution.USER_INPUT,
+            userInput={"key": "injected"},
+        ),
+        ResolveRequirementRequest(
+            stepId="node-1",
+            resolution=RequirementResolution.ROUTE_SELECT,
+            selectedChoices=["branch-b"],
+        ),
+    ],
+)
+async def test_approve_run_blocks_all_five_resolutions_for_non_triggering_user(
+    wf_id,
+    sample_user_context,
+    mock_service,
+    mock_acl,
+    body,
+):
+    other_user_id = str(PydanticObjectId())
+    mock_service.load_run.return_value = _make_run(
+        WorkflowRunStatus.AWAITING_APPROVAL,
+        triggering_user_id=other_user_id,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await approve_run(
+            workflow_id=wf_id,
+            run_id="run-1",
+            body=body,
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+
+    assert exc_info.value.status_code == 403
+    mock_service.resolve_requirement.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_fn", "service_method", "result_status"),
+    [
+        (pause_run, "send_pause", WorkflowRunStatus.PAUSED),
+        (resume_run, "send_resume", WorkflowRunStatus.RUNNING),
+        (cancel_run, "send_cancel", WorkflowRunStatus.CANCELLED),
+    ],
+)
+async def test_directives_on_orphan_run_allow_editor_and_reject_viewer(
+    wf_id,
+    sample_user_context,
+    mock_service,
+    mock_acl,
+    route_fn,
+    service_method,
+    result_status,
+):
+    """Runs with triggering_user_id=None can still be paused/resumed/cancelled by EDIT holders, not VIEW-only callers."""
+    mock_service.load_run.return_value = _make_run(WorkflowRunStatus.RUNNING, triggering_user_id=None)
+    getattr(mock_service, service_method).return_value = _make_run(result_status, triggering_user_id=None)
+
+    # EDIT holder succeeds
+    result = await route_fn(
+        workflow_id=wf_id,
+        run_id="run-1",
+        current_user=sample_user_context,
+        service=mock_service,
+        acl_service=mock_acl,
+    )
+    assert result.status == result_status
+
+    # VIEW-only caller fails with 403
+    mock_acl.check_user_permission.reset_mock()
+    getattr(mock_service, service_method).reset_mock()
+    mock_acl.check_user_permission.side_effect = [
+        None,
+        HTTPException(status_code=403, detail="no edit"),
+    ]
+    with pytest.raises(HTTPException) as exc_info:
+        await route_fn(
+            workflow_id=wf_id,
+            run_id="run-1",
+            current_user=sample_user_context,
+            service=mock_service,
+            acl_service=mock_acl,
+        )
+    assert exc_info.value.status_code == 403
+    getattr(mock_service, service_method).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_require_run_actor_never_matches_none_caller_to_none_triggering_user(wf_id, mock_service, mock_acl):
+    from registry.api.v1.workflow.control_routes import _require_run_actor
+
+    mock_service.load_run.return_value = _make_run(WorkflowRunStatus.AWAITING_APPROVAL, triggering_user_id=None)
+    user_without_id = {"user_id": None, "username": "anon", "scopes": ["workflows-control"]}
+
+    with pytest.raises(HTTPException) as approve_exc:
+        await _require_run_actor(
+            mock_acl,
+            mock_service,
+            user_without_id,
+            wf_id,
+            "run-1",
+            allow_workflow_editor=False,
+        )
+    assert approve_exc.value.status_code == 403
+
+    with pytest.raises(HTTPException) as directive_exc:
+        await _require_run_actor(
+            mock_acl,
+            mock_service,
+            user_without_id,
+            wf_id,
+            "run-1",
+            allow_workflow_editor=True,
+        )
+    assert directive_exc.value.status_code == 403
+    mock_acl.check_user_permission.assert_not_awaited()

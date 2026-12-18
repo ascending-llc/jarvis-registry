@@ -48,6 +48,56 @@ async def _require_workflow_view(
     )
 
 
+async def _require_run_actor(
+    acl_service: ACLService,
+    service: WorkflowControlService,
+    user_context: UserContextDict,
+    workflow_id: str,
+    run_id: str,
+    *,
+    allow_workflow_editor: bool,
+) -> None:
+    """Authorize a caller to act on a specific workflow run.
+
+    - The triggering user (matching ``run.triggering_user_id``) is always allowed.
+    - When ``allow_workflow_editor`` is True, a caller with EDIT permission on the
+      parent workflow is also allowed (raises 403 if denied, 503 if ACL is unavailable).
+    - Otherwise raises 403. Runs with ``triggering_user_id is None`` match no caller.
+    """
+    run = await service.load_run(workflow_id, run_id)
+    caller_user_id = user_context.get("user_id")
+    if caller_user_id and run.triggering_user_id and run.triggering_user_id == caller_user_id:
+        return
+    if allow_workflow_editor:
+        try:
+            workflow_oid = PydanticObjectId(workflow_id)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"Workflow {workflow_id!r} not found") from exc
+        if not caller_user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have EDIT permissions for this resource.",
+            )
+        try:
+            caller_oid = PydanticObjectId(caller_user_id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have EDIT permissions for this resource.",
+            ) from exc
+        await acl_service.check_user_permission(
+            user_id=caller_oid,
+            resource_type=RegistryResourceType.WORKFLOW,
+            resource_id=workflow_oid,
+            required_permission="EDIT",
+        )
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Only the user who triggered this run can resolve its approval gates",
+    )
+
+
 @router.post("/pause", response_model=DirectiveResponse)
 async def pause_run(
     workflow_id: str,
@@ -58,12 +108,23 @@ async def pause_run(
 ) -> DirectiveResponse:
     """Pause a running workflow run.
 
+    Requires workflow VIEW plus being the run's triggering user or a workflow EDIT holder
+    (returns 403 if denied, 503 if the EDIT ACL lookup is unavailable).
+
     The pause takes effect at the next step boundary — any step currently
     in-flight will complete before the run enters the PAUSED state in MongoDB.
     Idempotent: pausing an already-paused run returns 200.
     """
     try:
         await _require_workflow_view(acl_service, current_user, workflow_id)
+        await _require_run_actor(
+            acl_service,
+            service,
+            current_user,
+            workflow_id,
+            run_id,
+            allow_workflow_editor=True,
+        )
         run = await service.send_pause(workflow_id, run_id)
         return DirectiveResponse(run_id=str(run.id), status=run.status, message="Pause directive sent")
     except HTTPException:
@@ -83,10 +144,20 @@ async def resume_run(
 ) -> DirectiveResponse:
     """Resume a paused workflow run.
 
+    Requires workflow VIEW plus being the run's triggering user or a workflow EDIT holder
+    (returns 403 if denied, 503 if the EDIT ACL lookup is unavailable).
     Returns 400 if the run is not currently in PAUSED status.
     """
     try:
         await _require_workflow_view(acl_service, current_user, workflow_id)
+        await _require_run_actor(
+            acl_service,
+            service,
+            current_user,
+            workflow_id,
+            run_id,
+            allow_workflow_editor=True,
+        )
         run = await service.send_resume(workflow_id, run_id)
         return DirectiveResponse(run_id=str(run.id), status=run.status, message="Resume directive sent")
     except HTTPException:
@@ -106,11 +177,21 @@ async def cancel_run(
 ) -> DirectiveResponse:
     """Cancel a running or paused workflow run.
 
+    Requires workflow VIEW plus being the run's triggering user or a workflow EDIT holder
+    (returns 403 if denied, 503 if the EDIT ACL lookup is unavailable).
     Idempotent: cancelling an already-cancelled run returns 200.
     Returns 400 if the run has already reached a terminal state (completed or failed).
     """
     try:
         await _require_workflow_view(acl_service, current_user, workflow_id)
+        await _require_run_actor(
+            acl_service,
+            service,
+            current_user,
+            workflow_id,
+            run_id,
+            allow_workflow_editor=True,
+        )
         run = await service.send_cancel(workflow_id, run_id)
         return DirectiveResponse(run_id=str(run.id), status=run.status, message="Cancel directive sent")
     except HTTPException:
@@ -179,12 +260,21 @@ async def approve_run(
     - ``200``  decision accepted; ``continue_run`` triggered in the background
     - ``400``  resolution / requirement type mismatch (e.g. EDIT on a non-output-review
                requirement); missing required field (editedOutput / userInput / selectedChoices)
-    - ``403``  caller lacks ``workflows-control`` scope or VIEW permission on the workflow
+    - ``403``  caller lacks ``workflows-control`` scope, lacks VIEW permission on the
+               workflow, or is not the run's triggering user
     - ``404``  workflow, run, or step_id not found (incl. already-resolved requirement)
     - ``409``  run not in ``awaiting_approval`` (already resolved by someone else, timed out, completed)
     """
     try:
         await _require_workflow_view(acl_service, current_user, workflow_id)
+        await _require_run_actor(
+            acl_service,
+            service,
+            current_user,
+            workflow_id,
+            run_id,
+            allow_workflow_editor=False,
+        )
         run = await service.resolve_requirement(
             workflow_id,
             run_id,
