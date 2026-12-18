@@ -24,8 +24,15 @@ const _getErrorMessage = (error: unknown): string => {
 };
 
 export const GateApprovalToolbar: React.FC<GateApprovalToolbarProps> = ({ gateNodeId }) => {
-  const { activeRun, canControlWorkflow, getPendingConfirmation, resolveRequirement, refetchActiveRun } =
-    useWorkflowRuntime();
+  const {
+    activeRun,
+    canControlWorkflow,
+    canResolveGates,
+    triggeringUsername,
+    getPendingConfirmation,
+    resolveRequirement,
+    refetchActiveRun,
+  } = useWorkflowRuntime();
   const { showToast } = useGlobal();
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
@@ -42,19 +49,19 @@ export const GateApprovalToolbar: React.FC<GateApprovalToolbarProps> = ({ gateNo
     }
     if (
       !requirementKey ||
-      !canControlWorkflow ||
+      !canResolveGates ||
       (feedbackRequirementKey !== null && feedbackRequirementKey !== requirementKey)
     ) {
       setFeedbackRequirementKey(null);
       setFeedback('');
     }
-  }, [canControlWorkflow, feedbackRequirementKey, requirementKey, submittedRequirementKey]);
+  }, [canResolveGates, feedbackRequirementKey, requirementKey, submittedRequirementKey]);
 
   const submit = async (
     resolution: ResolveRequirementRequest['resolution'],
     rejectionFeedback?: string,
   ): Promise<boolean> => {
-    if (!requirement || !requirementKey || submittingRef.current) return false;
+    if (!canResolveGates || !requirement || !requirementKey || submittingRef.current) return false;
 
     submittingRef.current = true;
     setSubmitting(true);
@@ -75,7 +82,7 @@ export const GateApprovalToolbar: React.FC<GateApprovalToolbarProps> = ({ gateNo
   };
 
   const handleReject = () => {
-    if (!requirement || !requirementKey) return;
+    if (!canResolveGates || !requirement || !requirementKey) return;
     if (requirement.onReject === 'retry') {
       setFeedbackRequirementKey(requirementKey);
       return;
@@ -94,9 +101,13 @@ export const GateApprovalToolbar: React.FC<GateApprovalToolbarProps> = ({ gateNo
   const isVisible =
     canControlWorkflow && requirement !== null && requirementKey !== null && requirementKey !== submittedRequirementKey;
   const isFeedbackDialogOpen =
-    feedbackRequirementKey !== null && feedbackRequirementKey === requirementKey && canControlWorkflow;
+    feedbackRequirementKey !== null && feedbackRequirementKey === requirementKey && canResolveGates;
   const confirmationMessage =
     requirement?.confirmationMessage || 'Review and approve to continue, or reject this step.';
+  const waitingMessage = triggeringUsername
+    ? `Waiting for ${triggeringUsername}`
+    : 'Waiting for the user who started this run';
+  const buttonTooltip = canResolveGates ? confirmationMessage : waitingMessage;
 
   return (
     <>
@@ -109,22 +120,27 @@ export const GateApprovalToolbar: React.FC<GateApprovalToolbarProps> = ({ gateNo
         onClick={event => event.stopPropagation()}
         onDoubleClick={event => event.stopPropagation()}
       >
+        {!canResolveGates && (
+          <span className='rounded-full border border-[var(--jarvis-border)] bg-[var(--jarvis-card)] px-3 py-1.5 text-xs font-medium text-[var(--jarvis-subtle)] shadow-md'>
+            {waitingMessage}
+          </span>
+        )}
         <button
           type='button'
-          title={confirmationMessage}
+          title={buttonTooltip}
           aria-label={`Approve: ${confirmationMessage}`}
           onClick={() => void submit('confirm')}
-          disabled={submitting}
+          disabled={submitting || !canResolveGates}
           className='rounded-full border border-[var(--jarvis-success)] bg-[var(--jarvis-card)] px-3.5 py-1.5 text-xs font-medium text-[var(--jarvis-success)] shadow-md transition-colors hover:bg-[var(--jarvis-success-soft)] focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-success)]/30 disabled:cursor-not-allowed disabled:opacity-50'
         >
           {submitting ? 'Submitting...' : 'Approve'}
         </button>
         <button
           type='button'
-          title={confirmationMessage}
+          title={buttonTooltip}
           aria-label={`Reject: ${confirmationMessage}`}
           onClick={handleReject}
-          disabled={submitting}
+          disabled={submitting || !canResolveGates}
           className='rounded-full border border-[var(--jarvis-danger)] bg-[var(--jarvis-card)] px-3.5 py-1.5 text-xs font-medium text-[var(--jarvis-danger-text)] shadow-md transition-colors hover:bg-[var(--jarvis-danger-soft)] focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-danger)]/30 disabled:cursor-not-allowed disabled:opacity-50'
         >
           Reject

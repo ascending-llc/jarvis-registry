@@ -287,6 +287,8 @@ export interface WorkflowRun {
   startedAt: string;
   finishedAt?: string;
   parentRunId?: string | null;
+  triggeringUserId?: string | null;
+  triggeringUsername?: string | null;
   errorSummary?: string | null;
   nodeRuns?: NodeRun[];
   initialInput?: Record<string, any>;
@@ -317,6 +319,8 @@ export interface WorkflowRunStatusResponse {
   runId: string;
   workflowId: string;
   status: WorkflowRunStatus;
+  triggeringUserId: string | null;
+  triggeringUsername: string | null;
   pendingRequirements: StepRequirementSummary[];
   nodeRuns: NodeRunSummary[];
 }
