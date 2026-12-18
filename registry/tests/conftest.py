@@ -22,6 +22,7 @@ from registry_pkgs.testing.fixtures import setup_registry_test_env
 setup_registry_test_env()
 
 # Import our application and services
+from registry.core.cookies import SESSION_COOKIE_NAME  # noqa: E402
 from registry.main import app  # noqa: E402
 from registry.services.search.base import VectorSearchService  # noqa: E402
 from registry.services.server_service import ServerServiceV1  # noqa: E402
@@ -262,18 +263,14 @@ def user_session_cookie():
 @pytest.fixture
 def user_test_client(user_session_cookie) -> TestClient:
     """Create a test client with regular user authentication."""
-    from registry.core.config import settings
-
-    return TestClient(app, cookies={settings.session_cookie_name: user_session_cookie})
+    return TestClient(app, cookies={SESSION_COOKIE_NAME: user_session_cookie})
 
 
 @pytest.fixture
 async def async_client(admin_session_cookie) -> AsyncGenerator[AsyncClient, None]:
     """Create an async client for testing with admin authentication."""
-    from registry.core.config import settings
-
     async with AsyncClient(
-        app=app, base_url="http://test", cookies={settings.session_cookie_name: admin_session_cookie}
+        app=app, base_url="http://test", cookies={SESSION_COOKIE_NAME: admin_session_cookie}
     ) as client:
         yield client
 
@@ -281,9 +278,7 @@ async def async_client(admin_session_cookie) -> AsyncGenerator[AsyncClient, None
 @pytest.fixture
 def authenticated_headers(admin_session_cookie) -> dict[str, str]:
     """Create headers for authenticated requests."""
-    from registry.core.config import settings
-
-    return {"Cookie": f"{settings.session_cookie_name}={admin_session_cookie}"}
+    return {"Cookie": f"{SESSION_COOKIE_NAME}={admin_session_cookie}"}
 
 
 @pytest.fixture

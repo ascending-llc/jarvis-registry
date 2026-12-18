@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.utils.csrf import compute_csrf_token
 from registry_pkgs.core.config import MongoConfig
 from registry_pkgs.core.jwt_tokens import mint_crud_session_token
@@ -179,7 +180,7 @@ async def _make_registry_token(a2a_pool: list[str]) -> str:
 
 def _session_headers(token: str) -> dict[str, str]:
     return {
-        "Cookie": f"{settings.session_cookie_name}={token}",
+        "Cookie": f"{SESSION_COOKIE_NAME}={token}",
         settings.csrf_header_name: compute_csrf_token(token),
     }
 

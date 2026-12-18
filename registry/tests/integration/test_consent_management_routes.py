@@ -13,6 +13,7 @@ from registry.app_factory import _configure_middleware, _customize_openapi
 from registry.constants import MAX_CONSENT_CLIENT_ID_LENGTH, MAX_CONSENT_RESOURCE_PATH_LENGTH
 from registry.container import RegistryContainer
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.core.exception_handler import register_validation_exception_handler
 from registry.routers import register_routers
 from registry.services.a2a_agent_service import A2AAgentService
@@ -73,7 +74,7 @@ def _sign_in(client: AsyncClient, user_id: str, scope: str = "user-read") -> dic
         expires_in_seconds=300,
         extra_claims={"scope": scope},
     )
-    client.cookies.set(settings.session_cookie_name, token)
+    client.cookies.set(SESSION_COOKIE_NAME, token)
     return {settings.csrf_header_name: compute_csrf_token(token)}
 
 

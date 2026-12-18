@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .constants import OPENAPI_SESSION_COOKIE_SCHEME
 from .core.config import settings
+from .core.cookies import SESSION_COOKIE_NAME
 from .core.exception_handler import register_validation_exception_handler
 from .mcpgw.core.client_info_store import ClientInfoCaptureMiddleware, ClientInfoStore
 from .mcpgw.core.protocol_gate import ModernProtocolGate
@@ -142,7 +143,7 @@ def _customize_openapi(app: FastAPI):
             OPENAPI_SESSION_COOKIE_SCHEME: {
                 "type": "apiKey",
                 "in": "cookie",
-                "name": settings.session_cookie_name,
+                "name": SESSION_COOKIE_NAME,
             },
             "Bearer": {
                 "type": "http",

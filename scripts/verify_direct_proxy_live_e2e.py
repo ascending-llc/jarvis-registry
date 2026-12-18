@@ -43,6 +43,7 @@ from redis.asyncio import Redis
 
 from registry.constants import UrlElicitationInputKey
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.utils.csrf import compute_csrf_token
 from registry_pkgs.core.jwt_tokens import mint_crud_session_token, mint_managed_agent_token
 
@@ -197,7 +198,7 @@ class LiveProbe:
             extra_claims={"preferred_username": self.run, "scope": "user-read"},
         )
         cookie = {
-            "Cookie": f"{settings.session_cookie_name}={session}",
+            "Cookie": f"{SESSION_COOKIE_NAME}={session}",
             settings.csrf_header_name: compute_csrf_token(session),
         }
         url = f"{self.base}/api/{settings.api_version}/mcp/consent/server"

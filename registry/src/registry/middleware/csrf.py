@@ -7,6 +7,7 @@ from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..core.config import settings
+from ..core.cookies import SESSION_COOKIE_NAME
 from ..utils.csrf import compute_csrf_token
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ class CSRFMiddleware:
             await self.app(scope, receive, send)
             return
 
-        session_cookie = request.cookies.get(settings.session_cookie_name)
+        session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
         if not session_cookie:
             await self.app(scope, receive, send)
             return

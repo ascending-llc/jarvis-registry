@@ -35,6 +35,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from registry import settings  # noqa: E402
+from registry.core.cookies import SESSION_COOKIE_NAME  # noqa: E402
 from registry.services.access_control_service import ACLService, load_role_cache  # noqa: E402
 from registry.utils.csrf import compute_csrf_token  # noqa: E402
 from registry_pkgs.core.config import MongoConfig  # noqa: E402
@@ -104,7 +105,7 @@ def _make_token(user_id: str) -> str:
 
 def _session_headers(token: str) -> dict[str, str]:
     return {
-        "Cookie": f"{settings.session_cookie_name}={token}",
+        "Cookie": f"{SESSION_COOKIE_NAME}={token}",
         settings.csrf_header_name: compute_csrf_token(token),
     }
 

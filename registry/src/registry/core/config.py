@@ -26,13 +26,7 @@ class Settings(JarvisBaseSettings):
     mcp_client_info: dict[str, str] = MCP_CLIENT_INFO
 
     # ==================== Session ====================
-    session_cookie_name: str = "jarvis_registry_session"
-    refresh_cookie_name: str = "jarvis_registry_refresh"
-    csrf_cookie_name: str = "jarvis_registry_csrf"
     session_max_age_seconds: int = 60 * 60 * 8
-    session_cookie_domain: str | None = None
-    oauth2_code_verifier_cookie_name: str = "registry_oauth2_code_verifier"
-    oauth2_state_nonce_cookie_name: str = "registry_oauth2_state_nonce"
 
     # ==================== Headers ====================
     auth_egress_header: str = "Authorization"

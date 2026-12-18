@@ -14,7 +14,8 @@ A user can sign in to that account in another browser.
 
 ## Session and permissions
 
-The browser sends the Registry session cookie (default `jarvis_registry_session`).
+The browser sends `__Host-jarvis_registry_session` in secure mode or
+`jarvis_registry_session` when `SESSION_COOKIE_SECURE=false`.
 The endpoint requires `user-read`. A gateway request may have started with a Bearer token,
 but a browser session is still required to complete the flow.
 

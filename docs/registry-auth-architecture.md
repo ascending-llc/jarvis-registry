@@ -627,7 +627,7 @@ The registry authentication system requires several configuration parameters:
 ```bash
 # Core authentication settings
 SECRET_KEY=your-secure-secret-key-here
-SESSION_COOKIE_NAME=mcp_gateway_session
+SESSION_COOKIE_SECURE=true  # Use false only for local HTTP development
 SESSION_MAX_AGE_SECONDS=28800  # 8 hours
 
 # Traditional authentication
@@ -714,6 +714,8 @@ except BadSignature:
 
 **Issue**: OAuth2 login fails or redirects incorrectly
 ```python
+from registry.core.cookies import SESSION_COOKIE_NAME
+
 # Debug OAuth2 callback
 @router.get("/auth/callback")
 async def oauth2_callback(request: Request, error: str = None):
@@ -721,9 +723,8 @@ async def oauth2_callback(request: Request, error: str = None):
         logger.error(f"OAuth2 error: {error}")
         return RedirectResponse(url=f"/login?error={error}")
 
-    # Check session cookie validity
-    session_cookie = request.cookies.get(settings.session_cookie_name)
-    logger.info(f"OAuth2 callback session: {session_cookie[:20]}..." if session_cookie else "No session")
+    session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    logger.info("Session cookie present: %s", bool(session_cookie))
 ```
 
 **Solutions**:

@@ -32,6 +32,8 @@ from bson import ObjectId
 from pymongo import MongoClient
 from pymongo.database import Database
 
+from scripts._skill_sync_cookies import extract_csrf
+
 dotenv.load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -49,14 +51,6 @@ TERMINAL_JOB_STATUSES = {"success", "partial_success", "failed"}
 TOKEN_TYPES = ["skill_sync_github_access", "skill_sync_github_refresh"]
 POLL_INTERVAL_SECONDS = 2
 MAX_WAIT_SECONDS = 180
-
-
-def _extract_csrf(cookie: str) -> str | None:
-    for part in cookie.split(";"):
-        name, _, value = part.strip().partition("=")
-        if name == "jarvis_registry_csrf" and value:
-            return value
-    return None
 
 
 def _get_database() -> Database:
@@ -231,9 +225,9 @@ class SkillSyncExecuteE2E:
         if not cookie:
             raise ValueError("COOKIE env var is required")
 
-        csrf = os.environ.get("CSRF") or _extract_csrf(cookie)
+        csrf = os.environ.get("CSRF") or extract_csrf(cookie)
         if not csrf:
-            raise ValueError("CSRF env var is required, or COOKIE must include jarvis_registry_csrf")
+            raise ValueError("Set CSRF or include __Host-jarvis_registry_csrf or jarvis_registry_csrf in COOKIE")
 
         base_url = os.environ.get("BASE_URL", DEFAULT_BASE_URL).rstrip("/")
         self.api = f"{base_url}/api/v1/skill-sync-sources"

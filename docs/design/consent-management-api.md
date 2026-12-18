@@ -50,10 +50,10 @@ Use a Registry session with the `user-read` scope for all endpoints in the overv
 
 | Parameter | In | Required for | Value |
 |---|---|---|---|
-| `jarvis_registry_session` | Cookie | Every request | The signed-in user's session. A gateway Bearer token alone receives `401`. |
-| `X-Jarvis-CSRF` | Header | Every POST and DELETE | The value of the `jarvis_registry_csrf` cookie. A missing or invalid header returns `403`. |
+| `__Host-jarvis_registry_session` | Cookie | Every request | The signed-in user's session. A gateway Bearer token alone receives `401`. |
+| `X-Jarvis-CSRF` | Header | Every POST and DELETE | The value of the `__Host-jarvis_registry_csrf` cookie. A missing or invalid header returns `403`. |
 
-Names shown are the defaults. Send request bodies as `application/json`.
+The table shows secure mode (`SESSION_COOKIE_SECURE=true`). For local HTTP with `SESSION_COOKIE_SECURE=false`, omit the `__Host-` prefix from both cookie names. Send request bodies as `application/json`.
 
 ## API Endpoints
 

@@ -190,11 +190,6 @@ def get_workflow_control_service(
     return container.workflow_control_service
 
 
-def check_if_https(request: Request) -> bool:
-    x_forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    return x_forwarded_proto == "https" or request.url.scheme == "https"
-
-
 def get_workflow_service(container: RegistryContainer = Depends(get_container)) -> WorkflowService:
     return container.workflow_service
 

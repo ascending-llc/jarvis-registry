@@ -5,15 +5,14 @@ Unit tests for authentication routes.
 import base64
 import json
 import time
-from http.cookies import SimpleCookie
-from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from bson import ObjectId
 from fastapi import Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import RedirectResponse
+from tests.oauth_callback_support import assert_auth_cookies_cleared, cookies_from_response
 
 from registry.api.redirect_routes import (
     get_oauth2_providers,
@@ -23,6 +22,7 @@ from registry.api.redirect_routes import (
     refresh_token,
 )
 from registry.core.config import settings as token_settings
+from registry.core.cookies import CSRF_COOKIE_NAME, REFRESH_COOKIE_NAME, SESSION_COOKIE_NAME
 from registry.utils.crypto_utils import (
     REFRESH_TOKEN_EXPIRES_SECONDS,
     verify_access_token,
@@ -66,28 +66,6 @@ def _valid_oauth2_state() -> str:
     return _encode_oauth2_state({"nonce": _TEST_STATE_NONCE})
 
 
-def _cookies_from_response(response: Response) -> SimpleCookie:
-    cookies = SimpleCookie()
-    for key, value in response.raw_headers:
-        if key == b"set-cookie":
-            cookies.load(value.decode())
-    return cookies
-
-
-def _assert_auth_cookies_cleared(
-    cookies: SimpleCookie,
-    settings_obj: Any,
-) -> None:
-    for cookie_name in (
-        settings_obj.session_cookie_name,
-        settings_obj.refresh_cookie_name,
-        settings_obj.csrf_cookie_name,
-    ):
-        assert cookie_name in cookies
-        assert cookies[cookie_name].value == ""
-        assert cookies[cookie_name]["max-age"] == "0"
-
-
 @pytest.mark.unit
 @pytest.mark.auth
 class TestAuthRoutes:
@@ -110,13 +88,8 @@ class TestAuthRoutes:
         with patch("registry.api.redirect_routes.settings") as mock_settings:
             mock_settings.auth_server_url = "http://auth.example.com"
             mock_settings.auth_server_external_url = "http://auth.example.com"
-            mock_settings.session_cookie_name = "session"
-            mock_settings.refresh_cookie_name = "refresh"
-            mock_settings.csrf_cookie_name = "csrf"
-            mock_settings.oauth2_code_verifier_cookie_name = "registry_oauth2_code_verifier"
-            mock_settings.oauth2_state_nonce_cookie_name = "registry_oauth2_state_nonce"
-            mock_settings.session_max_age_seconds = 3600
-            mock_settings.session_cookie_secure = False
+            mock_settings.oauth_session_ttl_seconds = 600
+            mock_settings.session_cookie_secure = token_settings.session_cookie_secure
             mock_settings.templates_dir = "/templates"
             mock_settings.registry_client_url = "http://localhost:8000"
             mock_settings.registry_redirect_uri = "http://localhost:8000"
@@ -287,11 +260,11 @@ class TestAuthRoutes:
         assert response.status_code == 302
         assert response.headers["location"] == f"{mock_settings.registry_client_url}"
 
-        cookies = _cookies_from_response(response)
+        cookies = cookies_from_response(response)
 
-        assert cookies[mock_settings.session_cookie_name].value == "mock-access-token"
-        assert cookies[mock_settings.refresh_cookie_name].value == "mock-refresh-token"
-        assert cookies[mock_settings.csrf_cookie_name].value == compute_csrf_token("mock-access-token")
+        assert cookies[SESSION_COOKIE_NAME].value == "mock-access-token"
+        assert cookies[REFRESH_COOKIE_NAME].value == "mock-refresh-token"
+        assert cookies[CSRF_COOKIE_NAME].value == compute_csrf_token("mock-access-token")
 
     @pytest.mark.asyncio
     async def test_oauth2_callback_rejects_invalid_access_token_signature(self, mock_request, mock_settings, mock_code):
@@ -470,11 +443,7 @@ class TestAuthRoutes:
 
         assert response.status_code == 204
 
-        cookies = _cookies_from_response(response)
-
-        assert mock_settings.csrf_cookie_name in cookies
-        assert cookies[mock_settings.csrf_cookie_name].value == ""
-        assert cookies[mock_settings.csrf_cookie_name]["max-age"] == "0"
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_refresh_token_success_sets_csrf_cookie(self, mock_request, mock_settings):
@@ -498,47 +467,39 @@ class TestAuthRoutes:
             patch("registry.api.redirect_routes.generate_access_token", return_value="new-access-token"),
             patch("registry.api.redirect_routes.generate_refresh_token", return_value="new-refresh-token"),
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=_stub_resolver()
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=_stub_resolver())
 
         assert response.status_code == 200
 
-        cookies = _cookies_from_response(response)
+        cookies = cookies_from_response(response)
 
-        assert cookies[mock_settings.session_cookie_name].value == "new-access-token"
-        assert cookies[mock_settings.csrf_cookie_name].value == compute_csrf_token("new-access-token")
-        assert cookies[mock_settings.refresh_cookie_name].value == "new-refresh-token"
-        assert cookies[mock_settings.refresh_cookie_name]["max-age"] == str(REFRESH_TOKEN_EXPIRES_SECONDS)
+        assert cookies[SESSION_COOKIE_NAME].value == "new-access-token"
+        assert cookies[CSRF_COOKIE_NAME].value == compute_csrf_token("new-access-token")
+        assert cookies[REFRESH_COOKIE_NAME].value == "new-refresh-token"
+        assert cookies[REFRESH_COOKIE_NAME]["max-age"] == str(REFRESH_TOKEN_EXPIRES_SECONDS)
 
     @pytest.mark.asyncio
     async def test_refresh_token_no_refresh_cookie_clears_csrf_cookie(self, mock_request, mock_settings):
         """No refresh cookie must clear the CSRF cookie and return 401."""
         resolver = _stub_resolver()
-        response = await refresh_token(mock_request, refresh=None, is_https=False, resolver=resolver)
+        response = await refresh_token(mock_request, refresh=None, resolver=resolver)
 
         assert response.status_code == 401
         resolver.resolve.assert_not_awaited()
 
-        cookies = _cookies_from_response(response)
-
-        assert cookies[mock_settings.csrf_cookie_name].value == ""
-        assert cookies[mock_settings.csrf_cookie_name]["max-age"] == "0"
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_refresh_token_invalid_token_clears_csrf_cookie(self, mock_request, mock_settings):
         """An invalid or expired refresh token must clear the CSRF cookie and return 401."""
         resolver = _stub_resolver()
         with patch("registry.api.redirect_routes.verify_refresh_token", return_value=None):
-            response = await refresh_token(mock_request, refresh="expired-token", is_https=False, resolver=resolver)
+            response = await refresh_token(mock_request, refresh="expired-token", resolver=resolver)
 
         assert response.status_code == 401
         resolver.resolve.assert_not_awaited()
 
-        cookies = _cookies_from_response(response)
-
-        assert cookies[mock_settings.csrf_cookie_name].value == ""
-        assert cookies[mock_settings.csrf_cookie_name]["max-age"] == "0"
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_refresh_token_rejects_signed_legacy_subject(self, mock_request, mock_settings):
@@ -562,11 +523,11 @@ class TestAuthRoutes:
             patch("registry.api.redirect_routes.generate_access_token") as mock_gen_access,
             patch("registry.api.redirect_routes.generate_refresh_token") as mock_gen_refresh,
         ):
-            response = await refresh_token(mock_request, refresh=token, is_https=False, resolver=resolver)
+            response = await refresh_token(mock_request, refresh=token, resolver=resolver)
 
         assert response.status_code == 401
         assert json.loads(response.body)["detail"] == "Refresh token missing required identity claims"
-        _assert_auth_cookies_cleared(_cookies_from_response(response), mock_settings)
+        assert_auth_cookies_cleared(response)
         mock_gen_access.assert_not_called()
         mock_gen_refresh.assert_not_called()
         resolver.resolve.assert_not_awaited()
@@ -606,14 +567,13 @@ class TestAuthRoutes:
         response = await refresh_token(
             mock_request,
             refresh=token,
-            is_https=False,
             resolver=_stub_resolver(scopes=["servers-read"]),
         )
 
         assert response.status_code == 200
-        cookies = _cookies_from_response(response)
-        access_claims = verify_access_token(cookies[mock_settings.session_cookie_name].value)
-        refresh_claims = verify_refresh_token(cookies[mock_settings.refresh_cookie_name].value)
+        cookies = cookies_from_response(response)
+        access_claims = verify_access_token(cookies[SESSION_COOKIE_NAME].value)
+        refresh_claims = verify_refresh_token(cookies[REFRESH_COOKIE_NAME].value)
         for minted_claims in (access_claims, refresh_claims):
             assert minted_claims is not None
             assert minted_claims["sub"] == minted_claims["user_id"] == _TEST_USER_ID
@@ -640,17 +600,13 @@ class TestAuthRoutes:
             response = await refresh_token(
                 mock_request,
                 refresh="valid-refresh-token",
-                is_https=False,
                 resolver=_stub_resolver(scope_groups=[], scopes=[]),
             )
 
         assert response.status_code == 401
         assert json.loads(response.body)["detail"] == "No permissions are currently assigned to this account"
 
-        cookies = _cookies_from_response(response)
-
-        assert cookies[mock_settings.csrf_cookie_name].value == ""
-        assert cookies[mock_settings.csrf_cookie_name]["max-age"] == "0"
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_refresh_token_reissued_claims_match_prior_token(self, mock_request, mock_settings):
@@ -682,7 +638,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="new-refresh-token"
             ) as mock_gen_refresh,
         ):
-            await refresh_token(mock_request, refresh="valid-refresh-token", is_https=False, resolver=resolver)
+            await refresh_token(mock_request, refresh="valid-refresh-token", resolver=resolver)
 
         mock_gen_refresh.assert_called_once()
         call_kwargs = mock_gen_refresh.call_args.kwargs
@@ -726,7 +682,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="refresh-token-1"
             ) as mock_gen_refresh_1,
         ):
-            response_1 = await refresh_token(mock_request, refresh="refresh-token-0", is_https=False, resolver=resolver)
+            response_1 = await refresh_token(mock_request, refresh="refresh-token-0", resolver=resolver)
 
         assert response_1.status_code == 200
         first_rotation_session_start = mock_gen_refresh_1.call_args.kwargs["session_started_at"]
@@ -742,7 +698,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="refresh-token-2"
             ) as mock_gen_refresh_2,
         ):
-            response_2 = await refresh_token(mock_request, refresh="refresh-token-1", is_https=False, resolver=resolver)
+            response_2 = await refresh_token(mock_request, refresh="refresh-token-1", resolver=resolver)
 
         assert response_2.status_code == 200
         assert mock_gen_refresh_2.call_args.kwargs["session_started_at"] == fixed_session_start
@@ -771,9 +727,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="new-refresh-token"
             ) as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=_stub_resolver()
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=_stub_resolver())
 
         assert response.status_code == 200
         assert mock_gen_refresh.call_args.kwargs["session_started_at"] == fixed_session_start
@@ -802,9 +756,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="new-refresh-token"
             ) as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=_stub_resolver()
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=_stub_resolver())
 
         assert response.status_code == 200
         carried_session_start = mock_gen_refresh.call_args.kwargs["session_started_at"]
@@ -832,16 +784,13 @@ class TestAuthRoutes:
             patch("registry.api.redirect_routes.generate_access_token") as mock_gen_access,
             patch("registry.api.redirect_routes.generate_refresh_token") as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=resolver
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=resolver)
 
         assert response.status_code == 401
         mock_gen_access.assert_not_called()
         mock_gen_refresh.assert_not_called()
         resolver.resolve.assert_not_awaited()
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_refresh_token_invalid_session_started_at_returns_401(self, mock_request, mock_settings):
@@ -865,16 +814,13 @@ class TestAuthRoutes:
             patch("registry.api.redirect_routes.generate_access_token") as mock_gen_access,
             patch("registry.api.redirect_routes.generate_refresh_token") as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=resolver
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=resolver)
 
         assert response.status_code == 401
         mock_gen_access.assert_not_called()
         mock_gen_refresh.assert_not_called()
         resolver.resolve.assert_not_awaited()
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("claim_name", ["sub", "auth_method", "provider"])
@@ -905,16 +851,13 @@ class TestAuthRoutes:
             patch("registry.api.redirect_routes.generate_access_token") as mock_gen_access,
             patch("registry.api.redirect_routes.generate_refresh_token") as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=resolver
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=resolver)
 
         assert response.status_code == 401
         mock_gen_access.assert_not_called()
         mock_gen_refresh.assert_not_called()
         resolver.resolve.assert_not_awaited()
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -955,9 +898,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="new-refresh-token"
             ) as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=resolver
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=resolver)
 
         assert response.status_code == 200
         assert mock_gen_access.call_args.kwargs["groups"] == ["jarvis-registry-user"]
@@ -986,17 +927,14 @@ class TestAuthRoutes:
             patch("registry.api.redirect_routes.generate_access_token") as mock_gen_access,
             patch("registry.api.redirect_routes.generate_refresh_token") as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=resolver
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=resolver)
 
         assert response.status_code == 401
         mock_gen_access.assert_not_called()
         mock_gen_refresh.assert_not_called()
         resolver.resolve.assert_not_awaited()
 
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_refresh_token_missing_session_started_at_grandfathered(self, mock_request, mock_settings):
@@ -1021,9 +959,7 @@ class TestAuthRoutes:
                 "registry.api.redirect_routes.generate_refresh_token", return_value="new-refresh-token"
             ) as mock_gen_refresh,
         ):
-            response = await refresh_token(
-                mock_request, refresh="valid-refresh-token", is_https=False, resolver=_stub_resolver()
-            )
+            response = await refresh_token(mock_request, refresh="valid-refresh-token", resolver=_stub_resolver())
 
         assert response.status_code == 200
 
@@ -1037,17 +973,15 @@ class TestAuthRoutes:
     async def test_refresh_token_401_branches_clear_auth_cookies(self, mock_request, mock_settings):
         """All 401 error branches (no cookie, invalid token, no scopes) must clear auth cookies."""
         # Branch 1: no cookie
-        response = await refresh_token(mock_request, refresh=None, is_https=False, resolver=_stub_resolver())
+        response = await refresh_token(mock_request, refresh=None, resolver=_stub_resolver())
         assert response.status_code == 401
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
         # Branch 2: invalid token
         with patch("registry.api.redirect_routes.verify_refresh_token", return_value=None):
-            response = await refresh_token(mock_request, refresh="bad-token", is_https=False, resolver=_stub_resolver())
+            response = await refresh_token(mock_request, refresh="bad-token", resolver=_stub_resolver())
         assert response.status_code == 401
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
         # Branch 3: no scopes
         no_scope_claims = {
@@ -1065,13 +999,11 @@ class TestAuthRoutes:
             response = await refresh_token(
                 mock_request,
                 refresh="valid-token",
-                is_https=False,
                 resolver=_stub_resolver(scope_groups=[], scopes=[]),
             )
         assert response.status_code == 401
         assert json.loads(response.body)["detail"] == "No permissions are currently assigned to this account"
-        cookies = _cookies_from_response(response)
-        _assert_auth_cookies_cleared(cookies, mock_settings)
+        assert_auth_cookies_cleared(response)
 
     @pytest.mark.asyncio
     async def test_oauth2_callback_filters_groups_before_minting_tokens(self, mock_request, mock_settings, mock_code):

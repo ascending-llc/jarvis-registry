@@ -47,7 +47,9 @@ Incoming Request
 `UnifiedAuthMiddleware` runs on every request. It accepts two credential forms:
 
 - **JWT Bearer token** — signed HS256 or RS256 token issued by the auth server or a trusted IdP (Keycloak, Cognito, Entra ID). Verified via `verify_access_token()` / `decode_jwt()`.
-- **Session cookies** (`jarvis_registry_session` and `jarvis_registry_refresh` by default) — for browser users who went through the OAuth2 login flow. These cookie names are configurable via application settings, so deployed environments may use different names.
+- **Session cookie** — after OAuth2 login, the browser sends `__Host-jarvis_registry_session` for authentication. The refresh endpoint uses `__Host-jarvis_registry_refresh` to renew the session.
+
+With `SESSION_COOKIE_SECURE=true`, Registry accepts only the prefixed cookie names. All five Registry cookies use `Secure`, `SameSite=Lax`, `Path=/` and no `Domain`. This includes the temporary login cookies `__Host-registry_oauth2_code_verifier` and `__Host-registry_oauth2_state_nonce`. Only `__Host-jarvis_registry_csrf` is readable by JavaScript. For local HTTP, `SESSION_COOKIE_SECURE=false` removes the `__Host-` prefix and `Secure` attribute.
 
 On success, identity and group membership are stored in `request.state.user` as a `UserContextDict`. Public paths include health checks and the Registry login redirect. The [MCP OAuth callback](mcp-oauth-callback-api.md) and [GitHub skill sync callback](skill-sync-source-api.md#8-oauth-callback) require a Registry session. A browser without a valid session goes through login before Registry checks the endpoint scope and flow owner.
 

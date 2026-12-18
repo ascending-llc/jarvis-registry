@@ -8,9 +8,13 @@ The Skills API uses **dual authentication** — the auth method depends on the e
 
 | Endpoint type | Auth method | Credential | Required scope |
 |---------------|-------------|------------|----------------|
-| Sync-down reads (`GET /skills`, `GET /skills/{id}/content`) | Session cookie **or** Bearer token | `jarvis_registry_session` cookie / `Authorization: Bearer <token>` | `skills-read` |
-| All other reads (`GET /skills/{id}`, `GET /skills/{id}/files/{path}`) | Session cookie only | `jarvis_registry_session` cookie | `skills-read` |
-| Writes (`POST`, `PATCH`, `DELETE`) | Session cookie only | `jarvis_registry_session` cookie + `X-Jarvis-CSRF` header | `skills-write` |
+| Sync-down reads (`GET /skills`, `GET /skills/{id}/content`) | Session cookie **or** Bearer token | `__Host-jarvis_registry_session` cookie / `Authorization: Bearer <token>` | `skills-read` |
+| All other reads (`GET /skills/{id}`, `GET /skills/{id}/files/{path}`) | Session cookie only | `__Host-jarvis_registry_session` cookie | `skills-read` |
+| Writes (`POST`, `PATCH`, `DELETE`) | Session cookie only | `__Host-jarvis_registry_session` cookie + `X-Jarvis-CSRF` header | `skills-write` |
+
+The examples use secure mode (`SESSION_COOKIE_SECURE=true`). For writes, copy the value of the
+`__Host-jarvis_registry_csrf` cookie into `X-Jarvis-CSRF`. For local HTTP with `SESSION_COOKIE_SECURE=false`,
+omit the `__Host-` prefix from both cookie names.
 
 Sync-down reads accept Bearer tokens so that CLI agents can pull skill content using managed-agent tokens without
 a browser session. Write endpoints are session-only to prevent proxy token replay.
@@ -194,7 +198,7 @@ performed on `(name, author)` — returns 409 on conflict.
 
 ```http
 POST /api/v1/skills
-Cookie: jarvis_registry_session=<token>
+Cookie: __Host-jarvis_registry_session=<token>
 X-Jarvis-CSRF: <hmac>
 Content-Type: application/json
 
@@ -522,7 +526,7 @@ current state without incrementing `version`.
 
 ```http
 PATCH /api/v1/skills/<skill-objectid>
-Cookie: jarvis_registry_session=<token>
+Cookie: __Host-jarvis_registry_session=<token>
 X-Jarvis-CSRF: <hmac>
 Content-Type: application/json
 
@@ -583,7 +587,7 @@ Enables or disables a skill. Requires EDIT permission.
 
 ```http
 POST /api/v1/skills/<skill-objectid>/toggle
-Cookie: jarvis_registry_session=<token>
+Cookie: __Host-jarvis_registry_session=<token>
 X-Jarvis-CSRF: <hmac>
 Content-Type: application/json
 

@@ -1,10 +1,9 @@
-"""Unit tests for OAuth redirect return-path handling."""
+"""Tests for OAuth redirects and Registry session cookies."""
 
 import base64
 import json
 import logging
 import time
-from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,6 +13,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.testclient import TestClient
 
 from registry.api.redirect_routes import (
+    ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
     MAX_RETURN_PATH_LENGTH,
     _decode_client_state,
     _prepare_return_path_for_state,
@@ -21,10 +21,18 @@ from registry.api.redirect_routes import (
     oauth2_callback,
     oauth2_login_redirect,
     router,
-    settings,
 )
-from registry.deps import get_authorization_resolver
+from registry.core.config import settings as token_settings
+from registry.core.cookies import (
+    CSRF_COOKIE_NAME,
+    OAUTH2_CODE_VERIFIER_COOKIE_NAME,
+    OAUTH2_STATE_NONCE_COOKIE_NAME,
+    REFRESH_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+)
+from registry.deps import get_authorization_resolver, get_user_service
 from registry.utils.crypto_utils import (
+    REFRESH_TOKEN_EXPIRES_SECONDS,
     generate_refresh_token,
     verify_access_token,
     verify_refresh_token,
@@ -35,19 +43,23 @@ from registry_pkgs.directory import (
     CurrentAuthorization,
     UserNoLongerAuthorizedError,
 )
-from tests.oauth_callback_support import full_length_callback
+from tests.oauth_callback_support import (
+    assert_auth_cookies_cleared,
+    assert_cookie_policy,
+    cookies_from_response,
+    full_length_callback,
+)
+
+_LOGIN_COOKIES_CLEARED = {OAUTH2_CODE_VERIFIER_COOKIE_NAME: 0, OAUTH2_STATE_NONCE_COOKIE_NAME: 0}
+_AUTH_COOKIE_AGES = {
+    SESSION_COOKIE_NAME: ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
+    REFRESH_COOKIE_NAME: REFRESH_TOKEN_EXPIRES_SECONDS,
+    CSRF_COOKIE_NAME: ACCESS_TOKEN_COOKIE_MAX_AGE_SECONDS,
+}
 
 
 def _encode_state(data: object) -> str:
     return base64.urlsafe_b64encode(json.dumps(data).encode("utf-8")).decode("utf-8").rstrip("=")
-
-
-def _cookies_from_response(response: RedirectResponse) -> SimpleCookie:
-    cookies = SimpleCookie()
-    for key, value in response.raw_headers:
-        if key == b"set-cookie":
-            cookies.load(value.decode())
-    return cookies
 
 
 @pytest.fixture
@@ -66,21 +78,16 @@ def mock_settings():
     with patch("registry.api.redirect_routes.settings") as settings:
         settings.auth_server_url = "http://auth.example.com"
         settings.auth_server_external_url = "http://auth.example.com"
-        settings.csrf_cookie_name = "csrf"
         settings.entra_group_sync_enabled = False
         settings.jwt_issuer = "test-issuer"
         settings.jwt_public_key = "test-public-key"
         settings.oauth_session_ttl_seconds = 600
-        settings.oauth2_code_verifier_cookie_name = "registry_oauth2_code_verifier"
-        settings.oauth2_state_nonce_cookie_name = "registry_oauth2_state_nonce"
-        settings.refresh_cookie_name = "refresh"
         settings.registry_app_name = "jarvis-registry-client"
         settings.registry_client_secret = "test-secret"
         settings.registry_client_url = "http://localhost:80/gateway"
         settings.registry_redirect_uri = "http://localhost:7860/redirect"
         settings.registry_url = "http://localhost:7860"
-        settings.session_cookie_name = "session"
-        settings.session_cookie_secure = False
+        settings.session_cookie_secure = token_settings.session_cookie_secure
         yield settings
 
 
@@ -144,6 +151,46 @@ def test_decode_client_state(raw: str, expected: dict[str, object]) -> None:
 
 
 @pytest.mark.unit
+def test_login_and_logout_cookie_lifecycle(mock_user: Mock) -> None:
+    """Replay the actual cookies through FastAPI's aliases, including both temporary cookies."""
+    app = FastAPI()
+    app.include_router(router)
+    users = Mock()
+    users.get_user_by_user_id = AsyncMock(return_value=mock_user)
+    app.dependency_overrides[get_user_service] = lambda: users
+    base_url = "https://testserver" if token_settings.session_cookie_secure else "http://testserver"
+    client = TestClient(app, base_url=base_url, follow_redirects=False)
+
+    login = client.get("/redirect/entra")
+    assert login.status_code == 302
+    assert_cookie_policy(
+        cookies_from_response(login),
+        {
+            OAUTH2_CODE_VERIFIER_COOKIE_NAME: token_settings.oauth_session_ttl_seconds,
+            OAUTH2_STATE_NONCE_COOKIE_NAME: token_settings.oauth_session_ttl_seconds,
+        },
+    )
+    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    token_response = Mock(status_code=200)
+    token_response.json.return_value = {"access_token": "test-access-token"}
+    with (
+        patch("registry.api.redirect_routes.internal_httpx2_client") as exchange,
+        patch("registry.api.redirect_routes.decode_jwt", return_value={"user_id": mock_user.id}),
+    ):
+        exchange.return_value.__aenter__.return_value.post = AsyncMock(return_value=token_response)
+        callback = client.get("/redirect", params={"code": "test-code", "state": state})
+
+    assert callback.status_code == 302
+    assert_cookie_policy(cookies_from_response(callback), _LOGIN_COOKIES_CLEARED | _AUTH_COOKIE_AGES)
+    assert set(client.cookies) == _AUTH_COOKIE_AGES.keys()
+
+    logout = client.post("/redirect/logout")
+    assert logout.status_code == 204
+    assert_auth_cookies_cleared(logout)
+    assert not client.cookies
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_oauth2_login_redirect_carries_next_in_state(mock_settings) -> None:
     response = await oauth2_login_redirect("entra", next_path="/consent/server?nonce=abc")
@@ -155,8 +202,7 @@ async def test_oauth2_login_redirect_carries_next_in_state(mock_settings) -> Non
     decoded = _decode_client_state(state)
     assert decoded["next"] == "/consent/server?nonce=abc"
     assert decoded["nonce"]
-    set_cookie_headers = [value.decode() for key, value in response.raw_headers if key == b"set-cookie"]
-    assert any(mock_settings.oauth2_state_nonce_cookie_name in header for header in set_cookie_headers)
+    assert cookies_from_response(response)[OAUTH2_STATE_NONCE_COOKIE_NAME].value == decoded["nonce"]
 
 
 @pytest.mark.unit
@@ -223,7 +269,7 @@ async def test_login_resumes_oauth_callback_without_logging_state(
     assert "callback-state" not in caplog.text
     assert "example%2Bcode" not in caplog.text
 
-    nonce = _cookies_from_response(login)[mock_settings.oauth2_state_nonce_cookie_name].value
+    nonce = cookies_from_response(login)[OAUTH2_STATE_NONCE_COOKIE_NAME].value
     response = await _successful_callback(
         mock_request=mock_request, mock_user=mock_user, state=state, state_nonce=nonce
     )
@@ -284,6 +330,7 @@ async def test_oauth2_callback_rejects_invalid_state_nonce(
     )
 
     assert response.headers["location"].endswith("/login?error=oauth2_invalid_state")
+    assert_cookie_policy(cookies_from_response(response), _LOGIN_COOKIES_CLEARED)
 
 
 @pytest.mark.unit
@@ -299,10 +346,9 @@ async def test_oauth2_callback_clears_login_cookies_after_valid_state_error(mock
         user_service=Mock(),
     )
 
-    cookies = _cookies_from_response(response)
+    cookies = cookies_from_response(response)
     assert response.headers["location"].endswith("/login?error=oauth2_missing_code_verifier")
-    assert cookies[settings.oauth2_code_verifier_cookie_name]["max-age"] == "0"
-    assert cookies[settings.oauth2_state_nonce_cookie_name]["max-age"] == "0"
+    assert_cookie_policy(cookies, _LOGIN_COOKIES_CLEARED)
 
 
 @pytest.mark.unit
@@ -329,10 +375,9 @@ async def test_oauth2_callback_clears_login_cookies_on_early_valid_state_errors(
         **callback_kwargs,
     )
 
-    cookies = _cookies_from_response(response)
+    cookies = cookies_from_response(response)
     assert expected_error in response.headers["location"]
-    assert cookies[settings.oauth2_code_verifier_cookie_name]["max-age"] == "0"
-    assert cookies[settings.oauth2_state_nonce_cookie_name]["max-age"] == "0"
+    assert_cookie_policy(cookies, _LOGIN_COOKIES_CLEARED)
 
 
 _REFRESH_USER_ID = "000000000000000000000001"
@@ -349,7 +394,7 @@ def _build_refresh_client(resolver: Mock, refresh_jwt: str) -> TestClient:
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_authorization_resolver] = lambda: resolver
-    return TestClient(app, cookies={settings.refresh_cookie_name: refresh_jwt})
+    return TestClient(app, cookies={REFRESH_COOKIE_NAME: refresh_jwt})
 
 
 def _mint_refresh_cookie(
@@ -377,25 +422,6 @@ def _mint_refresh_cookie(
     )
 
 
-def _cookies_from_test_response(response) -> SimpleCookie:
-    cookies = SimpleCookie()
-    for header in response.headers.get_list("set-cookie"):
-        cookies.load(header)
-    return cookies
-
-
-def _assert_auth_cookies_cleared(response) -> None:
-    cookies = _cookies_from_test_response(response)
-    for cookie_name in (
-        settings.session_cookie_name,
-        settings.refresh_cookie_name,
-        settings.csrf_cookie_name,
-    ):
-        assert cookie_name in cookies
-        assert cookies[cookie_name].value == ""
-        assert cookies[cookie_name]["max-age"] == "0"
-
-
 @pytest.mark.unit
 def test_refresh_demoted_user_drops_removed_admin_scopes() -> None:
     user_scopes = map_groups_to_scopes(["jarvis-registry-user"])
@@ -413,13 +439,15 @@ def test_refresh_demoted_user_drops_removed_admin_scopes() -> None:
     )
     client = _build_refresh_client(resolver, refresh_jwt)
 
-    resp = client.post("/redirect/refresh")
+    # The TLS terminator and nginx forward an HTTP request to the backend.
+    resp = client.post("/redirect/refresh", headers={"X-Forwarded-Proto": "http"})
 
     assert resp.status_code == 200
     resolver.resolve.assert_awaited_once_with(_REFRESH_USER_ID)
-    cookies = _cookies_from_test_response(resp)
-    access_claims = verify_access_token(cookies[settings.session_cookie_name].value)
-    refresh_claims = verify_refresh_token(cookies[settings.refresh_cookie_name].value)
+    cookies = cookies_from_response(resp)
+    assert_cookie_policy(cookies, _AUTH_COOKIE_AGES)
+    access_claims = verify_access_token(cookies[SESSION_COOKIE_NAME].value)
+    refresh_claims = verify_refresh_token(cookies[REFRESH_COOKIE_NAME].value)
     assert access_claims is not None
     assert refresh_claims is not None
 
@@ -453,8 +481,8 @@ def test_refresh_promoted_user_widens_scopes_excluding_proxy_ops() -> None:
     resp = client.post("/redirect/refresh")
 
     assert resp.status_code == 200
-    cookies = _cookies_from_test_response(resp)
-    access_claims = verify_access_token(cookies[settings.session_cookie_name].value)
+    cookies = cookies_from_response(resp)
+    access_claims = verify_access_token(cookies[SESSION_COOKIE_NAME].value)
     assert access_claims is not None
 
     granted = set(access_claims["scope"].split())
@@ -475,7 +503,7 @@ def test_refresh_deleted_user_returns_401_and_clears_cookies() -> None:
 
     assert resp.status_code == 401
     assert resp.json() == {"detail": "Session expired, please log in again"}
-    _assert_auth_cookies_cleared(resp)
+    assert_auth_cookies_cleared(resp)
 
 
 @pytest.mark.unit
@@ -508,7 +536,7 @@ def test_refresh_zero_scopes_returns_401_and_clears_cookies(resolved_scopes: lis
 
     assert resp.status_code == 401
     assert resp.json() == {"detail": "No permissions are currently assigned to this account"}
-    _assert_auth_cookies_cleared(resp)
+    assert_auth_cookies_cleared(resp)
 
 
 @pytest.mark.unit
@@ -535,9 +563,9 @@ def test_refresh_updates_role_and_email_from_user_document() -> None:
     resp = client.post("/redirect/refresh")
 
     assert resp.status_code == 200
-    cookies = _cookies_from_test_response(resp)
-    access_claims = verify_access_token(cookies[settings.session_cookie_name].value)
-    refresh_claims = verify_refresh_token(cookies[settings.refresh_cookie_name].value)
+    cookies = cookies_from_response(resp)
+    access_claims = verify_access_token(cookies[SESSION_COOKIE_NAME].value)
+    refresh_claims = verify_refresh_token(cookies[REFRESH_COOKIE_NAME].value)
     assert access_claims is not None
     assert refresh_claims is not None
     for claims in (access_claims, refresh_claims):
@@ -560,5 +588,5 @@ def test_refresh_after_absolute_session_cap_returns_401_without_calling_resolver
 
     assert resp.status_code == 401
     assert resp.json() == {"detail": "Session expired, please log in again"}
-    _assert_auth_cookies_cleared(resp)
+    assert_auth_cookies_cleared(resp)
     resolver.resolve.assert_not_awaited()

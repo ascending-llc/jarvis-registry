@@ -8,6 +8,7 @@ from starlette.types import Receive, Scope, Send
 
 from registry.app_factory import _configure_middleware
 from registry.core.config import settings
+from registry.core.cookies import SESSION_COOKIE_NAME
 from registry.middleware.auth import UnifiedAuthMiddleware
 from registry.middleware.csrf import CSRFMiddleware
 from registry.middleware.rbac import ScopePermissionMiddleware
@@ -27,7 +28,7 @@ def _build_app() -> FastAPI:
 
 def test_get_with_session_cookie_no_csrf_header_returns_200():
     client = TestClient(_build_app())
-    client.cookies.set(settings.session_cookie_name, "session-token")
+    client.cookies.set(SESSION_COOKIE_NAME, "session-token")
 
     response = client.get("/resource")
 
@@ -45,7 +46,7 @@ def test_post_without_session_cookie_no_csrf_header_returns_200():
 def test_post_with_session_cookie_correct_csrf_header_returns_200():
     client = TestClient(_build_app())
     session_cookie = "session-token"
-    client.cookies.set(settings.session_cookie_name, session_cookie)
+    client.cookies.set(SESSION_COOKIE_NAME, session_cookie)
 
     response = client.post("/resource", headers={settings.csrf_header_name: compute_csrf_token(session_cookie)})
 
@@ -54,7 +55,7 @@ def test_post_with_session_cookie_correct_csrf_header_returns_200():
 
 def test_post_with_session_cookie_missing_csrf_header_returns_403():
     client = TestClient(_build_app())
-    client.cookies.set(settings.session_cookie_name, "session-token")
+    client.cookies.set(SESSION_COOKIE_NAME, "session-token")
 
     response = client.post("/resource")
 
@@ -64,7 +65,7 @@ def test_post_with_session_cookie_missing_csrf_header_returns_403():
 
 def test_post_with_session_cookie_wrong_csrf_header_returns_403():
     client = TestClient(_build_app())
-    client.cookies.set(settings.session_cookie_name, "session-token")
+    client.cookies.set(SESSION_COOKIE_NAME, "session-token")
 
     response = client.post("/resource", headers={settings.csrf_header_name: "wrong-token"})
 
@@ -75,7 +76,7 @@ def test_post_with_session_cookie_wrong_csrf_header_returns_403():
 def test_post_with_tampered_session_cookie_returns_403():
     client = TestClient(_build_app())
     original_session_cookie = "session-token"
-    client.cookies.set(settings.session_cookie_name, "tampered-session-token")
+    client.cookies.set(SESSION_COOKIE_NAME, "tampered-session-token")
 
     response = client.post(
         "/resource", headers={settings.csrf_header_name: compute_csrf_token(original_session_cookie)}
@@ -87,7 +88,7 @@ def test_post_with_tampered_session_cookie_returns_403():
 
 def test_options_with_session_cookie_no_csrf_header_returns_200():
     client = TestClient(_build_app())
-    client.cookies.set(settings.session_cookie_name, "session-token")
+    client.cookies.set(SESSION_COOKIE_NAME, "session-token")
 
     response = client.options("/resource")
 

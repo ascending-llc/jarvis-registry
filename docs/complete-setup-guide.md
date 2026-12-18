@@ -236,17 +236,8 @@ KEYCLOAK_URL=http://localhost:8080
 KEYCLOAK_REALM=mcp-gateway
 KEYCLOAK_CLIENT_ID=mcp-gateway-client
 
-# Session Cookie Security Configuration
-# CRITICAL: These settings must match your deployment environment
-
-# For LOCAL DEVELOPMENT (accessing via http://localhost):
-SESSION_COOKIE_SECURE=false  # Local HTTP only. Drops Secure and the __Host- prefix on Auth Server flow cookies.
-
-# For PRODUCTION with HTTPS (accessing via https://your-domain.com):
-# SESSION_COOKIE_SECURE=true  # Uncomment and set to true
-
-# Cookie domain (leave empty for most deployments)
-SESSION_COOKIE_DOMAIN=  # Empty = cookie scoped to exact host only
+# Use false only for local HTTP development. Set this to true in production.
+SESSION_COOKIE_SECURE=false
 
 # Save and exit (Ctrl+X, then Y, then Enter)
 ```
@@ -254,8 +245,9 @@ SESSION_COOKIE_DOMAIN=  # Empty = cookie scoped to exact host only
 **Important**:
 - Remember the passwords you set here - you'll need to use the same ones in Step 5!
 - **CRITICAL**: `KEYCLOAK_ADMIN_PASSWORD` and `INITIAL_ADMIN_PASSWORD` MUST be set to the same value. See Step 5 for details about why this is important.
-- For local HTTP development, set `SESSION_COOKIE_SECURE=false`. This removes both the `__Host-` prefix and the `Secure` attribute from the Auth Server's temporary OAuth session and consent cookies. Both cookies retain `HttpOnly` and `SameSite=Lax`.
-- Production deployments must use HTTPS and keep `SESSION_COOKIE_SECURE=true` to meet MCP's consent cookie requirements for `__Host-` and `Secure`, including when a load balancer terminates TLS.
+- For local HTTP development, set `SESSION_COOKIE_SECURE=false`. This removes the `__Host-` prefix and the `Secure` attribute from the Registry's login, session, refresh and CSRF cookies and the Auth Server's temporary OAuth session and consent cookies. All retain `SameSite=Lax`. Only the CSRF cookie is readable by JavaScript.
+- Production deployments must use HTTPS and keep `SESSION_COOKIE_SECURE=true` (the application default), even when a load balancer terminates TLS. The browser then restricts each `__Host-` cookie to the host that set it.
+- When upgrading from unprefixed cookies to secure mode, users must sign in again. Clients that send cookies manually must use the new names, including `__Host-jarvis_registry_session`.
 
 ### Download Required Embeddings Model
 
@@ -903,9 +895,8 @@ docker-compose restart keycloak
 4. **Verify in browser dev tools**:
    - Open browser dev tools (F12)
    - Go to Application → Cookies → Your domain
-   - Check if `mcp_gateway_session` cookie exists
-   - For HTTP: `Secure` flag should be UNCHECKED
-   - For HTTPS: `Secure` flag should be CHECKED
+   - For local HTTP, check for `jarvis_registry_session` with `Secure` unchecked.
+   - For HTTPS, check for `__Host-jarvis_registry_session` with `Secure` checked.
 
 5. **After fixing, rebuild and restart**:
    ```bash

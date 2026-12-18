@@ -48,7 +48,7 @@ class TestSettings:
         # Create settings without loading .env file
         settings = Settings(_env_file=None)
 
-        assert settings.session_cookie_name == "jarvis_registry_session"
+        assert settings.session_cookie_secure is True
         assert settings.session_max_age_seconds == 60 * 60 * 8  # 8 hours
         assert settings.local_embeddings_model_name == "all-MiniLM-L6-v2"
         assert settings.local_embeddings_model_dimensions == 384
