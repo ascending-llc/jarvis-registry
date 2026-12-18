@@ -179,6 +179,7 @@ const WorkflowRegistryOrEdit: React.FC = () => {
   const handleScheduleError = useCallback((message: string) => showToast(message, 'error'), [showToast]);
   const workflowSchedule = useWorkflowSchedule({
     workflowId: id ?? undefined,
+    workflowVersion: currentWorkflow?.version,
     workflowEnabled: currentWorkflow?.enabled === true,
     workflowCanEdit: currentWorkflow?.permissions?.EDIT === true,
     isReadOnly,

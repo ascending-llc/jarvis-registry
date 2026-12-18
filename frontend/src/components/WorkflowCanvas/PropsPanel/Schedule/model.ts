@@ -3,6 +3,7 @@ import type {
   WorkflowSchedule,
   WorkflowScheduleInitialInput,
   WorkflowScheduleJsonValue,
+  WorkflowVersionItem,
 } from '@/services/workflow/type';
 
 export type ScheduleMode = 'interval' | 'daily' | 'weekly' | 'monthly' | 'cron';
@@ -15,6 +16,7 @@ export interface ScheduleInputField {
 }
 
 export interface WorkflowScheduleDraft {
+  workflowVersion: number | null;
   mode: ScheduleMode;
   intervalValue: string;
   intervalUnit: ScheduleIntervalUnit;
@@ -29,6 +31,7 @@ export interface WorkflowScheduleDraft {
 }
 
 export interface ScheduleValidationErrors {
+  workflowVersion?: string;
   interval?: string;
   weekdays?: string;
   time?: string;
@@ -38,8 +41,12 @@ export interface ScheduleValidationErrors {
 }
 
 export interface WorkflowScheduleController {
+  workflowId?: string;
   schedule: WorkflowSchedule | null;
   draft: WorkflowScheduleDraft;
+  versions: WorkflowVersionItem[];
+  latestVersion: number | null;
+  runAsUsername: string | null;
   loading: boolean;
   saving: boolean;
   toggling: boolean;
@@ -190,7 +197,8 @@ const _parseInitialInput = (
   return { value: Object.keys(result).length > 0 ? result : null };
 };
 
-export const createDefaultScheduleDraft = (): WorkflowScheduleDraft => ({
+export const createDefaultScheduleDraft = (workflowVersion: number | null = null): WorkflowScheduleDraft => ({
+  workflowVersion,
   mode: 'daily',
   intervalValue: '15',
   intervalUnit: 'minutes',
@@ -205,8 +213,9 @@ export const createDefaultScheduleDraft = (): WorkflowScheduleDraft => ({
 });
 
 export const scheduleToDraft = (schedule: WorkflowSchedule): WorkflowScheduleDraft => ({
-  ...createDefaultScheduleDraft(),
+  ...createDefaultScheduleDraft(schedule.workflowVersion),
   ..._inferScheduleFields(schedule.cronExpression),
+  workflowVersion: schedule.workflowVersion,
   cronExpression: schedule.cronExpression,
   timezone: schedule.timezone,
   initialInputFields: _initialInputToFields(schedule.initialInput),
@@ -215,6 +224,9 @@ export const scheduleToDraft = (schedule: WorkflowSchedule): WorkflowScheduleDra
 
 export const validateScheduleDraft = (draft: WorkflowScheduleDraft): ScheduleValidationErrors => {
   const errors: ScheduleValidationErrors = {};
+  if (draft.workflowVersion == null || !Number.isInteger(draft.workflowVersion) || draft.workflowVersion < 1) {
+    errors.workflowVersion = 'Select a workflow version';
+  }
   if (draft.mode === 'interval') {
     const value = Number(draft.intervalValue);
     const maximum = draft.intervalUnit === 'minutes' ? 59 : 23;
@@ -242,8 +254,9 @@ export const validateScheduleDraft = (draft: WorkflowScheduleDraft): ScheduleVal
 };
 
 export const scheduleDraftToRequest = (draft: WorkflowScheduleDraft): CreateWorkflowScheduleRequest | null => {
-  if (Object.keys(validateScheduleDraft(draft)).length > 0) return null;
+  if (Object.keys(validateScheduleDraft(draft)).length > 0 || draft.workflowVersion == null) return null;
   return {
+    workflowVersion: draft.workflowVersion,
     cronExpression: buildScheduleCronExpression(draft),
     timezone: draft.timezone.trim(),
     initialInput: _parseInitialInput(draft).value,
