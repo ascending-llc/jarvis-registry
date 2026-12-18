@@ -746,6 +746,8 @@ async def test_get_workflow_run_status_returns_run_status_response():
         paused_at=None,
         error_summary=None,
         parent_run_id=None,
+        triggering_user_id=user_id,
+        triggering_username="alice",
         pending_requirements=[],
     )
 
@@ -779,9 +781,45 @@ async def test_get_workflow_run_status_returns_run_status_response():
     assert response.run_id == run_id
     assert response.workflow_id == wf_id
     assert response.status == WorkflowRunStatus.RUNNING.value
+    assert response.triggering_user_id == user_id
+    assert response.triggering_username == "alice"
     assert len(response.node_runs) == 1
     assert response.node_runs[0].node_id == "n1"
     mock_control.get_run_status.assert_awaited_once_with(wf_id, run_id, auth_context=user_context)
+
+
+def test_convert_to_run_detail_includes_triggering_user_fields():
+    from datetime import UTC, datetime
+
+    from registry.schemas.workflow_api_schemas import convert_to_run_detail
+    from registry_pkgs.models.enums import WorkflowRunStatus
+    from registry_pkgs.models.workflow import WorkflowRun
+
+    wf_oid = PydanticObjectId()
+    run_oid = PydanticObjectId()
+    user_oid = str(PydanticObjectId())
+    run = WorkflowRun.model_construct(
+        id=run_oid,
+        workflow_definition_id=wf_oid,
+        workflow_version=1,
+        status=WorkflowRunStatus.AWAITING_APPROVAL,
+        trigger_source="manual",
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        initial_input={"user_text": "hello"},
+        final_output=None,
+        error_summary=None,
+        definition_snapshot=None,
+        parent_run_id=None,
+        triggering_user_id=user_oid,
+        triggering_username="alice",
+        resolved_dependencies=[],
+        pending_requirements=[],
+    )
+
+    detail = convert_to_run_detail(run, [])
+    assert detail.triggeringUserId == user_oid
+    assert detail.triggeringUsername == "alice"
 
 
 @pytest.mark.asyncio
