@@ -222,6 +222,8 @@ class WorkflowScheduleService:
                     schedule_permission="EDIT",
                     session=mongo_session,
                 )
+                # Checked before the idempotency short-circuit: enabling an unpinned schedule is
+                # always a 409, even when it is already enabled (a legacy row the worker will disable).
                 if enabled and access.schedule.workflow_version is None:
                     raise _http_error(
                         status.HTTP_409_CONFLICT,
@@ -384,7 +386,8 @@ class WorkflowScheduleService:
         for user in users:
             if user.id is None:
                 continue
-            display_name = (user.username or user.name or user.email or "").strip() or None
+            # Never fall back to email: every schedule viewer sees this name.
+            display_name = (user.username or user.name or "").strip() or None
             result[user.id] = display_name
         return result
 
@@ -474,12 +477,7 @@ class WorkflowScheduleService:
                     ErrorCode.CONFLICT,
                     "Workflow must be enabled before scheduling",
                 )
-            if schedule.workflow_version is None:
-                raise _http_error(
-                    status.HTTP_409_CONFLICT,
-                    ErrorCode.CONFLICT,
-                    "Select a workflow version before enabling this schedule",
-                )
+            # toggle_schedule already returned 409 for an unpinned schedule before calling this.
             await self._resolve_and_authorize_version(workflow, schedule.workflow_version, user_id, session=session)
             updates["run_as_user_id"] = user_oid
             updates["next_run_at"] = calculate_next_run_at(schedule.cron_expression, schedule.timezone)

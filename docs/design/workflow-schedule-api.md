@@ -90,6 +90,7 @@ All schedule endpoints are nested under their parent workflow.
 - Schedules are **always created in the `disabled` state**. The caller must explicitly enable them via the Toggle endpoint.
 - The parent workflow **must be enabled**; creating a schedule on a disabled workflow returns `409`.
 - `run_as_user_id` is initialized to the caller; `created_by` is kept as an immutable audit field.
+- `run_as_username` is the run-as user's `username`, falling back to `name`; it is `null` when neither is set (never the email).
 - The creator is automatically granted **OWNER** permission (VIEW + EDIT + DELETE + SHARE) via an atomic MongoDB transaction.
 
 **Errors**:

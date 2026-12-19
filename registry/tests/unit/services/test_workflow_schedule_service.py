@@ -273,18 +273,22 @@ async def test_disabling_schedule_clears_next_run_and_lease(monkeypatch: pytest.
         return schedule
 
     repository.update_schedule.side_effect = _update_schedule
+    original_run_as = schedule.run_as_user_id
 
+    # A different user disables it: disabling must never rebind the run-as user.
     updated = await service.toggle_schedule(
         str(schedule.workflow_definition_id),
         str(schedule.id),
         False,
-        str(schedule.created_by),
+        str(PydanticObjectId()),
     )
 
     assert updated.schedule.enabled is False
     assert updated.schedule.next_run_at is None
     assert updated.schedule.locked_until is None
     assert updated.schedule.lease_token is None
+    assert "run_as_user_id" not in repository.update_schedule.await_args.args[2]
+    assert updated.schedule.run_as_user_id == original_run_as
 
 
 @pytest.mark.asyncio
@@ -540,3 +544,88 @@ async def test_toggle_schedule_enabling_rebinds_and_blocks_unpinned(monkeypatch:
     update_payload = repository.update_schedule.await_args.args[2]
     assert update_payload["enabled"] is True
     assert update_payload["run_as_user_id"] == caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("side_effect", "expected_status"),
+    [
+        (
+            RunAccessDeniedError(
+                "You do not have VIEW permission on executor: 'secret-mcp'",
+                reason=RunAccessDenialReason.EXECUTOR,
+                key="secret-mcp",
+            ),
+            403,
+        ),
+        (RuntimeError("ACL outage"), 503),
+    ],
+)
+async def test_toggle_schedule_enable_access_failure_does_not_write(
+    monkeypatch: pytest.MonkeyPatch,
+    side_effect: Exception,
+    expected_status: int,
+) -> None:
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    schedule = _schedule(enabled=False, workflow_version=2)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    workflow = SimpleNamespace(id=schedule.workflow_definition_id, enabled=True, version=2)
+    monkeypatch.setattr(workflow_schedule_service.WorkflowDefinition, "get", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow.id, workflow, {}, 2)),
+    )
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", AsyncMock(side_effect=side_effect))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.toggle_schedule(
+            str(schedule.workflow_definition_id),
+            str(schedule.id),
+            True,
+            str(PydanticObjectId()),
+        )
+
+    assert exc_info.value.status_code == expected_status
+    repository.update_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_toggle_enable_on_already_enabled_unpinned_schedule_is_409(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    schedule = _schedule(enabled=True, workflow_version=None)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.toggle_schedule(
+            str(schedule.workflow_definition_id),
+            str(schedule.id),
+            True,
+            str(PydanticObjectId()),
+        )
+
+    assert exc_info.value.status_code == 409
+    repository.update_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_lookup_usernames_never_falls_back_to_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    named, display, email_only = PydanticObjectId(), PydanticObjectId(), PydanticObjectId()
+    users = [
+        SimpleNamespace(id=named, username="alice", name="Alice A", email="alice@example.com"),
+        SimpleNamespace(id=display, username=None, name="Bob B", email="bob@example.com"),
+        SimpleNamespace(id=email_only, username=None, name=None, email="carol@example.com"),
+    ]
+    monkeypatch.setattr(
+        workflow_schedule_service.User,
+        "find",
+        lambda *_args: SimpleNamespace(to_list=AsyncMock(return_value=users)),
+    )
+
+    result = await _service(AsyncMock())._lookup_usernames([named, display, email_only])
+
+    assert result == {named: "alice", display: "Bob B", email_only: None}
