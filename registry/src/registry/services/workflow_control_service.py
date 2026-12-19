@@ -801,6 +801,14 @@ class WorkflowControlService:
             )
         return await WorkflowRun.find(WorkflowRun.workflow_definition_id == def_oid).sort("-started_at").to_list()
 
+    async def load_run(self, workflow_definition_id: str, run_id: str) -> WorkflowRun:
+        """Load a WorkflowRun and verify it belongs to the requested workflow.
+
+        Raises:
+            HTTPException(404): Run not found or belongs to a different workflow.
+        """
+        return await self._load_run(workflow_definition_id, run_id)
+
     async def _load_run(self, workflow_definition_id: str, run_id: str) -> WorkflowRun:
         """Load a WorkflowRun and verify it belongs to the requested workflow.
 

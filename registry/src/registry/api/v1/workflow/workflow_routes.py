@@ -948,6 +948,8 @@ async def get_workflow_run_status(
         paused_at=run.paused_at,
         error_summary=run.error_summary,
         parent_run_id=str(run.parent_run_id) if run.parent_run_id else None,
+        triggering_user_id=run.triggering_user_id,
+        triggering_username=run.triggering_username,
         node_runs=[
             NodeRunSummary(
                 node_id=nr.node_id,

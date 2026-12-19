@@ -1341,3 +1341,33 @@ async def test_retry_rerun_and_replay_gate_executor_acl_without_inserting_child_
 
     assert inserted == []
     launcher.launch_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_load_run_returns_matching_run_and_raises_404_on_invalid_or_missing(monkeypatch: pytest.MonkeyPatch):
+    wf_id = PydanticObjectId()
+    run_id = PydanticObjectId()
+    matching_run = SimpleNamespace(id=run_id, workflow_definition_id=wf_id)
+
+    service = WorkflowControlService(directive_queue=DirectiveQueue())
+
+    # Invalid run_id → 404
+    with pytest.raises(HTTPException) as invalid_exc:
+        await service.load_run(str(wf_id), "not-an-object-id")
+    assert invalid_exc.value.status_code == 404
+
+    # Missing run → 404
+    monkeypatch.setattr(wcs.WorkflowRun, "get", AsyncMock(return_value=None))
+    with pytest.raises(HTTPException) as missing_exc:
+        await service.load_run(str(wf_id), str(run_id))
+    assert missing_exc.value.status_code == 404
+
+    # Wrong workflow_definition_id → 404
+    monkeypatch.setattr(wcs.WorkflowRun, "get", AsyncMock(return_value=matching_run))
+    with pytest.raises(HTTPException) as mismatch_exc:
+        await service.load_run(str(PydanticObjectId()), str(run_id))
+    assert mismatch_exc.value.status_code == 404
+
+    # Matching run → returned as-is
+    loaded = await service.load_run(str(wf_id), str(run_id))
+    assert loaded is matching_run

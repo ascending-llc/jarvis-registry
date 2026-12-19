@@ -14,6 +14,8 @@ import type { WorkflowNode } from '../types';
 interface WorkflowRuntimeContextValue {
   activeRun: WorkflowRunStatusResponse | null;
   canControlWorkflow: boolean;
+  canResolveGates: boolean;
+  triggeringUsername: string | null;
   getPendingConfirmation: (gateNodeId: string) => StepRequirementSummary | null;
   resolveRequirement: (
     requirement: StepRequirementSummary,
@@ -74,6 +76,12 @@ export const WorkflowRuntimeProvider: React.FC<WorkflowRuntimeProviderProps> = (
 }) => {
   const { user } = useAuth();
   const canControlWorkflow = user?.scopes?.includes('workflows-control') === true;
+  const triggeringUsername = activeRun?.triggeringUsername ?? null;
+  const canResolveGates =
+    canControlWorkflow &&
+    Boolean(user?.userId) &&
+    activeRun?.triggeringUserId != null &&
+    activeRun.triggeringUserId === user?.userId;
   const runningNodeIdsKey = useMemo(
     () => _getRunningNodeIdsKey(activeRun, isMonitoringActive),
     [activeRun?.nodeRuns, isMonitoringActive],
@@ -119,7 +127,7 @@ export const WorkflowRuntimeProvider: React.FC<WorkflowRuntimeProviderProps> = (
       resolution: ResolveRequirementRequest['resolution'],
       feedback?: string,
     ): Promise<void> => {
-      if (!workflowId || !activeRun || !canControlWorkflow) {
+      if (!workflowId || !activeRun || !canResolveGates) {
         throw new Error('Workflow approval is not available');
       }
 
@@ -129,18 +137,28 @@ export const WorkflowRuntimeProvider: React.FC<WorkflowRuntimeProviderProps> = (
         feedback,
       });
     },
-    [activeRun, canControlWorkflow, workflowId],
+    [activeRun, canResolveGates, workflowId],
   );
 
   const value = useMemo<WorkflowRuntimeContextValue>(
     () => ({
       activeRun,
       canControlWorkflow,
+      canResolveGates,
+      triggeringUsername,
       getPendingConfirmation,
       resolveRequirement,
       refetchActiveRun,
     }),
-    [activeRun, canControlWorkflow, getPendingConfirmation, refetchActiveRun, resolveRequirement],
+    [
+      activeRun,
+      canControlWorkflow,
+      canResolveGates,
+      triggeringUsername,
+      getPendingConfirmation,
+      refetchActiveRun,
+      resolveRequirement,
+    ],
   );
 
   return (

@@ -966,6 +966,8 @@ List runs spawned from a parent run via **node rerun**, **replay**, or **retry**
     "nodes": [...]
   },
   "parentRunId": null,
+  "triggeringUserId": "user-demo-id",
+  "triggeringUsername": "alice",
   "resolvedDependencies": [],
   "nodeRuns": [
     {
@@ -1006,6 +1008,7 @@ List runs spawned from a parent run via **node rerun**, **replay**, or **retry**
 
 **Notes**:
 - `workflowVersion`: the WorkflowDefinition version snapshot this run is replaying against (HITL v2)
+- `triggeringUserId` / `triggeringUsername`: user ID and username of the principal who triggered this run (`null` for runs created without a user principal). The polling status endpoint `GET /api/v1/workflows/{workflow_id}/runs/{run_id}/status` (`RunStatusResponse`) exposes the same values in snake_case as `triggering_user_id` and `triggering_username`.
 - `pendingRequirements`: non-empty iff `status == "awaiting_approval"`. Each element is one
   HITL gate awaiting decision; the frontend renders a decision UI per element (see
   [StepRequirementSummary](#steprequirementsummary)).
@@ -1079,7 +1082,7 @@ capability flags (returns 400 on mismatch):
 |------|---------|
 | 200  | Decision accepted; `continue_run` triggered in the background |
 | 400  | Resolution/requirement mismatch, or missing required field (editedOutput/userInput/selectedChoices) |
-| 403  | Caller lacks `workflows-control` scope or VIEW permission on the workflow |
+| 403  | Caller lacks `workflows-control` scope, lacks VIEW permission on the workflow, or is not the run's `triggering_user_id` (workflow EDIT/OWNER holders cannot resolve another user's gates; runs with `triggering_user_id=null` cannot be resolved via the API and can only time out) |
 | 404  | Workflow, run, or step_id not found (incl. already-resolved requirement) |
 | 409  | Run not in `awaiting_approval` (already resolved by someone else, timed out, completed) |
 | 500  | Internal server error |
@@ -1281,6 +1284,8 @@ treat them as interchangeable.
 
 ### `/pause`, `/resume`, `/cancel`
 
+**Authorization**: Requires `workflows-control` scope, workflow `VIEW`, and the caller must be either the run's `triggering_user_id` or a workflow `EDIT` holder (returns `403` for a `VIEW`-only non-triggering user, or `503` if the `EDIT` ACL lookup is unavailable).
+
 **Path**: route → `WorkflowControlService.send_*` → MongoDB write + in-process
 `DirectiveQueue.put(...)` → HTTP 200 returned.
 
@@ -1309,6 +1314,7 @@ cached outputs vs. re-execute → `asyncio.create_task(runner.run(child_run_id))
 - The original run is unchanged.
 - The child run starts at `PENDING` and proceeds normally.
 - Background task runs on the pod that handled the HTTP request.
+- The caller becomes the child run's triggering user (`triggering_user_id`, `triggering_username`, `triggering_scopes`, `triggering_client_id`).
 - Enforces the run-time executor ACL rule synchronously against the parent `definition_snapshot` before inserting the child run: returns `403` (naming the denied executor key) when the caller lacks VIEW on any referenced MCP server, A2A agent, or enabled A2A pool member, or `503` when the ACL lookup is unavailable. Executor VIEW is re-checked again when the child run starts or resumes; a denial on resume fails the run.
 
 ### `/nodes/{node_id}/rerun`
@@ -1322,6 +1328,7 @@ nodes up to and including the target are compiled/executed → HTTP 202 returned
 - `trigger_source` is set to `"node_rerun"`.
 - Only top-level step nodes are supported; returns 400 for nested nodes.
 - The child run is linked to the source via `parent_run_id`.
+- The caller becomes the child run's triggering user (`triggering_user_id`, `triggering_username`, `triggering_scopes`, `triggering_client_id`).
 
 ### `/replay`
 
@@ -1333,8 +1340,11 @@ with the same `initial_input` and the current live workflow definition →
 - `trigger_source` is set to `"replay"`.
 - Uses the live definition, not the source run's `definition_snapshot`.
 - All nodes execute fresh — no cached outputs are reused.
+- The caller becomes the child run's triggering user (`triggering_user_id`, `triggering_username`, `triggering_scopes`, `triggering_client_id`).
 
 ### `/approve` (HITL resolution)
+
+**Authorization**: Requires `workflows-control` scope, workflow `VIEW`, and the caller must equal `run.triggering_user_id`. Workflow `EDIT` and `OWNER` holders cannot resolve another user's gates. A run with `triggering_user_id=null` cannot be resolved through `/approve` and can only time out.
 
 **Path**: route → `WorkflowControlService.resolve_requirement`:
 
@@ -1778,8 +1788,8 @@ MongoDB directly or building admin tooling.
 
 | Field                                  | Type   | Purpose |
 |----------------------------------------|--------|---------|
-| `triggering_user_id`                   | string | User ID captured at trigger time. Used (with `triggering_username` / `triggering_scopes`) to re-mint a short-lived service JWT for downstream MCP/A2A executor calls during HITL resume. The raw bearer token is **never** persisted — storing it would be useless since it expires during the pause. |
-| `triggering_username`                  | string | Username captured at trigger time; carried into the re-minted resume JWT identity |
+| `triggering_user_id`                   | string | User ID captured at trigger time. Used (with `triggering_username` / `triggering_scopes`) to re-mint a short-lived service JWT for downstream MCP/A2A executor calls during HITL resume. The raw bearer token is **never** persisted — storing it would be useless since it expires during the pause. **Now exposed** as `triggering_user_id` on `GET /runs/{id}/status` and `triggeringUserId` on `GET /runs/{id}`. |
+| `triggering_username`                  | string | Username captured at trigger time; carried into the re-minted resume JWT identity. **Now exposed** as `triggering_username` on `GET /runs/{id}/status` and `triggeringUsername` on `GET /runs/{id}`. |
 | `triggering_scopes`                    | array  | Scopes captured at trigger time; copied into the re-minted resume JWT |
 | `pending_requirements`                 | array  | Serialized agno `StepRequirement` objects awaiting user decision; populated when `arun()` returns `is_paused=True`. **Surfaced to clients as `pendingRequirements`** in run-detail responses. |
 | `pending_directive`                    | enum   | Runtime intervention signal for pause/resume/cancel/retry (separate from HITL decisions, which go via `/approve`) |

@@ -128,6 +128,8 @@ class RunStatusResponse(BaseModel):
         paused_at:     When the run was last paused, or ``None``.
         error_summary: Top-level error description if the run failed, otherwise ``None``.
         parent_run_id: Set when this is a child retry run; ``None`` for original runs.
+        triggering_user_id: User ID of the principal who triggered this run, or ``None``.
+        triggering_username: Username of the principal who triggered this run, or ``None``.
         node_runs:     Per-node execution summaries, ordered by ``node_name``.
     """
 
@@ -140,6 +142,8 @@ class RunStatusResponse(BaseModel):
     paused_at: datetime | None
     error_summary: str | None
     parent_run_id: str | None
+    triggering_user_id: str | None = None
+    triggering_username: str | None = None
     node_runs: list[NodeRunSummary]
     # Non-empty when the run is awaiting_approval so the frontend can render
     # the decision UI without making a second request to /runs/{run_id}.

@@ -479,6 +479,8 @@ class WorkflowRunDetailResponse(APIBaseModel):
     errorSummary: str | None = None
     definitionSnapshot: dict[str, Any] | None = None
     parentRunId: str | None = None
+    triggeringUserId: str | None = None
+    triggeringUsername: str | None = None
     resolvedDependencies: list[ResolvedDependencyInput] = Field(default_factory=list)
     nodeRuns: list[NodeRunOutput] = Field(default_factory=list)
     # Non-empty iff status == awaiting_approval.  Each element is one
@@ -738,6 +740,8 @@ def convert_to_run_detail(run: Any, node_runs: list[Any]) -> WorkflowRunDetailRe
         errorSummary=run.error_summary,
         definitionSnapshot=run.definition_snapshot,
         parentRunId=str(run.parent_run_id) if run.parent_run_id else None,
+        triggeringUserId=run.triggering_user_id,
+        triggeringUsername=run.triggering_username,
         resolvedDependencies=[
             ResolvedDependencyInput(
                 nodeId=dep.node_id,

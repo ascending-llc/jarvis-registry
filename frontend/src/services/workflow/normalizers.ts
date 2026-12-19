@@ -134,6 +134,8 @@ export const normalizeWorkflowRunStatusResponse = (value: unknown): WorkflowRunS
     runId,
     workflowId,
     status,
+    triggeringUserId: _asNonEmptyString(raw.triggeringUserId) ?? _asNonEmptyString(raw.triggering_user_id),
+    triggeringUsername: _asNonEmptyString(raw.triggeringUsername) ?? _asNonEmptyString(raw.triggering_username),
     pendingRequirements: normalizePendingRequirements(raw.pendingRequirements ?? raw.pending_requirements),
     nodeRuns: _normalizeNodeRuns(nodeRunsRaw),
   };

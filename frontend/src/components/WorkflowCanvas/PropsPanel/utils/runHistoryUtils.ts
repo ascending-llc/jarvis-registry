@@ -61,6 +61,8 @@ export const normalizeWorkflowRun = (raw: Record<string, unknown>): WorkflowRun 
     startedAt: String(raw.startedAt ?? raw.started_at ?? ''),
     finishedAt: (raw.finishedAt ?? raw.finished_at) as string | undefined,
     parentRunId: (raw.parentRunId ?? raw.parent_run_id) as string | null | undefined,
+    triggeringUserId: (raw.triggeringUserId ?? raw.triggering_user_id) as string | null | undefined,
+    triggeringUsername: (raw.triggeringUsername ?? raw.triggering_username) as string | null | undefined,
     errorSummary: (raw.errorSummary ?? raw.error_summary) as string | null | undefined,
     nodeRuns,
     pendingRequirements,
