@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import type { WorkflowSchedule } from '@/services/workflow/type';
+import type { WorkflowSchedule, WorkflowScheduleInitialInput } from '@/services/workflow/type';
 import {
   createDefaultScheduleDraft,
   getScheduleDraftKey,
   scheduleDraftToRequest,
+  scheduleDraftToUpdateRequest,
   scheduleToDraft,
   validateScheduleDraft,
 } from './model';
@@ -54,5 +55,45 @@ describe('schedule model workflowVersion', () => {
     const v2 = { ...v1, workflowVersion: 2 };
     expect(v1.workflowVersion).toBe(1);
     expect(getScheduleDraftKey(v1)).not.toBe(getScheduleDraftKey(v2));
+  });
+});
+
+describe('schedule update request', () => {
+  test('round-trips JSON-looking string input values without changing their type', () => {
+    const initialInput = { ticket: '123', flag: 'true', none: 'null', quoted: '"x"', blank: '  ', name: 'alice' };
+    const schedule = _makeSchedule({ initialInput });
+    expect(scheduleDraftToRequest(scheduleToDraft(schedule))?.initialInput).toEqual(initialInput);
+  });
+
+  test('sends nothing when the draft is untouched', () => {
+    const inputs: (WorkflowScheduleInitialInput | null)[] = [{ ticket: '123', nested: { a: [1, 'b'] } }, {}, null];
+    for (const initialInput of inputs) {
+      const schedule = _makeSchedule({ initialInput });
+      expect(scheduleDraftToUpdateRequest(scheduleToDraft(schedule), schedule)).toEqual({});
+    }
+  });
+
+  test('cron-only edit omits workflowVersion and initialInput', () => {
+    const schedule = _makeSchedule({ initialInput: { ticket: '123' } });
+    const draft = { ...scheduleToDraft(schedule), time: '10:30' };
+    expect(scheduleDraftToUpdateRequest(draft, schedule)).toEqual({ cronExpression: '30 10 * * *' });
+  });
+
+  test('sends version and input only when they change', () => {
+    const schedule = _makeSchedule();
+    const draft = {
+      ...scheduleToDraft(schedule),
+      workflowVersion: 1,
+      initialInputFields: [{ key: 'env', value: 'staging' }],
+    };
+    expect(scheduleDraftToUpdateRequest(draft, schedule)).toEqual({
+      workflowVersion: 1,
+      initialInput: { env: 'staging' },
+    });
+  });
+
+  test('returns null for an invalid draft', () => {
+    const schedule = _makeSchedule();
+    expect(scheduleDraftToUpdateRequest({ ...scheduleToDraft(schedule), workflowVersion: null }, schedule)).toBeNull();
   });
 });

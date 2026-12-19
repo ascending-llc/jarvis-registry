@@ -4,6 +4,7 @@ import {
   getScheduleDraftKey,
   getScheduleSummary,
   scheduleDraftToRequest,
+  scheduleDraftToUpdateRequest,
   scheduleToDraft,
   validateScheduleDraft,
   type WorkflowScheduleController,
@@ -60,8 +61,10 @@ export const useWorkflowSchedule = ({
   const previousWorkflowVersionRef = useRef<number | undefined>(workflowVersion);
   const scheduleRef = useRef<WorkflowSchedule | null>(schedule);
   const baselineKeyRef = useRef<string>(baselineKey);
+  const draftRef = useRef<WorkflowScheduleDraft>(draft);
   scheduleRef.current = schedule;
   baselineKeyRef.current = baselineKey;
+  draftRef.current = draft;
 
   const latestVersion = useMemo(() => {
     if (versions.length > 0) return versions[0].version;
@@ -131,14 +134,14 @@ export const useWorkflowSchedule = ({
         const sortedVersions = _sortVersionsDesc(versionsResponse.versions ?? []);
         const resolvedLatest = sortedVersions[0]?.version ?? workflowVersion;
         setVersions(sortedVersions);
-        setDraft(current => {
-          if (scheduleRef.current != null || getScheduleDraftKey(current) !== baselineKeyRef.current) {
-            return current;
-          }
-          const updated = { ...current, workflowVersion: resolvedLatest };
-          setBaselineKey(getScheduleDraftKey(updated));
-          return updated;
-        });
+        // Only an untouched draft for a not-yet-created schedule follows the new latest version.
+        const current = draftRef.current;
+        if (scheduleRef.current != null || getScheduleDraftKey(current) !== baselineKeyRef.current) {
+          return;
+        }
+        const updated = { ...current, workflowVersion: resolvedLatest };
+        setDraft(updated);
+        setBaselineKey(getScheduleDraftKey(updated));
       })
       .catch(() => {
         // Non-blocking refresh failure; user can still retry schedule loading if needed.
@@ -169,17 +172,24 @@ export const useWorkflowSchedule = ({
       if (schedule && !isDirty) return schedule;
       if (!schedule && !forceCreate && !isDirty) return null;
 
-      const request = scheduleDraftToRequest(draft);
-      if (!request) {
+      // Updates send only changed fields: echoing an unchanged version or input back would
+      // make the backend rebind the schedule's run-as user to the caller.
+      const updateRequest = schedule ? scheduleDraftToUpdateRequest(draft, schedule) : null;
+      const createRequest = schedule ? null : scheduleDraftToRequest(draft);
+      if (!updateRequest && !createRequest) {
         onError('Fix the schedule fields before saving');
         return null;
       }
 
       setSaving(true);
       try {
-        const savedSchedule = schedule
-          ? await SERVICES.WORKFLOW.updateWorkflowSchedule(workflowId, schedule.id, request)
-          : await SERVICES.WORKFLOW.createWorkflowSchedule(workflowId, request);
+        let savedSchedule = schedule;
+        if (schedule && updateRequest && Object.keys(updateRequest).length > 0) {
+          savedSchedule = await SERVICES.WORKFLOW.updateWorkflowSchedule(workflowId, schedule.id, updateRequest);
+        } else if (createRequest) {
+          savedSchedule = await SERVICES.WORKFLOW.createWorkflowSchedule(workflowId, createRequest);
+        }
+        if (!savedSchedule) return null;
         const savedDraft = scheduleToDraft(savedSchedule);
         setSchedule(savedSchedule);
         setDraft(savedDraft);
