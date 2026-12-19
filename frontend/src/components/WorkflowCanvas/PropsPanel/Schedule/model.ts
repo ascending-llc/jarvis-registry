@@ -1,8 +1,10 @@
 import type {
   CreateWorkflowScheduleRequest,
+  UpdateWorkflowScheduleRequest,
   WorkflowSchedule,
   WorkflowScheduleInitialInput,
   WorkflowScheduleJsonValue,
+  WorkflowVersionItem,
 } from '@/services/workflow/type';
 
 export type ScheduleMode = 'interval' | 'daily' | 'weekly' | 'monthly' | 'cron';
@@ -15,6 +17,7 @@ export interface ScheduleInputField {
 }
 
 export interface WorkflowScheduleDraft {
+  workflowVersion: number | null;
   mode: ScheduleMode;
   intervalValue: string;
   intervalUnit: ScheduleIntervalUnit;
@@ -29,6 +32,7 @@ export interface WorkflowScheduleDraft {
 }
 
 export interface ScheduleValidationErrors {
+  workflowVersion?: string;
   interval?: string;
   weekdays?: string;
   time?: string;
@@ -38,8 +42,12 @@ export interface ScheduleValidationErrors {
 }
 
 export interface WorkflowScheduleController {
+  workflowId?: string;
   schedule: WorkflowSchedule | null;
   draft: WorkflowScheduleDraft;
+  versions: WorkflowVersionItem[];
+  latestVersion: number | null;
+  runAsUsername: string | null;
   loading: boolean;
   saving: boolean;
   toggling: boolean;
@@ -91,11 +99,30 @@ const _parseInputFieldValue = (value: string): WorkflowScheduleJsonValue => {
   }
 };
 
+const _jsonEqual = (left: WorkflowScheduleJsonValue, right: WorkflowScheduleJsonValue): boolean => {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, index) => _jsonEqual(item, right[index]));
+  }
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  return leftKeys.every(key => Object.hasOwn(right, key) && _jsonEqual(left[key], right[key]));
+};
+
+// A string is shown verbatim only when parsing it back yields the same string; otherwise
+// (e.g. "123", "true", "null") it is shown JSON-quoted so a save keeps it a string.
+const _inputValueToField = (item: WorkflowScheduleJsonValue): string => {
+  if (typeof item !== 'string') return JSON.stringify(item);
+  return _parseInputFieldValue(item) === item ? item : JSON.stringify(item);
+};
+
 const _initialInputToFields = (value: WorkflowScheduleInitialInput | null): ScheduleInputField[] => {
   if (!value || Object.keys(value).length === 0) return [{ key: '', value: '' }];
   return Object.entries(value).map(([key, item]) => ({
     key,
-    value: typeof item === 'string' ? item : JSON.stringify(item),
+    value: _inputValueToField(item),
   }));
 };
 
@@ -190,7 +217,8 @@ const _parseInitialInput = (
   return { value: Object.keys(result).length > 0 ? result : null };
 };
 
-export const createDefaultScheduleDraft = (): WorkflowScheduleDraft => ({
+export const createDefaultScheduleDraft = (workflowVersion: number | null = null): WorkflowScheduleDraft => ({
+  workflowVersion,
   mode: 'daily',
   intervalValue: '15',
   intervalUnit: 'minutes',
@@ -205,8 +233,9 @@ export const createDefaultScheduleDraft = (): WorkflowScheduleDraft => ({
 });
 
 export const scheduleToDraft = (schedule: WorkflowSchedule): WorkflowScheduleDraft => ({
-  ...createDefaultScheduleDraft(),
+  ...createDefaultScheduleDraft(schedule.workflowVersion),
   ..._inferScheduleFields(schedule.cronExpression),
+  workflowVersion: schedule.workflowVersion,
   cronExpression: schedule.cronExpression,
   timezone: schedule.timezone,
   initialInputFields: _initialInputToFields(schedule.initialInput),
@@ -215,6 +244,9 @@ export const scheduleToDraft = (schedule: WorkflowSchedule): WorkflowScheduleDra
 
 export const validateScheduleDraft = (draft: WorkflowScheduleDraft): ScheduleValidationErrors => {
   const errors: ScheduleValidationErrors = {};
+  if (draft.workflowVersion == null || !Number.isInteger(draft.workflowVersion) || draft.workflowVersion < 1) {
+    errors.workflowVersion = 'Select a workflow version';
+  }
   if (draft.mode === 'interval') {
     const value = Number(draft.intervalValue);
     const maximum = draft.intervalUnit === 'minutes' ? 59 : 23;
@@ -242,12 +274,38 @@ export const validateScheduleDraft = (draft: WorkflowScheduleDraft): ScheduleVal
 };
 
 export const scheduleDraftToRequest = (draft: WorkflowScheduleDraft): CreateWorkflowScheduleRequest | null => {
-  if (Object.keys(validateScheduleDraft(draft)).length > 0) return null;
+  if (Object.keys(validateScheduleDraft(draft)).length > 0 || draft.workflowVersion == null) return null;
   return {
+    workflowVersion: draft.workflowVersion,
     cronExpression: buildScheduleCronExpression(draft),
     timezone: draft.timezone.trim(),
     initialInput: _parseInitialInput(draft).value,
   };
+};
+
+/**
+ * Build an update payload holding only the fields that differ from the saved schedule.
+ *
+ * The backend rebinds the schedule's run-as user whenever `workflowVersion` or `initialInput`
+ * is sent with a different value, so untouched fields must never be echoed back. Returns
+ * `null` when the draft is invalid, and `{}` when nothing changed.
+ */
+export const scheduleDraftToUpdateRequest = (
+  draft: WorkflowScheduleDraft,
+  schedule: WorkflowSchedule,
+): UpdateWorkflowScheduleRequest | null => {
+  const request = scheduleDraftToRequest(draft);
+  if (!request) return null;
+  const update: UpdateWorkflowScheduleRequest = {};
+  if (request.workflowVersion !== schedule.workflowVersion) update.workflowVersion = request.workflowVersion;
+  if (request.cronExpression !== schedule.cronExpression) update.cronExpression = request.cronExpression;
+  if (request.timezone !== schedule.timezone) update.timezone = request.timezone;
+  const nextInput = request.initialInput ?? null;
+  const savedInput = schedule.initialInput ?? null;
+  // An empty stored object and null both render as an empty form, so treat them as equal.
+  const savedInputNormalized = savedInput && Object.keys(savedInput).length === 0 ? null : savedInput;
+  if (!_jsonEqual(nextInput, savedInputNormalized)) update.initialInput = nextInput;
+  return update;
 };
 
 export const getScheduleDraftKey = (draft: WorkflowScheduleDraft): string => {

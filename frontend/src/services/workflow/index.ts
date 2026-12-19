@@ -85,6 +85,7 @@ const createWorkflowSchedule = async (
   data: TYPE.CreateWorkflowScheduleRequest,
 ): Promise<TYPE.WorkflowSchedule> => {
   const response = await Request.post(API.createWorkflowSchedule(id), {
+    workflow_version: data.workflowVersion,
     cron_expression: data.cronExpression,
     timezone: data.timezone,
     initial_input: data.initialInput ?? null,
@@ -97,7 +98,8 @@ const updateWorkflowSchedule = async (
   scheduleId: string,
   data: TYPE.UpdateWorkflowScheduleRequest,
 ): Promise<TYPE.WorkflowSchedule> => {
-  const payload: Record<string, object | string | null> = {};
+  const payload: Record<string, object | string | number | null> = {};
+  if (data.workflowVersion !== undefined) payload.workflow_version = data.workflowVersion;
   if (data.cronExpression !== undefined) payload.cron_expression = data.cronExpression;
   if (data.timezone !== undefined) payload.timezone = data.timezone;
   if (data.initialInput !== undefined) payload.initial_input = data.initialInput;
@@ -112,6 +114,14 @@ const toggleWorkflowSchedule = async (
 ): Promise<TYPE.WorkflowSchedule> => {
   const response = await Request.post(API.toggleWorkflowSchedule(id, scheduleId), data);
   return normalizeWorkflowSchedule(response);
+};
+
+const getWorkflowVersions = async (id: string): Promise<TYPE.GetWorkflowVersionsResponse> =>
+  await Request.get(API.getWorkflowVersions(id));
+
+const getWorkflowVersion = async (id: string, version: number): Promise<TYPE.GetWorkflowDetailResponse> => {
+  const data = await Request.get(API.getWorkflowVersion(id, version));
+  return { ...data, permissions: data?.aclPermission ?? EMPTY_WORKFLOW_PERMISSIONS };
 };
 
 const WORKFLOW = {
@@ -132,6 +142,8 @@ const WORKFLOW = {
   createWorkflowSchedule,
   updateWorkflowSchedule,
   toggleWorkflowSchedule,
+  getWorkflowVersions,
+  getWorkflowVersion,
 };
 
 export default WORKFLOW;

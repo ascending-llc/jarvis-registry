@@ -1,8 +1,9 @@
 import { Switch } from '@headlessui/react';
-import { ArrowPathIcon, ChevronRightIcon, ClockIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChevronRightIcon, ClockIcon, EyeIcon } from '@heroicons/react/24/outline';
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { InputField, SelectField } from '@/components/FormFields';
+import { useAuth } from '@/contexts/AuthContext';
 import {
   buildScheduleCronExpression,
   convertInitialInputMode,
@@ -12,6 +13,7 @@ import {
 } from './model';
 import { getNextRunPreview } from './nextRun';
 import ScheduleInitialInputField from './ScheduleInitialInputField';
+import ScheduleVersionPreviewModal from './ScheduleVersionPreviewModal';
 
 interface WorkflowScheduleSectionProps {
   controller: WorkflowScheduleController;
@@ -87,10 +89,55 @@ const _formatNextRun = (value: string | Date, timezone: string): string => {
   }
 };
 
+const _formatVersionDate = (value: string): string => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toLocaleString();
+  }
+};
+
 const WorkflowScheduleSection: React.FC<WorkflowScheduleSectionProps> = ({ controller, focusRequestKey }) => {
   const [open, setOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const sectionRef = useRef<HTMLDivElement>(null);
+  const { user } = useAuth();
   const { draft, schedule, validationErrors } = controller;
+  const versionOptions = useMemo(() => {
+    const options = controller.versions.map(item => ({
+      value: String(item.version),
+      label: `v${item.version} · ${_formatVersionDate(item.createdAt)}`,
+    }));
+    if (draft.workflowVersion != null && !controller.versions.some(item => item.version === draft.workflowVersion)) {
+      options.unshift({
+        value: String(draft.workflowVersion),
+        label: `v${draft.workflowVersion}`,
+      });
+    }
+    if (draft.workflowVersion == null) {
+      options.unshift({ value: '', label: 'Select a version…' });
+    }
+    return options;
+  }, [controller.versions, draft.workflowVersion]);
+  const hasNewerVersion =
+    draft.workflowVersion != null &&
+    controller.latestVersion != null &&
+    draft.workflowVersion < controller.latestVersion;
+  const isCurrentUserRunAs = Boolean(schedule?.runAsUserId && user?.userId && schedule.runAsUserId === user.userId);
+  const runAsDisplay = schedule?.runAsUserId
+    ? isCurrentUserRunAs
+      ? 'you'
+      : (controller.runAsUsername ?? schedule.runAsUserId)
+    : null;
+  const blockEnableUnpinned = !schedule?.enabled && draft.workflowVersion == null;
   const timezoneOptions = useMemo(
     () =>
       [...new Set([...TIMEZONES, draft.timezone])]
@@ -168,7 +215,7 @@ const WorkflowScheduleSection: React.FC<WorkflowScheduleSectionProps> = ({ contr
         <Switch
           checked={schedule?.enabled === true}
           onChange={enabled => void controller.toggleEnabled(enabled)}
-          disabled={!controller.canToggle || controller.isNewWorkflow}
+          disabled={!controller.canToggle || controller.isNewWorkflow || blockEnableUnpinned}
           className={`relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-[var(--jarvis-primary)] focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50 ${
             schedule?.enabled ? 'bg-[var(--jarvis-primary)]' : 'bg-[var(--jarvis-border-strong)]'
           }`}
@@ -218,6 +265,55 @@ const WorkflowScheduleSection: React.FC<WorkflowScheduleSectionProps> = ({ contr
                     : 'Enable the workflow before creating or enabling its schedule.'}
                 </div>
               )}
+
+              <div className='space-y-1.5'>
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='text-sm font-medium text-[var(--jarvis-text)]'>Pinned version</span>
+                  <button
+                    type='button'
+                    disabled={!controller.workflowId || draft.workflowVersion == null}
+                    onClick={() => setPreviewOpen(true)}
+                    className='inline-flex items-center gap-1 rounded-md border border-[color:var(--jarvis-border)] bg-[var(--jarvis-card)] px-2 py-0.5 text-xs font-medium text-[var(--jarvis-text)] transition-colors hover:bg-[var(--jarvis-card-muted)] disabled:cursor-not-allowed disabled:opacity-50'
+                  >
+                    <EyeIcon className='h-3.5 w-3.5' />
+                    Preview
+                  </button>
+                </div>
+                <SelectField
+                  ariaLabel='Pinned version'
+                  options={versionOptions}
+                  value={draft.workflowVersion != null ? String(draft.workflowVersion) : ''}
+                  onChange={value =>
+                    controller.setDraftPatch({
+                      workflowVersion: value ? Number(value) : null,
+                    })
+                  }
+                  error={validationErrors.workflowVersion}
+                  disabled={disabled}
+                />
+
+                {hasNewerVersion && controller.latestVersion != null && (
+                  <p className='text-[11px] text-[var(--jarvis-warning-text)]'>
+                    Newer version v{controller.latestVersion} available
+                  </p>
+                )}
+
+                {schedule && draft.workflowVersion == null && (
+                  <p className='text-[11px] text-[var(--jarvis-warning-text)]'>
+                    Select a workflow version before enabling this schedule.
+                  </p>
+                )}
+
+                {runAsDisplay && (
+                  <p className='text-[11px] text-[var(--jarvis-muted)]'>
+                    Runs as <span className='font-medium text-[var(--jarvis-text)]'>{runAsDisplay}</span>
+                  </p>
+                )}
+
+                <p className='text-[10px] leading-relaxed text-[var(--jarvis-subtle)]'>
+                  Changing the version or initial input, or enabling this schedule, will make it run as you.
+                </p>
+              </div>
 
               <div>
                 <label className='mb-1.5 block text-xs font-medium text-[var(--jarvis-text)]'>Repeat</label>
@@ -385,6 +481,14 @@ const WorkflowScheduleSection: React.FC<WorkflowScheduleSectionProps> = ({ contr
             </>
           )}
         </div>
+      )}
+      {controller.workflowId && draft.workflowVersion != null && (
+        <ScheduleVersionPreviewModal
+          workflowId={controller.workflowId}
+          version={draft.workflowVersion}
+          open={previewOpen}
+          onClose={() => setPreviewOpen(false)}
+        />
       )}
     </div>
   );

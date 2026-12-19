@@ -10,6 +10,7 @@
    - 2.4. [Update Workflow](#4-update-workflow)
    - 2.5. [Delete Workflow](#5-delete-workflow)
    - 2.6. [Toggle Workflow Status](#6-toggle-workflow-status)
+   - 2.6b. [Get Workflow Version](#6b-get-workflow-version)
    - 2.7. [Trigger Workflow Run](#7-trigger-workflow-run)
    - 2.8. [List Workflow Runs](#8-list-workflow-runs)
    - 2.9. [List Child Runs](#8b-list-child-runs)
@@ -687,6 +688,28 @@ node type does not use them. This lets clients access any field without null che
 - `400` Invalid workflow ID or validation error
 - `404` Workflow not found
 - `500` Internal server error
+
+---
+
+### 6b. Get Workflow Version
+
+**Endpoint**: `GET /api/v1/workflows/{workflow_id}/versions/{version}`
+
+**Path Parameters**:
+- `workflow_id` (string, required): Workflow ID.
+- `version` (integer, required, `>= 1`): Version number to fetch.
+
+**Authorization**:
+- Requires `VIEW` permission on the workflow.
+
+**Behavior**:
+- Resolves `version` through `resolve_workflow_version`: returns the live `WorkflowDefinition` when `version == workflow.version`, or reconstructs the archived snapshot from `WorkflowVersion` for historical versions.
+- Returns `WorkflowDetailResponse` (camelCase, `response_model_by_alias=True`) with `version` set to the requested version and `aclPermission` populated from the caller's permissions.
+
+**Errors**:
+- `403` User lacks `VIEW` permission on the workflow
+- `404` Workflow or requested version not found
+- `422` `version < 1` or non-integer
 
 ---
 

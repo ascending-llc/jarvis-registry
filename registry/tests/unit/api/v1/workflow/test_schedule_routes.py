@@ -41,9 +41,12 @@ def user_context() -> dict:
 @pytest.fixture
 def schedule() -> SimpleNamespace:
     now = datetime.now(UTC)
+    creator = PydanticObjectId()
     return SimpleNamespace(
         id=PydanticObjectId(),
         workflow_definition_id=PydanticObjectId(),
+        workflow_version=2,
+        run_as_user_id=creator,
         cron_expression="0 2 * * *",
         timezone="UTC",
         initial_input={"message": "hello"},
@@ -52,7 +55,7 @@ def schedule() -> SimpleNamespace:
         last_run_at=now,
         last_run_id=PydanticObjectId(),
         last_run_status=WorkflowRunStatus.COMPLETED,
-        created_by=PydanticObjectId(),
+        created_by=creator,
         created_at=now,
         updated_at=now,
     )
@@ -64,6 +67,7 @@ def service(schedule: SimpleNamespace) -> MagicMock:
     access = ScheduleAccess(
         schedule=schedule,
         permissions=ResourcePermissions(VIEW=True, EDIT=True, DELETE=True, SHARE=True),
+        run_as_username="alice",
     )
     mock.create_schedule = AsyncMock(return_value=access)
     mock.list_schedules = AsyncMock(return_value=[access])
@@ -86,7 +90,7 @@ async def test_schedule_routes_track_operations_and_convert_responses(
     with patch("registry.core.telemetry_decorators._record_registry_operation") as record_operation:
         created = await create_schedule(
             workflow_id=workflow_id,
-            data=ScheduleCreateRequest(cron_expression="0 2 * * *"),
+            data=ScheduleCreateRequest(workflow_version=2, cron_expression="0 2 * * *"),
             user_context=user_context,
             service=service,
         )
@@ -119,6 +123,9 @@ async def test_schedule_routes_track_operations_and_convert_responses(
         )
 
     assert created.id == schedule_id
+    assert created.workflow_version == 2
+    assert created.run_as_user_id == str(schedule.run_as_user_id)
+    assert created.run_as_username == "alice"
     assert created.last_run_id == str(schedule.last_run_id)
     assert created.last_run_status == WorkflowRunStatus.COMPLETED.value
     assert created.permissions.DELETE is True
@@ -146,7 +153,7 @@ async def test_create_schedule_returns_structured_403_without_user_id(service: M
     with pytest.raises(HTTPException) as exc_info:
         await create_schedule(
             workflow_id=str(PydanticObjectId()),
-            data=ScheduleCreateRequest(cron_expression="0 2 * * *"),
+            data=ScheduleCreateRequest(workflow_version=2, cron_expression="0 2 * * *"),
             user_context={},
             service=service,
         )
@@ -210,3 +217,10 @@ async def test_list_schedules_maps_runtime_error_to_service_unavailable(
         "error": "service_unavailable",
         "message": "Workflow schedule listing is temporarily unavailable. Please try again later.",
     }
+
+
+def test_schedule_create_request_requires_workflow_version() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ScheduleCreateRequest(cron_expression="0 2 * * *")  # type: ignore[call-arg]

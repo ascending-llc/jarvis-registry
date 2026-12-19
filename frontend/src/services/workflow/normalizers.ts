@@ -168,10 +168,18 @@ export const normalizeWorkflowSchedule = (value: unknown): WorkflowSchedule => {
   }
 
   const lastRunStatusRaw = raw.lastRunStatus ?? raw.last_run_status;
+  const workflowVersionRaw = raw.workflowVersion ?? raw.workflow_version;
+  const workflowVersion =
+    typeof workflowVersionRaw === 'number' && Number.isInteger(workflowVersionRaw) && workflowVersionRaw >= 1
+      ? workflowVersionRaw
+      : null;
 
   return {
     id,
     workflowDefinitionId,
+    workflowVersion,
+    runAsUserId: _asNonEmptyString(raw.runAsUserId) ?? _asNonEmptyString(raw.run_as_user_id) ?? null,
+    runAsUsername: _asNonEmptyString(raw.runAsUsername) ?? _asNonEmptyString(raw.run_as_username) ?? null,
     cronExpression,
     timezone,
     initialInput: _normalizeInitialInput(raw.initialInput ?? raw.initial_input),

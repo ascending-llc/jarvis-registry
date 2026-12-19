@@ -12,18 +12,22 @@ from registry_pkgs.database.leased_job import Lease
 from registry_pkgs.models.enums import WorkflowRunStatus
 from registry_pkgs.workflows import run_lease
 from registry_pkgs.workflows.types import WorkflowConfigError
+from registry_pkgs.workflows.versions import PreparedWorkflowRunDefinition, WorkflowVersionNotFoundError
 from workflow_worker import executor
 
 
 def _claimed_schedule(**overrides: object) -> SimpleNamespace:
+    creator = PydanticObjectId()
     defaults: dict[str, object] = {
         "id": PydanticObjectId(),
         "workflow_definition_id": PydanticObjectId(),
+        "workflow_version": 3,
+        "run_as_user_id": PydanticObjectId(),
         "lease_token": "lease-1",
         "cron_expression": "0 2 * * *",
         "timezone": "UTC",
         "initial_input": {"user_text": "generate report"},
-        "created_by": PydanticObjectId(),
+        "created_by": creator,
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -38,6 +42,18 @@ def _definition(**overrides: object) -> SimpleNamespace:
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+def _prepared(
+    definition: SimpleNamespace | None = None, *, version: int | None = None
+) -> PreparedWorkflowRunDefinition:
+    defn = definition or _definition()
+    return PreparedWorkflowRunDefinition(
+        workflow_id=defn.id,
+        definition=defn,
+        snapshot=defn.model_dump(mode="json"),
+        version=version if version is not None else defn.version,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -153,14 +169,19 @@ async def test_execute_schedule_runs_under_lease_and_finishes_with_runner_status
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    definition = SimpleNamespace(id=PydanticObjectId())
+    prepared_def = _prepared()
     run = SimpleNamespace(id=PydanticObjectId())
     lease = _lease(run.id)
-    claimed = SimpleNamespace(initial_input={"user_text": "generate report"}, created_by=PydanticObjectId())
+    run_as = PydanticObjectId()
+    claimed = SimpleNamespace(
+        initial_input={"user_text": "generate report"},
+        created_by=PydanticObjectId(),
+        run_as_user_id=run_as,
+    )
     monkeypatch.setattr(
         executor,
         "_prepare_scheduled_run",
-        AsyncMock(return_value=(claimed, definition, run, lease)),
+        AsyncMock(return_value=(claimed, prepared_def, run, lease)),
     )
     finish = AsyncMock()
     monkeypatch.setattr(executor, "_finish_schedule", finish)
@@ -180,8 +201,9 @@ async def test_execute_schedule_runs_under_lease_and_finishes_with_runner_status
     await executor._execute_schedule(schedule, runner, repository, "owner-1")
 
     _args, kwargs = runner.run.await_args
-    assert kwargs["definition_id"] == str(definition.id)
+    assert kwargs["definition_id"] == str(prepared_def.workflow_id)
     assert kwargs["user_text"] == "generate report"
+    assert kwargs["auth_context"]["user_id"] == str(run_as)
     assert kwargs["existing_run_id"] == str(run.id)
     assert isinstance(kwargs["run_writer"], executor.LeasedRunStateWriter)
     finish.assert_awaited_once_with(schedule, run, WorkflowRunStatus.COMPLETED, repository)
@@ -203,10 +225,14 @@ async def test_execute_schedule_reads_status_when_lease_lost(
 ) -> None:
     """When execute_leased_run returns None (lease lost), the final status is read back from Mongo."""
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    definition = SimpleNamespace(id=PydanticObjectId())
+    definition = _prepared()
     run = SimpleNamespace(id=PydanticObjectId())
     lease = _lease(run.id)
-    claimed = SimpleNamespace(initial_input={"user_text": "x"}, created_by=PydanticObjectId())
+    claimed = SimpleNamespace(
+        initial_input={"user_text": "x"},
+        created_by=PydanticObjectId(),
+        run_as_user_id=PydanticObjectId(),
+    )
     monkeypatch.setattr(
         executor,
         "_prepare_scheduled_run",
@@ -239,10 +265,14 @@ async def test_execute_schedule_maps_leased_status_to_failed_when_lease_lost(
 ) -> None:
     """When execute_leased_run returns None and the run is still leased, finish with FAILED."""
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    definition = SimpleNamespace(id=PydanticObjectId())
+    definition = _prepared()
     run = SimpleNamespace(id=PydanticObjectId())
     lease = _lease(run.id)
-    claimed = SimpleNamespace(initial_input={"user_text": "x"}, created_by=PydanticObjectId())
+    claimed = SimpleNamespace(
+        initial_input={"user_text": "x"},
+        created_by=PydanticObjectId(),
+        run_as_user_id=PydanticObjectId(),
+    )
     monkeypatch.setattr(
         executor,
         "_prepare_scheduled_run",
@@ -282,11 +312,15 @@ async def test_execute_schedule_renews_run_lease_and_cancels_run_when_token_repl
         ),
     )
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    definition = SimpleNamespace(id=PydanticObjectId())
+    definition = _prepared()
     run_id = PydanticObjectId()
     run = SimpleNamespace(id=run_id)
     lease = repo.new_lease("workflow-worker-x", doc_id=run_id)
-    claimed = SimpleNamespace(initial_input={"user_text": "x"}, created_by=PydanticObjectId())
+    claimed = SimpleNamespace(
+        initial_input={"user_text": "x"},
+        created_by=PydanticObjectId(),
+        run_as_user_id=PydanticObjectId(),
+    )
     monkeypatch.setattr(
         executor,
         "_prepare_scheduled_run",
@@ -352,11 +386,15 @@ async def test_execute_schedule_shutdown_cancel_fails_run_and_finishes_schedule(
     worker shutdown reason, fails open NodeRuns, and finishes the schedule with last_run_status=FAILED.
     """
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    definition = SimpleNamespace(id=PydanticObjectId())
+    definition = _prepared()
     run_id = PydanticObjectId()
     run = SimpleNamespace(id=run_id)
     lease = run_lease.workflow_run_lease_repository.new_lease("workflow-worker-x", doc_id=run_id)
-    claimed = SimpleNamespace(initial_input={"user_text": "x"}, created_by=PydanticObjectId())
+    claimed = SimpleNamespace(
+        initial_input={"user_text": "x"},
+        created_by=PydanticObjectId(),
+        run_as_user_id=PydanticObjectId(),
+    )
     monkeypatch.setattr(
         executor,
         "_prepare_scheduled_run",
@@ -458,10 +496,14 @@ async def test_execute_schedule_finishes_failed_when_runner_raises(
     An expected configuration error logs a warning without a traceback; anything else logs an error with one.
     """
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    definition = SimpleNamespace(id=PydanticObjectId())
+    definition = _prepared()
     run = SimpleNamespace(id=PydanticObjectId())
     lease = _lease(run.id)
-    claimed = SimpleNamespace(initial_input={"user_text": "x"}, created_by=PydanticObjectId())
+    claimed = SimpleNamespace(
+        initial_input={"user_text": "x"},
+        created_by=PydanticObjectId(),
+        run_as_user_id=PydanticObjectId(),
+    )
     monkeypatch.setattr(
         executor,
         "_prepare_scheduled_run",
@@ -504,22 +546,22 @@ def test_scheduled_run_auth_context_uses_creator_as_user_id() -> None:
 @pytest.mark.asyncio
 async def test_create_scheduled_run_maps_fields_and_inserts_leased_run(monkeypatch: pytest.MonkeyPatch) -> None:
     claimed = _claimed_schedule()
-    definition = _definition()
+    prepared = _prepared()
     next_run_at = datetime.now(UTC) + timedelta(days=1)
     monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: next_run_at)
     repository = SimpleNamespace(advance_and_insert_run=AsyncMock(return_value=True))
 
-    created = await executor._create_scheduled_run(claimed, definition, repository, "workflow-worker-abc")
+    created = await executor._create_scheduled_run(claimed, prepared, repository, "workflow-worker-abc")
 
     assert created is not None
     run, lease = created
-    assert run.workflow_definition_id == definition.id
-    assert run.workflow_version == definition.version
+    assert run.workflow_definition_id == prepared.workflow_id
+    assert run.workflow_version == prepared.version
     assert run.status == WorkflowRunStatus.PENDING
     assert run.trigger_source == "schedule"
     assert run.initial_input == claimed.initial_input
     assert run.definition_snapshot == {"name": "wf"}
-    assert run.triggering_user_id == str(claimed.created_by)
+    assert run.triggering_user_id == str(claimed.run_as_user_id)
     # Born already leased: owner starts with the worker prefix, non-null token, future expiry.
     assert run.id == lease.doc_id
     assert run.lease_owner == "workflow-worker-abc"
@@ -548,7 +590,7 @@ async def test_create_scheduled_run_fails_run_when_insert_is_cancelled(
     monkeypatch.setattr(run_lease.workflow_run_lease_repository, "transition", transition)
 
     with pytest.raises(asyncio.CancelledError):
-        await executor._create_scheduled_run(claimed, _definition(), repository, "workflow-worker-abc")
+        await executor._create_scheduled_run(claimed, _prepared(), repository, "workflow-worker-abc")
 
     transition.assert_awaited_once()
     lease, set_fields = transition.await_args.args
@@ -565,11 +607,11 @@ async def test_create_scheduled_run_fails_run_when_insert_is_cancelled(
 @pytest.mark.asyncio
 async def test_create_scheduled_run_returns_none_when_fencing_check_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     claimed = _claimed_schedule()
-    definition = _definition()
+    prepared = _prepared()
     monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: datetime.now(UTC))
     repository = SimpleNamespace(advance_and_insert_run=AsyncMock(return_value=False))
 
-    created = await executor._create_scheduled_run(claimed, definition, repository, "workflow-worker-abc")
+    created = await executor._create_scheduled_run(claimed, prepared, repository, "workflow-worker-abc")
 
     assert created is None
 
@@ -634,12 +676,14 @@ async def test_prepare_scheduled_run_skips_when_fencing_check_fails(monkeypatch:
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
     claimed = _claimed_schedule()
     definition = _definition()
+    prepared = _prepared(definition)
     repository = SimpleNamespace(
         load_claim=AsyncMock(return_value=claimed),
         disable_claim=AsyncMock(),
         advance_and_insert_run=AsyncMock(return_value=False),
     )
     monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
     monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: datetime.now(UTC))
 
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
@@ -653,26 +697,100 @@ async def test_prepare_scheduled_run_returns_claim_definition_and_run_on_happy_p
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
-    claimed = _claimed_schedule()
-    definition = _definition()
+    claimed = _claimed_schedule(workflow_version=1)
+    definition = _definition(version=3)
+    archived_snapshot = {"name": "wf-v1"}
+    prepared = PreparedWorkflowRunDefinition(definition.id, definition, archived_snapshot, 1)
     repository = SimpleNamespace(
         load_claim=AsyncMock(return_value=claimed),
         disable_claim=AsyncMock(),
         advance_and_insert_run=AsyncMock(return_value=True),
     )
     monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    resolve_mock = AsyncMock(return_value=prepared)
+    monkeypatch.setattr(executor, "resolve_workflow_version", resolve_mock)
     monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: datetime.now(UTC))
 
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
 
     assert result is not None
-    result_claimed, result_definition, result_run, result_lease = result
+    result_claimed, result_prepared, result_run, result_lease = result
     assert result_claimed is claimed
-    assert result_definition is definition
+    assert result_prepared is prepared
     assert result_run.workflow_definition_id == definition.id
+    assert result_run.workflow_version == 1
+    assert result_run.definition_snapshot == archived_snapshot
+    assert result_run.triggering_user_id == str(claimed.run_as_user_id)
     assert result_run.id == result_lease.doc_id
     assert result_run.lease_owner == "owner-1"
+    resolve_mock.assert_awaited_once_with(definition, 1)
     repository.disable_claim.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"workflow_version": None},
+        {"run_as_user_id": None},
+    ],
+)
+async def test_prepare_scheduled_run_disables_unpinned_or_unbound_schedule(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+) -> None:
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(**overrides)
+    definition = _definition()
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(return_value=True),
+        advance_and_insert_run=AsyncMock(),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is None
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        extra_filter={
+            "workflow_version": claimed.workflow_version,
+            "run_as_user_id": claimed.run_as_user_id,
+        },
+    )
+    repository.advance_and_insert_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_scheduled_run_disables_schedule_when_pinned_version_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(workflow_version=99)
+    definition = _definition(version=3)
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(return_value=True),
+        advance_and_insert_run=AsyncMock(),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(
+        executor,
+        "resolve_workflow_version",
+        AsyncMock(side_effect=WorkflowVersionNotFoundError("not found")),
+    )
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is None
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        extra_filter={"workflow_version": 99},
+    )
+    repository.advance_and_insert_run.assert_not_awaited()
 
 
 @pytest.mark.asyncio

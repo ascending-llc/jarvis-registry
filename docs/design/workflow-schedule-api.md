@@ -44,6 +44,7 @@ All schedule endpoints are nested under their parent workflow.
 **Request Body**:
 ```json
 {
+  "workflow_version": 2,
   "cron_expression": "0 2 * * *",
   "timezone": "Asia/Shanghai",
   "initial_input": { "env": "production" }
@@ -51,30 +52,36 @@ All schedule endpoints are nested under their parent workflow.
 ```
 
 **Request Fields**:
+- `workflow_version` (required, integer, `>= 1`): The workflow version to pin this schedule to. There is no "default to latest" fallback; any existing version (including historical versions) may be pinned.
 - `cron_expression` (required, string, 9–120 chars): Standard five-field CRON expression. Validated via `croniter`.
 - `timezone` (optional, string, 1–100 chars, default: `"UTC"`): IANA timezone name (e.g., `Asia/Shanghai`, `US/Eastern`).
 - `initial_input` (optional, object): Key-value payload passed to the workflow run as initial input.
 
 **Validation Rules**:
+- `workflow_version` must refer to an existing version of the workflow (either the current live version or an archived `WorkflowVersion`).
+- The caller must hold `VIEW` permission on every non-built-in executor (MCP server, A2A agent, A2A pool member) referenced by the pinned version.
 - `cron_expression` must contain exactly five whitespace-separated fields and pass `croniter.is_valid()`.
 - `timezone` must be a valid IANA timezone recognized by Python's `zoneinfo.ZoneInfo`.
 
-**Response**: `201 Created`
+**Response**: `201 Created` (wire format is `snake_case`, matching `ScheduleResponse`)
 ```json
 {
   "id": "schedule-id-1",
-  "workflowDefinitionId": "workflow-id-1",
-  "cronExpression": "0 2 * * *",
+  "workflow_definition_id": "workflow-id-1",
+  "workflow_version": 2,
+  "run_as_user_id": "user-id-1",
+  "run_as_username": "alice",
+  "cron_expression": "0 2 * * *",
   "timezone": "Asia/Shanghai",
-  "initialInput": { "env": "production" },
+  "initial_input": { "env": "production" },
   "enabled": false,
-  "nextRunAt": null,
-  "lastRunAt": null,
-  "lastRunId": null,
-  "lastRunStatus": null,
-  "createdBy": "user-id-1",
-  "createdAt": "2026-08-27T10:00:00Z",
-  "updatedAt": "2026-08-27T10:00:00Z",
+  "next_run_at": null,
+  "last_run_at": null,
+  "last_run_id": null,
+  "last_run_status": null,
+  "created_by": "user-id-1",
+  "created_at": "2026-08-27T10:00:00Z",
+  "updated_at": "2026-08-27T10:00:00Z",
   "permissions": { "VIEW": true, "EDIT": true, "DELETE": true, "SHARE": true }
 }
 ```
@@ -82,13 +89,16 @@ All schedule endpoints are nested under their parent workflow.
 **Important Notes**:
 - Schedules are **always created in the `disabled` state**. The caller must explicitly enable them via the Toggle endpoint.
 - The parent workflow **must be enabled**; creating a schedule on a disabled workflow returns `409`.
+- `run_as_user_id` is initialized to the caller; `created_by` is kept as an immutable audit field.
+- `run_as_username` is the run-as user's `username`, falling back to `name`; it is `null` when neither is set (never the email).
 - The creator is automatically granted **OWNER** permission (VIEW + EDIT + DELETE + SHARE) via an atomic MongoDB transaction.
 
 **Errors**:
-- `403` User lacks EDIT permission on the parent workflow
+- `403` User lacks EDIT permission on the parent workflow, or lacks VIEW permission on an executor referenced by the pinned version
 - `404` Workflow not found
 - `409` Workflow is disabled
-- `422` Invalid CRON expression or timezone
+- `422` Missing/non-existent `workflow_version`, invalid CRON expression, or invalid timezone
+- `503` Executor ACL lookup temporarily unavailable
 
 ---
 
@@ -151,6 +161,7 @@ All schedule endpoints are nested under their parent workflow.
 **Request Body** (all fields optional, partial update via `exclude_unset`):
 ```json
 {
+  "workflow_version": 3,
   "cron_expression": "30 3 * * 1-5",
   "timezone": "US/Eastern",
   "initial_input": { "env": "staging" }
@@ -158,11 +169,15 @@ All schedule endpoints are nested under their parent workflow.
 ```
 
 **Request Fields**:
+- `workflow_version` (optional, integer, `>= 1`): New workflow version to pin (including rollback to an older existing version). Explicit `null` is rejected with `422`.
 - `cron_expression` (optional, string, 9–120 chars): New CRON expression. Same validation as create.
 - `timezone` (optional, string, 1–100 chars): New IANA timezone.
 - `initial_input` (optional, object | null): New initial input payload. Pass `null` to clear.
 
 **Behavior**:
+- **Run-as rebinding**: If `workflow_version` is present and differs from the stored value, OR `initial_input` is present and differs from the stored value, the service resolves the target version (defaulting to the stored `workflow_version`), verifies the caller's executor `VIEW` permissions for that version (`403` on denial, `503` on ACL outage), and sets `run_as_user_id` to the caller.
+- Changing only `cron_expression` or `timezone` does **not** rebind `run_as_user_id`.
+- Changing `initial_input` on an unpinned legacy schedule (`workflow_version` is `null`) without supplying a `workflow_version` returns `409 Conflict`.
 - If the schedule is **enabled** and `cron_expression` or `timezone` actually changed (compared to current values), `next_run_at` is automatically recalculated.
 - If neither `cron_expression` nor `timezone` changed (even if sent in the request), `next_run_at` is **not** recalculated (idempotent — M2).
 - If the schedule is **disabled**, `next_run_at` is never recalculated regardless of field changes.
@@ -170,9 +185,11 @@ All schedule endpoints are nested under their parent workflow.
 **Response**: `200 OK` — Updated schedule object.
 
 **Errors**:
-- `403` User lacks EDIT permission on the workflow or EDIT permission on the schedule
+- `403` User lacks EDIT permission on the workflow or schedule, or lacks VIEW permission on an executor of the target version
 - `404` Workflow or schedule not found
-- `422` Invalid CRON expression, invalid timezone, or explicit `null` for required fields
+- `409` Attempting to change `initial_input` on an unpinned schedule without selecting a `workflow_version`
+- `422` Invalid/missing `workflow_version`, invalid CRON expression, invalid timezone, or explicit `null` for required fields (`workflow_version`, `cron_expression`, `timezone`)
+- `503` Executor ACL lookup temporarily unavailable
 
 ---
 
@@ -205,23 +222,27 @@ All schedule endpoints are nested under their parent workflow.
 ```
 
 **Behavior — Enable (`enabled: true`)**:
-1. Validates that the parent workflow is **enabled** (otherwise `409`).
-2. Calculates `next_run_at` from the schedule's CRON expression and timezone.
-3. Clears `locked_until` and `lease_token` (fresh start).
+1. Rejects with `409 Conflict` if `schedule.workflow_version` is `null` ("Select a workflow version before enabling this schedule").
+2. Validates that the parent workflow is **enabled** (otherwise `409`).
+3. Resolves the pinned `workflow_version`, verifies the caller's executor `VIEW` permissions for that version (`403` on denial, `503` on ACL outage), and rebinds `run_as_user_id` to the caller.
+4. Calculates `next_run_at` from the schedule's CRON expression and timezone.
+5. Clears `locked_until` and `lease_token` (fresh start).
 
 **Behavior — Disable (`enabled: false`)**:
 1. Sets `next_run_at`, `locked_until`, and `lease_token` to `null`.
-2. The schedule is immediately invisible to the worker's claim query.
+2. Does **not** rebind `run_as_user_id`.
+3. The schedule is immediately invisible to the worker's claim query.
 
 **Idempotency (M3)**:
-- If the schedule's `enabled` state already matches the requested value, the endpoint returns the current state **without writing to the database**.
+- If the schedule's `enabled` state already matches the requested value (and for `enabled: true`, `workflow_version` is non-null), the endpoint returns the current state **without writing to the database**.
 
 **Response**: `200 OK` — Updated schedule object.
 
 **Errors**:
-- `403` User lacks EDIT permission on the workflow or EDIT permission on the schedule
+- `403` User lacks EDIT permission on the workflow or schedule, or lacks VIEW permission on an executor of the pinned version
 - `404` Workflow or schedule not found
-- `409` Cannot enable: parent workflow is disabled or not found
+- `409` Cannot enable: parent workflow is disabled/not found, or schedule has no pinned `workflow_version`
+- `503` Executor ACL lookup temporarily unavailable
 
 ---
 
@@ -268,6 +289,8 @@ MongoDB collection: `workflow_schedules`
 | Field | Type | Description |
 |-------|------|-------------|
 | `workflow_definition_id` | PydanticObjectId | Reference to the parent WorkflowDefinition |
+| `workflow_version` | int \| null | Pinned `WorkflowDefinition.version` (optional only for rollout compatibility; always written by new code) |
+| `run_as_user_id` | PydanticObjectId \| null | Principal that scheduled runs execute as (last confirmer) |
 | `cron_expression` | string | Standard five-field CRON expression |
 | `timezone` | string | IANA timezone name (default: `"UTC"`) |
 | `initial_input` | object \| null | Payload passed to the workflow run |
@@ -291,6 +314,7 @@ MongoDB collection: `workflow_schedules`
 **ScheduleCreateRequest**:
 ```python
 class ScheduleCreateRequest(BaseModel):
+    workflow_version: int = Field(ge=1)
     cron_expression: str = Field(min_length=9, max_length=120)
     timezone: str = Field(default="UTC", min_length=1, max_length=100)
     initial_input: dict[str, Any] | None = None
@@ -299,6 +323,7 @@ class ScheduleCreateRequest(BaseModel):
 **ScheduleUpdateRequest**:
 ```python
 class ScheduleUpdateRequest(BaseModel):
+    workflow_version: int | None = Field(default=None, ge=1)
     cron_expression: str | None = Field(default=None, min_length=9, max_length=120)
     timezone: str | None = Field(default=None, min_length=1, max_length=100)
     initial_input: dict[str, Any] | None = None
@@ -315,6 +340,9 @@ class ScheduleToggleRequest(BaseModel):
 class ScheduleResponse(BaseModel):
     id: str
     workflow_definition_id: str
+    workflow_version: int | None = None
+    run_as_user_id: str | None = None
+    run_as_username: str | None = None
     cron_expression: str
     timezone: str
     initial_input: dict[str, Any] | None
@@ -388,9 +416,11 @@ The `workflow-worker` service polls for due schedules and claims them atomically
 
 2. **Lease renewal**: A background heartbeat extends `locked_until` periodically while the run is in progress.
 
-3. **Fencing**: The `lease_token` UUID prevents ABA problems — if a worker's lease expires and another worker claims the schedule, the original worker's heartbeat will fail the token check and stop.
+3. **Fencing**: The `lease_token` UUID prevents ABA problems — if a worker's lease expires and another worker claims the schedule, the original worker's heartbeat will fail the token check and stop. Before inserting a run, `advance_and_insert_run` also fences on `enabled`, `cron_expression`, `timezone`, `workflow_version`, `run_as_user_id`, and `initial_input` so concurrent schedule edits skip the stale cycle.
 
-4. **Completion**: After the run finishes, the schedule is updated with `last_run_at`, `last_run_id`, `last_run_status`, and `next_run_at` is recalculated for the next fire time.
+4. **Fail-closed version & identity check**: Before creating a run, the worker verifies the live workflow is enabled, `workflow_version` and `run_as_user_id` are non-null, and the pinned version exists. If any of these fail (for example, an unpinned schedule written by a previous-release pod during rollout, or a missing version), the worker calls `disable_claim` and never runs it.
+
+5. **Execution & completion**: The worker executes the pinned version's `definition_snapshot` as `run_as_user_id` (`triggering_user_id = str(run_as_user_id)` and `auth_context.user_id = str(run_as_user_id)`). After the run finishes, the schedule is updated with `last_run_at`, `last_run_id`, `last_run_status`, and `locked_until`/`lease_token` are cleared.
 
 ---
 

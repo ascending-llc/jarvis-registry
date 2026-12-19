@@ -9,7 +9,9 @@ from registry.schemas.acl_schema import ResourcePermissions
 from registry.schemas.workflow_schedule_schemas import ScheduleCreateRequest, ScheduleUpdateRequest
 from registry.services import workflow_schedule_service
 from registry.services.workflow_schedule_service import ScheduleAccess, WorkflowScheduleService
+from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
 from registry_pkgs.workflows.schedule_repository import WorkflowScheduleRepository
+from registry_pkgs.workflows.versions import PreparedWorkflowRunDefinition, WorkflowVersionNotFoundError
 
 
 class _AsyncContext:
@@ -60,7 +62,15 @@ async def test_create_schedule_grants_owner_in_same_transaction(monkeypatch: pyt
     user_id = PydanticObjectId()
     acl_service = AsyncMock()
     service = _service(acl_service)
-    service._require_workflow_permission = AsyncMock(return_value=SimpleNamespace(enabled=True))
+    workflow = SimpleNamespace(id=workflow_id, enabled=True, version=2)
+    service._require_workflow_permission = AsyncMock(return_value=workflow)
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow_id, workflow, {}, 2)),
+    )
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", AsyncMock())
+    service._lookup_usernames = AsyncMock(return_value={user_id: "alice"})
 
     class _FakeSchedule:
         def __init__(self, **kwargs) -> None:
@@ -73,11 +83,14 @@ async def test_create_schedule_grants_owner_in_same_transaction(monkeypatch: pyt
 
     access = await service.create_schedule(
         str(workflow_id),
-        ScheduleCreateRequest(cron_expression="0 2 * * *"),
+        ScheduleCreateRequest(workflow_version=2, cron_expression="0 2 * * *"),
         str(user_id),
     )
 
     access.schedule.insert.assert_awaited_once_with(session=session)
+    assert access.schedule.workflow_version == 2
+    assert access.schedule.run_as_user_id == user_id
+    assert access.run_as_username == "alice"
     acl_service.grant_permission.assert_awaited_once()
     assert acl_service.grant_permission.await_args.kwargs["session"] is session
     assert acl_service.grant_permission.await_args.kwargs["resource_id"] == access.schedule.id
@@ -132,21 +145,28 @@ async def test_list_schedules_filters_by_child_schedule_acl(monkeypatch: pytest.
             return [visible, hidden]
 
     monkeypatch.setattr(workflow_schedule_service.WorkflowSchedule, "find", lambda *_args: _Query())
+    service._lookup_usernames = AsyncMock(return_value={visible.run_as_user_id: "alice"})
 
     result = await service.list_schedules(str(visible.workflow_definition_id), str(user_id))
 
-    assert result == [ScheduleAccess(schedule=visible, permissions=ResourcePermissions(VIEW=True))]
+    assert result == [
+        ScheduleAccess(schedule=visible, permissions=ResourcePermissions(VIEW=True), run_as_username="alice")
+    ]
     acl_service.get_user_permissions_for_resources.assert_awaited_once()
 
 
-def _schedule(*, enabled: bool = False) -> SimpleNamespace:
+def _schedule(*, enabled: bool = False, workflow_version: int | None = 1) -> SimpleNamespace:
+    creator = PydanticObjectId()
     return SimpleNamespace(
         id=PydanticObjectId(),
         workflow_definition_id=PydanticObjectId(),
+        workflow_version=workflow_version,
+        run_as_user_id=creator,
         cron_expression="0 2 * * *",
         timezone="UTC",
+        initial_input=None,
         enabled=enabled,
-        created_by=PydanticObjectId(),
+        created_by=creator,
         created_at=None,
         next_run_at=None,
         locked_until=None,
@@ -160,6 +180,7 @@ async def test_get_schedule_reuses_authorized_loader() -> None:
     service = _service(AsyncMock())
     access = _access(schedule)
     service._load_authorized_schedule = AsyncMock(return_value=access)
+    service._lookup_usernames = AsyncMock(return_value={schedule.run_as_user_id: "alice"})
 
     result = await service.get_schedule(
         str(schedule.workflow_definition_id),
@@ -167,7 +188,7 @@ async def test_get_schedule_reuses_authorized_loader() -> None:
         str(schedule.created_by),
     )
 
-    assert result is access
+    assert result == ScheduleAccess(schedule=schedule, permissions=access.permissions, run_as_username="alice")
     service._load_authorized_schedule.assert_awaited_once_with(
         str(schedule.workflow_definition_id),
         str(schedule.id),
@@ -206,6 +227,7 @@ async def test_update_enabled_schedule_recalculates_next_run(monkeypatch: pytest
     repository = AsyncMock(spec=WorkflowScheduleRepository)
     service = _service(AsyncMock(), repository)
     service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    service._lookup_usernames = AsyncMock(return_value={})
     expected_next_run = object()
     monkeypatch.setattr(
         "registry.services.workflow_schedule_service.calculate_next_run_at",
@@ -243,6 +265,7 @@ async def test_disabling_schedule_clears_next_run_and_lease(monkeypatch: pytest.
     repository = AsyncMock(spec=WorkflowScheduleRepository)
     service = _service(AsyncMock(), repository)
     service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    service._lookup_usernames = AsyncMock(return_value={})
 
     async def _update_schedule(_schedule_id, _workflow_id, updates, _session):
         for key, value in updates.items():
@@ -250,18 +273,22 @@ async def test_disabling_schedule_clears_next_run_and_lease(monkeypatch: pytest.
         return schedule
 
     repository.update_schedule.side_effect = _update_schedule
+    original_run_as = schedule.run_as_user_id
 
+    # A different user disables it: disabling must never rebind the run-as user.
     updated = await service.toggle_schedule(
         str(schedule.workflow_definition_id),
         str(schedule.id),
         False,
-        str(schedule.created_by),
+        str(PydanticObjectId()),
     )
 
     assert updated.schedule.enabled is False
     assert updated.schedule.next_run_at is None
     assert updated.schedule.locked_until is None
     assert updated.schedule.lease_token is None
+    assert "run_as_user_id" not in repository.update_schedule.await_args.args[2]
+    assert updated.schedule.run_as_user_id == original_run_as
 
 
 @pytest.mark.asyncio
@@ -299,6 +326,15 @@ async def test_update_schedule_skips_next_run_recalc_when_cron_unchanged(monkeyp
     repository.update_schedule.return_value = schedule
     service = _service(AsyncMock(), repository)
     service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    service._lookup_usernames = AsyncMock(return_value={})
+    workflow = SimpleNamespace(id=schedule.workflow_definition_id, enabled=True, version=1)
+    monkeypatch.setattr(workflow_schedule_service.WorkflowDefinition, "get", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow.id, workflow, {}, 1)),
+    )
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", AsyncMock())
 
     recalc_called = []
     monkeypatch.setattr(
@@ -316,6 +352,7 @@ async def test_update_schedule_skips_next_run_recalc_when_cron_unchanged(monkeyp
     assert recalc_called == [], "next_run_at should not be recalculated when cron/timezone unchanged"
     update_set = repository.update_schedule.await_args.args[2]
     assert "next_run_at" not in update_set
+    assert update_set["run_as_user_id"] == schedule.created_by
 
 
 @pytest.mark.asyncio
@@ -326,6 +363,7 @@ async def test_toggle_schedule_idempotent_skip(monkeypatch: pytest.MonkeyPatch) 
     repository = AsyncMock(spec=WorkflowScheduleRepository)
     service = _service(AsyncMock(), repository)
     service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    service._lookup_usernames = AsyncMock(return_value={})
 
     result = await service.toggle_schedule(
         str(schedule.workflow_definition_id),
@@ -336,3 +374,258 @@ async def test_toggle_schedule_idempotent_skip(monkeypatch: pytest.MonkeyPatch) 
 
     assert result.schedule is schedule
     repository.update_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_schedule_rejects_missing_version_and_denied_executor(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_transaction(monkeypatch)
+    workflow_id = PydanticObjectId()
+    user_id = PydanticObjectId()
+    service = _service(AsyncMock())
+    workflow = SimpleNamespace(id=workflow_id, enabled=True, version=2)
+    service._require_workflow_permission = AsyncMock(return_value=workflow)
+
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(side_effect=WorkflowVersionNotFoundError("not found")),
+    )
+    with pytest.raises(HTTPException) as missing_exc:
+        await service.create_schedule(
+            str(workflow_id),
+            ScheduleCreateRequest(workflow_version=99, cron_expression="0 2 * * *"),
+            str(user_id),
+        )
+    assert missing_exc.value.status_code == 422
+
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow_id, workflow, {}, 2)),
+    )
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "check_run_principal_access",
+        AsyncMock(
+            side_effect=RunAccessDeniedError(
+                "You do not have VIEW permission on executor: 'secret-mcp'",
+                reason=RunAccessDenialReason.EXECUTOR,
+                key="secret-mcp",
+            )
+        ),
+    )
+    with pytest.raises(HTTPException) as denied_exc:
+        await service.create_schedule(
+            str(workflow_id),
+            ScheduleCreateRequest(workflow_version=2, cron_expression="0 2 * * *"),
+            str(user_id),
+        )
+    assert denied_exc.value.status_code == 403
+    assert "secret-mcp" in denied_exc.value.detail["message"]
+
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "check_run_principal_access",
+        AsyncMock(side_effect=RuntimeError("ACL outage")),
+    )
+    with pytest.raises(HTTPException) as outage_exc:
+        await service.create_schedule(
+            str(workflow_id),
+            ScheduleCreateRequest(workflow_version=2, cron_expression="0 2 * * *"),
+            str(user_id),
+        )
+    assert outage_exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_update_schedule_rebinding_rules_and_null_or_unpinned_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    service._lookup_usernames = AsyncMock(return_value={})
+    caller = PydanticObjectId()
+
+    # 1. Explicit workflow_version: null -> 422
+    schedule = _schedule(workflow_version=2)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    with pytest.raises(HTTPException) as null_exc:
+        await service.update_schedule(
+            str(schedule.workflow_definition_id),
+            str(schedule.id),
+            ScheduleUpdateRequest(workflow_version=None),
+            str(caller),
+        )
+    assert null_exc.value.status_code == 422
+
+    # 2. Cron-only change does NOT rebind run_as_user_id
+    repository.update_schedule.return_value = schedule
+    await service.update_schedule(
+        str(schedule.workflow_definition_id),
+        str(schedule.id),
+        ScheduleUpdateRequest(timezone="Asia/Shanghai"),
+        str(caller),
+    )
+    assert "run_as_user_id" not in repository.update_schedule.await_args.args[2]
+
+    # 3. Rollback to older version (2 -> 1) rebinds run_as_user_id to caller
+    workflow = SimpleNamespace(id=schedule.workflow_definition_id, enabled=True, version=2)
+    monkeypatch.setattr(workflow_schedule_service.WorkflowDefinition, "get", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow.id, workflow, {}, 1)),
+    )
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", AsyncMock())
+    await service.update_schedule(
+        str(schedule.workflow_definition_id),
+        str(schedule.id),
+        ScheduleUpdateRequest(workflow_version=1),
+        str(caller),
+    )
+    update_payload = repository.update_schedule.await_args.args[2]
+    assert update_payload["workflow_version"] == 1
+    assert update_payload["run_as_user_id"] == caller
+
+    # 4. initial_input change on unpinned schedule without workflow_version -> 409
+    unpinned = _schedule(workflow_version=None)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(unpinned))
+    with pytest.raises(HTTPException) as conflict_exc:
+        await service.update_schedule(
+            str(unpinned.workflow_definition_id),
+            str(unpinned.id),
+            ScheduleUpdateRequest(initial_input={"x": 1}),
+            str(caller),
+        )
+    assert conflict_exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_toggle_schedule_enabling_rebinds_and_blocks_unpinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    service._lookup_usernames = AsyncMock(return_value={})
+    caller = PydanticObjectId()
+
+    # 1. Unpinned schedule -> 409 on enable
+    unpinned = _schedule(enabled=False, workflow_version=None)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(unpinned))
+    with pytest.raises(HTTPException) as exc_info:
+        await service.toggle_schedule(
+            str(unpinned.workflow_definition_id),
+            str(unpinned.id),
+            True,
+            str(caller),
+        )
+    assert exc_info.value.status_code == 409
+
+    # 2. Pinned schedule -> checks executor access and rebinds run_as_user_id on enable
+    pinned = _schedule(enabled=False, workflow_version=2)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(pinned))
+    workflow = SimpleNamespace(id=pinned.workflow_definition_id, enabled=True, version=3)
+    monkeypatch.setattr(workflow_schedule_service.WorkflowDefinition, "get", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow.id, workflow, {}, 2)),
+    )
+    access_check = AsyncMock()
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", access_check)
+    repository.update_schedule.return_value = pinned
+
+    await service.toggle_schedule(
+        str(pinned.workflow_definition_id),
+        str(pinned.id),
+        True,
+        str(caller),
+    )
+
+    access_check.assert_awaited_once()
+    update_payload = repository.update_schedule.await_args.args[2]
+    assert update_payload["enabled"] is True
+    assert update_payload["run_as_user_id"] == caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("side_effect", "expected_status"),
+    [
+        (
+            RunAccessDeniedError(
+                "You do not have VIEW permission on executor: 'secret-mcp'",
+                reason=RunAccessDenialReason.EXECUTOR,
+                key="secret-mcp",
+            ),
+            403,
+        ),
+        (RuntimeError("ACL outage"), 503),
+    ],
+)
+async def test_toggle_schedule_enable_access_failure_does_not_write(
+    monkeypatch: pytest.MonkeyPatch,
+    side_effect: Exception,
+    expected_status: int,
+) -> None:
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    schedule = _schedule(enabled=False, workflow_version=2)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    workflow = SimpleNamespace(id=schedule.workflow_definition_id, enabled=True, version=2)
+    monkeypatch.setattr(workflow_schedule_service.WorkflowDefinition, "get", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow.id, workflow, {}, 2)),
+    )
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", AsyncMock(side_effect=side_effect))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.toggle_schedule(
+            str(schedule.workflow_definition_id),
+            str(schedule.id),
+            True,
+            str(PydanticObjectId()),
+        )
+
+    assert exc_info.value.status_code == expected_status
+    repository.update_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_toggle_enable_on_already_enabled_unpinned_schedule_is_409(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    schedule = _schedule(enabled=True, workflow_version=None)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.toggle_schedule(
+            str(schedule.workflow_definition_id),
+            str(schedule.id),
+            True,
+            str(PydanticObjectId()),
+        )
+
+    assert exc_info.value.status_code == 409
+    repository.update_schedule.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_lookup_usernames_never_falls_back_to_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    named, display, email_only = PydanticObjectId(), PydanticObjectId(), PydanticObjectId()
+    users = [
+        SimpleNamespace(id=named, username="alice", name="Alice A", email="alice@example.com"),
+        SimpleNamespace(id=display, username=None, name="Bob B", email="bob@example.com"),
+        SimpleNamespace(id=email_only, username=None, name=None, email="carol@example.com"),
+    ]
+    monkeypatch.setattr(
+        workflow_schedule_service.User,
+        "find",
+        lambda *_args: SimpleNamespace(to_list=AsyncMock(return_value=users)),
+    )
+
+    result = await _service(AsyncMock())._lookup_usernames([named, display, email_only])
+
+    assert result == {named: "alice", display: "Bob B", email_only: None}

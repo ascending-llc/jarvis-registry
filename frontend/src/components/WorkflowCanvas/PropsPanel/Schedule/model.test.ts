@@ -1,0 +1,99 @@
+import { describe, expect, test } from 'vitest';
+import type { WorkflowSchedule, WorkflowScheduleInitialInput } from '@/services/workflow/type';
+import {
+  createDefaultScheduleDraft,
+  getScheduleDraftKey,
+  scheduleDraftToRequest,
+  scheduleDraftToUpdateRequest,
+  scheduleToDraft,
+  validateScheduleDraft,
+} from './model';
+
+const _makeSchedule = (overrides: Partial<WorkflowSchedule> = {}): WorkflowSchedule => ({
+  id: 'sched-1',
+  workflowDefinitionId: 'wf-1',
+  workflowVersion: 2,
+  runAsUserId: 'user-1',
+  runAsUsername: 'alice',
+  cronExpression: '0 9 * * *',
+  timezone: 'UTC',
+  initialInput: { env: 'prod' },
+  enabled: false,
+  nextRunAt: null,
+  lastRunAt: null,
+  lastRunId: null,
+  lastRunStatus: null,
+  createdBy: 'user-1',
+  createdAt: '2026-12-18T00:00:00Z',
+  updatedAt: '2026-12-18T00:00:00Z',
+  permissions: { VIEW: true, EDIT: true, DELETE: true, SHARE: true },
+  ...overrides,
+});
+
+describe('schedule model workflowVersion', () => {
+  test('round-trips workflowVersion from schedule to draft to request', () => {
+    const draft = scheduleToDraft(_makeSchedule({ workflowVersion: 3 }));
+    expect(draft.workflowVersion).toBe(3);
+    expect(validateScheduleDraft(draft)).toEqual({});
+    expect(scheduleDraftToRequest(draft)).toEqual({
+      workflowVersion: 3,
+      cronExpression: '0 9 * * *',
+      timezone: 'UTC',
+      initialInput: { env: 'prod' },
+    });
+  });
+
+  test('validates missing workflowVersion on legacy unpinned schedule', () => {
+    const draft = scheduleToDraft(_makeSchedule({ workflowVersion: null }));
+    expect(draft.workflowVersion).toBeNull();
+    expect(validateScheduleDraft(draft).workflowVersion).toBe('Select a workflow version');
+    expect(scheduleDraftToRequest(draft)).toBeNull();
+  });
+
+  test('defaults new draft to provided latest version and detects version changes in key', () => {
+    const v1 = createDefaultScheduleDraft(1);
+    const v2 = { ...v1, workflowVersion: 2 };
+    expect(v1.workflowVersion).toBe(1);
+    expect(getScheduleDraftKey(v1)).not.toBe(getScheduleDraftKey(v2));
+  });
+});
+
+describe('schedule update request', () => {
+  test('round-trips JSON-looking string input values without changing their type', () => {
+    const initialInput = { ticket: '123', flag: 'true', none: 'null', quoted: '"x"', blank: '  ', name: 'alice' };
+    const schedule = _makeSchedule({ initialInput });
+    expect(scheduleDraftToRequest(scheduleToDraft(schedule))?.initialInput).toEqual(initialInput);
+  });
+
+  test('sends nothing when the draft is untouched', () => {
+    const inputs: (WorkflowScheduleInitialInput | null)[] = [{ ticket: '123', nested: { a: [1, 'b'] } }, {}, null];
+    for (const initialInput of inputs) {
+      const schedule = _makeSchedule({ initialInput });
+      expect(scheduleDraftToUpdateRequest(scheduleToDraft(schedule), schedule)).toEqual({});
+    }
+  });
+
+  test('cron-only edit omits workflowVersion and initialInput', () => {
+    const schedule = _makeSchedule({ initialInput: { ticket: '123' } });
+    const draft = { ...scheduleToDraft(schedule), time: '10:30' };
+    expect(scheduleDraftToUpdateRequest(draft, schedule)).toEqual({ cronExpression: '30 10 * * *' });
+  });
+
+  test('sends version and input only when they change', () => {
+    const schedule = _makeSchedule();
+    const draft = {
+      ...scheduleToDraft(schedule),
+      workflowVersion: 1,
+      initialInputFields: [{ key: 'env', value: 'staging' }],
+    };
+    expect(scheduleDraftToUpdateRequest(draft, schedule)).toEqual({
+      workflowVersion: 1,
+      initialInput: { env: 'staging' },
+    });
+  });
+
+  test('returns null for an invalid draft', () => {
+    const schedule = _makeSchedule();
+    expect(scheduleDraftToUpdateRequest({ ...scheduleToDraft(schedule), workflowVersion: null }, schedule)).toBeNull();
+  });
+});

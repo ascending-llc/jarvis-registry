@@ -97,6 +97,8 @@ const API = {
   updateWorkflowSchedule: (id: string, scheduleId: string) => `${WORKFLOW_BASE_URL}/${id}/schedules/${scheduleId}`,
   toggleWorkflowSchedule: (id: string, scheduleId: string) =>
     `${WORKFLOW_BASE_URL}/${id}/schedules/${scheduleId}/toggle`,
+  getWorkflowVersions: (id: string) => `${WORKFLOW_BASE_URL}/${id}/versions`,
+  getWorkflowVersion: (id: string, version: number) => `${WORKFLOW_BASE_URL}/${id}/versions/${version}`,
 
   // skill
   getSkillsList: SKILL_BASE_URL,

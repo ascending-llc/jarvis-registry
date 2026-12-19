@@ -91,6 +91,7 @@ export interface Workflow {
   name: string;
   description?: string;
   enabled: boolean;
+  version: number;
   numNodes?: number;
   nodes?: WorkflowNode[];
   canvas?: { viewport: { x?: number; y?: number; zoom?: number } };
@@ -147,9 +148,22 @@ export type WorkflowScheduleJsonValue =
 
 export type WorkflowScheduleInitialInput = { [key: string]: WorkflowScheduleJsonValue };
 
+export interface WorkflowVersionItem {
+  version: number;
+  createdAt: string;
+  checksum: string;
+}
+
+export interface GetWorkflowVersionsResponse {
+  versions: WorkflowVersionItem[];
+}
+
 export interface WorkflowSchedule {
   id: string;
   workflowDefinitionId: string;
+  workflowVersion: number | null;
+  runAsUserId: string | null;
+  runAsUsername: string | null;
   cronExpression: string;
   timezone: string;
   initialInput: WorkflowScheduleInitialInput | null;
@@ -170,12 +184,14 @@ export interface GetWorkflowSchedulesResponse {
 }
 
 export interface CreateWorkflowScheduleRequest {
+  workflowVersion: number;
   cronExpression: string;
   timezone: string;
   initialInput?: WorkflowScheduleInitialInput | null;
 }
 
 export interface UpdateWorkflowScheduleRequest {
+  workflowVersion?: number;
   cronExpression?: string;
   timezone?: string;
   initialInput?: WorkflowScheduleInitialInput | null;

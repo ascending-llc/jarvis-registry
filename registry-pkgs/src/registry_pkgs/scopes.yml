@@ -412,6 +412,9 @@ workflows-read:
   - action: list_workflow_versions
     method: GET
     endpoint: /workflows/{workflow_id}/versions
+  - action: get_workflow_version
+    method: GET
+    endpoint: /workflows/{workflow_id}/versions/{version}
   - action: list_node_runs
     method: GET
     endpoint: /workflows/{workflow_id}/runs/{run_id}/nodes

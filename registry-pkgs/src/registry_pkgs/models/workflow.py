@@ -671,6 +671,8 @@ class WorkflowSchedule(Document):
     """Recurring CRON trigger for a WorkflowDefinition."""
 
     workflow_definition_id: PydanticObjectId
+    workflow_version: int | None = None
+    run_as_user_id: PydanticObjectId | None = None
     cron_expression: str
     timezone: str = "UTC"
     initial_input: dict[str, Any] | None = None

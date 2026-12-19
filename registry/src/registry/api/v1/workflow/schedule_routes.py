@@ -74,7 +74,11 @@ async def create_schedule(
 ) -> ScheduleResponse:
     try:
         access = await service.create_schedule(workflow_id, data, _require_user_id(user_context))
-        return convert_to_schedule_response(access.schedule, access.permissions)
+        return convert_to_schedule_response(
+            access.schedule,
+            access.permissions,
+            run_as_username=access.run_as_username,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -97,7 +101,14 @@ async def list_schedules(
     try:
         schedules = await service.list_schedules(workflow_id, _require_user_id(user_context))
         return ScheduleListResponse(
-            items=[convert_to_schedule_response(access.schedule, access.permissions) for access in schedules],
+            items=[
+                convert_to_schedule_response(
+                    access.schedule,
+                    access.permissions,
+                    run_as_username=access.run_as_username,
+                )
+                for access in schedules
+            ],
             total=len(schedules),
         )
     except HTTPException:
@@ -125,7 +136,11 @@ async def get_schedule(
 ) -> ScheduleResponse:
     try:
         access = await service.get_schedule(workflow_id, schedule_id, _require_user_id(user_context))
-        return convert_to_schedule_response(access.schedule, access.permissions)
+        return convert_to_schedule_response(
+            access.schedule,
+            access.permissions,
+            run_as_username=access.run_as_username,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -154,7 +169,11 @@ async def update_schedule(
             data,
             _require_user_id(user_context),
         )
-        return convert_to_schedule_response(access.schedule, access.permissions)
+        return convert_to_schedule_response(
+            access.schedule,
+            access.permissions,
+            run_as_username=access.run_as_username,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -206,7 +225,11 @@ async def toggle_schedule(
             data.enabled,
             _require_user_id(user_context),
         )
-        return convert_to_schedule_response(access.schedule, access.permissions)
+        return convert_to_schedule_response(
+            access.schedule,
+            access.permissions,
+            run_as_username=access.run_as_username,
+        )
     except HTTPException:
         raise
     except Exception as exc:
