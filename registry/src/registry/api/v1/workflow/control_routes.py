@@ -69,26 +69,17 @@ async def _require_run_actor(
     if caller_user_id and run.triggering_user_id and run.triggering_user_id == caller_user_id:
         return
     if allow_workflow_editor:
-        try:
-            workflow_oid = PydanticObjectId(workflow_id)
-        except Exception as exc:
-            raise HTTPException(status_code=404, detail=f"Workflow {workflow_id!r} not found") from exc
+        # workflow_id and user_id were already parsed by _require_workflow_view. The guard
+        # stays because PydanticObjectId(None) mints a random id instead of raising.
         if not caller_user_id:
             raise HTTPException(
                 status_code=403,
                 detail="You do not have EDIT permissions for this resource.",
             )
-        try:
-            caller_oid = PydanticObjectId(caller_user_id)
-        except Exception as exc:
-            raise HTTPException(
-                status_code=403,
-                detail="You do not have EDIT permissions for this resource.",
-            ) from exc
         await acl_service.check_user_permission(
-            user_id=caller_oid,
+            user_id=PydanticObjectId(caller_user_id),
             resource_type=RegistryResourceType.WORKFLOW,
-            resource_id=workflow_oid,
+            resource_id=PydanticObjectId(workflow_id),
             required_permission="EDIT",
         )
         return
