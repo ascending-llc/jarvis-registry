@@ -239,6 +239,21 @@ async def test_skip_occurrence_is_fenced_and_advances_next_run_at(monkeypatch: p
     assert "enabled" not in update["$set"]
     assert "disabled_reason" not in update["$set"]
 
+    fenced = await repository.skip_occurrence(
+        schedule_id,
+        "lease-1",
+        next_run_at,
+        extra_filter={"cron_expression": "0 9 * * *", "timezone": "UTC"},
+    )
+    assert fenced is True
+    assert collection.update_one.await_args.args[0] == {
+        "_id": schedule_id,
+        "lease_token": "lease-1",
+        "enabled": True,
+        "cron_expression": "0 9 * * *",
+        "timezone": "UTC",
+    }
+
 
 @pytest.mark.asyncio
 async def test_skip_occurrence_returns_false_when_lease_or_enabled_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:

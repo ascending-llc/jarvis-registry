@@ -296,7 +296,19 @@ async def _prepare_scheduled_run(
         return None
     except RuntimeError as exc:
         next_run_at = calculate_next_run_at(claimed.cron_expression, claimed.timezone)
-        await repository.skip_occurrence(claimed.id, claimed.lease_token, next_run_at)
+        skipped = await repository.skip_occurrence(
+            claimed.id,
+            claimed.lease_token,
+            next_run_at,
+            extra_filter={
+                "cron_expression": claimed.cron_expression,
+                "timezone": claimed.timezone,
+            },
+        )
+        if not skipped:
+            # A concurrent cron/timezone edit recalculated next_run_at while keeping lease_token;
+            # release the claim without touching the new deadline (no-op if lease was cleared).
+            await repository.release_claim(claimed.id, claimed.lease_token)
         logger.warning(
             "Schedule %s skipped occurrence due to transient access-check outage: %s",
             claimed.id,
