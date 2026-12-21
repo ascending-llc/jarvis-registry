@@ -1,11 +1,12 @@
 """Tests for user-vended managed-agent token generation."""
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from registry.api.v1 import token_routes
 from registry.api.v1.token_routes import generate_user_token
 from registry.constants import (
     GENERATED_TOKEN_EMPTY_REQUEST_DETAIL,
@@ -33,6 +34,14 @@ USER_CONTEXT = {
 }
 READ_ONLY_USER_CONTEXT = {**USER_CONTEXT, "groups": ["jarvis-registry-read-only"]}
 UNMAPPED_USER_CONTEXT = {**USER_CONTEXT, "groups": ["unmapped-group"]}
+
+
+@pytest.fixture(autouse=True)
+def _stub_existing_user(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    collection = MagicMock()
+    collection.find_one = AsyncMock(return_value={"_id": USER_CONTEXT["user_id"]})
+    monkeypatch.setattr(token_routes.User, "get_pymongo_collection", MagicMock(return_value=collection))
+    return collection
 
 
 def _scope_claim(result: TokenGenerateResponse) -> str:
@@ -92,6 +101,35 @@ async def test_generate_user_token_requires_user_id(user_id: str | None) -> None
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "User ID is required in user context"
+    mint_token.assert_not_called()
+
+
+async def test_generate_user_token_rejects_deleted_user(_stub_existing_user: MagicMock) -> None:
+    _stub_existing_user.find_one = AsyncMock(return_value=None)
+    with (
+        patch("registry.api.v1.token_routes.mint_managed_agent_token_with_scope") as mint_token,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await generate_user_token(TokenGenerateRequest(expiresInHours=24), USER_CONTEXT)
+
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == "User account no longer exists"
+    mint_token.assert_not_called()
+
+
+async def test_generate_user_token_rejects_malformed_user_id(_stub_existing_user: MagicMock) -> None:
+    with (
+        patch("registry.api.v1.token_routes.mint_managed_agent_token_with_scope") as mint_token,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await generate_user_token(
+            TokenGenerateRequest(expiresInHours=8),
+            {**USER_CONTEXT, "user_id": "not-an-object-id"},
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Invalid user ID in user context"
+    _stub_existing_user.find_one.assert_not_awaited()
     mint_token.assert_not_called()
 
 

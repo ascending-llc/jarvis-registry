@@ -1,5 +1,6 @@
 """Unit tests for UserOffboardingService."""
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,7 +14,9 @@ from registry.services.user_offboarding_service import (
     SoleOwnedResourceRef,
     SoleOwnerConflictError,
     UserOffboardingService,
+    _advance_updated_at,
 )
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.models import PrincipalType, ScheduleDisabledReason
 from registry_pkgs.models.enums import RoleBits, WorkflowDirective, WorkflowRunStateMachine
 from registry_pkgs.models.extended_access_role import RegistryResourceType
@@ -34,14 +37,29 @@ def _acl_entry(
     resource_type: RegistryResourceType,
     resource_id: PydanticObjectId,
     perm_bits: int = RoleBits.OWNER,
+    entry_id: PydanticObjectId | None = None,
+    updated_at: datetime | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        id=entry_id or PydanticObjectId(),
         principalType=principal_type,
         principalId=principal_id,
         resourceType=resource_type,
         resourceId=resource_id,
         permBits=perm_bits,
+        updatedAt=updated_at,
     )
+
+
+class _AsyncCtx:
+    def __init__(self, value=None) -> None:
+        self.value = value
+
+    async def __aenter__(self):
+        return self.value
+
+    async def __aexit__(self, *_args):
+        return False
 
 
 def _find_cursor(items: list) -> MagicMock:
@@ -59,27 +77,40 @@ def _wire_collections(
     tokens_deleted: int = 0,
     keys_deleted: int = 0,
     acls_deleted: int = 0,
+    witness_matched: int = 1,
     users_deleted: int = 1,
     transfer_user_exists: bool = True,
     call_log: list[str] | None = None,
 ) -> dict[str, MagicMock]:
     log = call_log if call_log is not None else []
 
-    acl_results_iter = iter(acl_find_results if acl_find_results is not None else [[]])
+    # Default to empty lists for both Step 1 and Step 4 ownership checks.
+    acl_results_iter = iter(acl_find_results if acl_find_results is not None else [[], []])
 
-    def _acl_find(query: dict):
+    def _acl_find(query: dict, *, session=None):
         log.append("acl_find")
         return _find_cursor(next(acl_results_iter))
 
     acl_collection = MagicMock()
 
-    async def _acl_delete_many(query: dict):
+    async def _acl_update_one(query: dict, update: dict, *, session=None):
+        log.append("acl_witness_update")
+        return SimpleNamespace(matched_count=witness_matched, modified_count=witness_matched)
+
+    async def _acl_delete_many(query: dict, *, session=None):
         log.append("acl_delete_many")
         return SimpleNamespace(deleted_count=acls_deleted)
 
+    acl_collection.update_one = AsyncMock(side_effect=_acl_update_one)
     acl_collection.delete_many = AsyncMock(side_effect=_acl_delete_many)
     monkeypatch.setattr(module.RegistryAclEntry, "find", MagicMock(side_effect=_acl_find))
     monkeypatch.setattr(module.RegistryAclEntry, "get_pymongo_collection", MagicMock(return_value=acl_collection))
+
+    mongo_session = MagicMock()
+    mongo_session.start_transaction = AsyncMock(return_value=_AsyncCtx())
+    mongo_client = MagicMock()
+    mongo_client.start_session.return_value = _AsyncCtx(mongo_session)
+    monkeypatch.setattr(module.MongoDB, "get_client", classmethod(lambda cls: mongo_client))
 
     def _run_find(query: dict):
         log.append("run_find")
@@ -129,6 +160,7 @@ def _wire_collections(
     return {
         "acl_find": module.RegistryAclEntry.find,
         "acl_collection": acl_collection,
+        "mongo_session": mongo_session,
         "run_find": run_find_mock,
         "schedule_collection": schedule_collection,
         "token_collection": token_collection,
@@ -300,7 +332,8 @@ async def test_full_cascade_order_exact_filters_and_transfer(monkeypatch: pytest
     ]
     mocks = _wire_collections(
         monkeypatch,
-        acl_find_results=[owned, owned],
+        # Step 1 (2 queries) + Step 4 transactional revalidation (2 queries)
+        acl_find_results=[owned, owned, owned, owned],
         runs=[SimpleNamespace(id=run_id, workflow_definition_id=wf_id)],
         schedules_modified=2,
         tokens_deleted=3,
@@ -324,7 +357,8 @@ async def test_full_cascade_order_exact_filters_and_transfer(monkeypatch: pytest
         user_deleted=True,
     )
 
-    # Exact cascade order: sole-owner check -> stop execution -> revoke credentials -> transfer & delete ACL -> delete user last.
+    # Exact cascade order: sole-owner check -> stop execution -> revoke credentials ->
+    # transactional revalidate + transfer + delete ACL -> delete user last.
     assert call_log == [
         "acl_find",
         "acl_find",
@@ -334,6 +368,8 @@ async def test_full_cascade_order_exact_filters_and_transfer(monkeypatch: pytest
         "token_delete_many",
         "key_delete_many",
         "purge_user",
+        "acl_find",
+        "acl_find",
         "grant_permission",
         "acl_delete_many",
         "user_delete_one",
@@ -365,9 +401,11 @@ async def test_full_cascade_order_exact_filters_and_transfer(monkeypatch: pytest
         resource_type=RegistryResourceType.MCP_SERVER.value,
         resource_id=res_mcp,
         perm_bits=RoleBits.OWNER,
+        session=mocks["mongo_session"],
     )
     mocks["acl_collection"].delete_many.assert_awaited_once_with(
-        {"principalType": PrincipalType.USER.value, "principalId": TARGET_ID}
+        {"principalType": PrincipalType.USER.value, "principalId": TARGET_ID},
+        session=mocks["mongo_session"],
     )
     mocks["user_collection"].delete_one.assert_awaited_once_with({"_id": TARGET_ID})
 
@@ -454,3 +492,124 @@ async def test_retry_after_partial_failure_completes_remaining_steps(monkeypatch
     )
     mocks_2["acl_collection"].delete_many.assert_awaited_once()
     mocks_2["user_collection"].delete_one.assert_awaited_once()
+
+
+async def test_step4_revalidates_ownership_in_transaction_and_aborts_if_coowner_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the co-owner is removed between Step 1 and Step 4, Step 4 aborts with 409 instead of orphaning the resource."""
+    res_wf = PydanticObjectId("000000000000000000000041")
+    target_entry = _acl_entry(
+        principal_type=PrincipalType.USER,
+        principal_id=TARGET_ID,
+        resource_type=RegistryResourceType.WORKFLOW,
+        resource_id=res_wf,
+    )
+    other_entry = _acl_entry(
+        principal_type=PrincipalType.USER,
+        principal_id=OTHER_USER_ID,
+        resource_type=RegistryResourceType.WORKFLOW,
+        resource_id=res_wf,
+    )
+    # Step 1 sees co-owner; by Step 4's transaction, only target remains as owner.
+    mocks = _wire_collections(
+        monkeypatch,
+        acl_find_results=[
+            [target_entry],
+            [target_entry, other_entry],
+            [target_entry],
+            [target_entry],
+        ],
+    )
+    service, _ = _make_service()
+
+    with pytest.raises(SoleOwnerConflictError) as exc_info:
+        await service.offboard_user(TARGET_ID, actor_user_id=ACTOR_ID)
+
+    assert exc_info.value.resources == [SoleOwnedResourceRef(RegistryResourceType.WORKFLOW, res_wf)]
+    mocks["acl_collection"].delete_many.assert_not_awaited()
+    mocks["user_collection"].delete_one.assert_not_awaited()
+
+
+async def test_step4_fences_coowner_witness_entry_before_deleting_acls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For co-owned resources, Step 4 touches a surviving OWNER entry inside the transaction before deleting target ACLs."""
+    call_log: list[str] = []
+    res_wf = PydanticObjectId("000000000000000000000042")
+    target_entry = _acl_entry(
+        principal_type=PrincipalType.USER,
+        principal_id=TARGET_ID,
+        resource_type=RegistryResourceType.WORKFLOW,
+        resource_id=res_wf,
+    )
+    witness_entry = _acl_entry(
+        entry_id=PydanticObjectId("000000000000000000000051"),
+        principal_type=PrincipalType.USER,
+        principal_id=OTHER_USER_ID,
+        resource_type=RegistryResourceType.WORKFLOW,
+        resource_id=res_wf,
+        updated_at=datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC),
+    )
+    mocks = _wire_collections(
+        monkeypatch,
+        acl_find_results=[
+            [target_entry],
+            [target_entry, witness_entry],
+            [target_entry],
+            [target_entry, witness_entry],
+        ],
+        acls_deleted=1,
+        call_log=call_log,
+    )
+    service, _ = _make_service(call_log=call_log)
+
+    result = await service.offboard_user(TARGET_ID, actor_user_id=ACTOR_ID)
+
+    assert result.acl_entries_deleted == 1
+    assert call_log.index("acl_witness_update") < call_log.index("acl_delete_many")
+    mocks["acl_collection"].update_one.assert_awaited_once()
+    witness_filter, witness_update = mocks["acl_collection"].update_one.await_args.args
+    assert witness_filter == {"_id": witness_entry.id, "permBits": RoleBits.OWNER}
+    assert witness_update["$set"]["updatedAt"] > witness_entry.updatedAt
+    assert mocks["acl_collection"].update_one.await_args.kwargs["session"] is mocks["mongo_session"]
+
+
+async def test_step4_raises_concurrent_modification_when_witness_vanishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    res_wf = PydanticObjectId("000000000000000000000043")
+    target_entry = _acl_entry(
+        principal_type=PrincipalType.USER,
+        principal_id=TARGET_ID,
+        resource_type=RegistryResourceType.WORKFLOW,
+        resource_id=res_wf,
+    )
+    witness_entry = _acl_entry(
+        entry_id=PydanticObjectId("000000000000000000000052"),
+        principal_type=PrincipalType.USER,
+        principal_id=OTHER_USER_ID,
+        resource_type=RegistryResourceType.WORKFLOW,
+        resource_id=res_wf,
+    )
+    mocks = _wire_collections(
+        monkeypatch,
+        acl_find_results=[
+            [target_entry],
+            [target_entry, witness_entry],
+            [target_entry],
+            [target_entry, witness_entry],
+        ],
+        witness_matched=0,
+    )
+    service, _ = _make_service()
+
+    with pytest.raises(ConcurrentModificationException):
+        await service.offboard_user(TARGET_ID, actor_user_id=ACTOR_ID)
+
+    mocks["acl_collection"].delete_many.assert_not_awaited()
+    mocks["user_collection"].delete_one.assert_not_awaited()
+
+
+async def test_advance_updated_at_strictly_advances_bson_millisecond() -> None:
+    base = datetime(2026, 12, 21, 10, 0, 0, 123000, tzinfo=UTC)
+    same_ms = datetime(2026, 12, 21, 10, 0, 0, 123456, tzinfo=UTC)
+    assert _advance_updated_at(base, same_ms) == base + timedelta(milliseconds=1)
+    assert _advance_updated_at(base.replace(tzinfo=None), same_ms) == base + timedelta(milliseconds=1)
+    assert _advance_updated_at(None, same_ms) == same_ms

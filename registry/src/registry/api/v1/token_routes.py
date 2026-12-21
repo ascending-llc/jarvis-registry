@@ -2,10 +2,12 @@ import logging
 import time
 import uuid
 
+from beanie import PydanticObjectId
 from fastapi import APIRouter, HTTPException
 from pydantic import ValidationError
 
 from registry_pkgs.core.jwt_tokens import mint_managed_agent_token_with_scope
+from registry_pkgs.models import User
 
 from ...auth.dependencies import CurrentUser
 from ...core.config import settings
@@ -58,6 +60,18 @@ async def generate_user_token(
             raise HTTPException(status_code=400, detail="Username is required in user context")
         if not user_id:
             raise HTTPException(status_code=400, detail="User ID is required in user context")
+
+        try:
+            user_oid = PydanticObjectId(user_id)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid user ID in user context") from exc
+
+        existing_user = await User.get_pymongo_collection().find_one(
+            {"_id": user_oid},
+            projection={"_id": 1},
+        )
+        if existing_user is None:
+            raise HTTPException(status_code=401, detail="User account no longer exists")
 
         available_scopes = get_user_token_scopes(user_groups)
         requested_scopes = (

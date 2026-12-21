@@ -2,11 +2,14 @@
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from beanie import PydanticObjectId
 from fastapi import HTTPException
+from pymongo.asynchronous.client_session import AsyncClientSession
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
+from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.models import (
     Key,
     PrincipalType,
@@ -29,6 +32,14 @@ logger = logging.getLogger(__name__)
 _REGISTRY_RESOURCE_TYPES: list[str] = [rt.value for rt in RegistryResourceType]
 _ACTIVE_RUN_STATUS_VALUES: list[str] = [status.value for status in WorkflowRunStateMachine.ACTIVE_STATUSES]
 _IGNORED_CANCEL_STATUS_CODES = frozenset({400, 404, 409})
+
+
+def _advance_updated_at(previous: datetime | None, now: datetime) -> datetime:
+    """Return a UTC timestamp strictly ahead of ``previous`` at BSON millisecond precision."""
+    if previous is None:
+        return now
+    prev_utc = previous if previous.tzinfo is not None else previous.replace(tzinfo=UTC)
+    return max(now, prev_utc + timedelta(milliseconds=1))
 
 
 @dataclass(frozen=True)
@@ -99,8 +110,8 @@ class UserOffboardingService:
             if await User.get(transfer_to) is None:
                 raise ValueError("transfer_to user not found")
 
-        # Step 1: Sole-owner check, before any write.
-        sole_owned = await self._find_sole_owned_resources(user_id)
+        # Step 1: Fast pre-write sole-owner check so a normal 409 performs zero writes.
+        sole_owned, _ = await self._find_ownership_state(user_id)
         if sole_owned and transfer_to is None:
             raise SoleOwnerConflictError(sole_owned)
 
@@ -128,28 +139,12 @@ class UserOffboardingService:
             consent_clients_revoked,
         )
 
-        # Step 4: Transfer sole ownerships, then delete all USER ACL entries (Registry + Chat).
-        ownerships_transferred = 0
-        if sole_owned:
-            if transfer_to is None:
-                raise SoleOwnerConflictError(sole_owned)
-            for ref in sole_owned:
-                await self._acl_service.grant_permission(
-                    principal_type=PrincipalType.USER.value,
-                    principal_id=transfer_to,
-                    resource_type=ref.resource_type.value,
-                    resource_id=ref.resource_id,
-                    perm_bits=RoleBits.OWNER,
-                )
-                ownerships_transferred += 1
-
-        acl_result = await RegistryAclEntry.get_pymongo_collection().delete_many(
-            {
-                "principalType": PrincipalType.USER.value,
-                "principalId": user_id,
-            }
+        # Step 4: Revalidate ownership, transfer sole ownerships, fence co-owners, and delete
+        # all USER ACL entries (Registry + Chat) atomically in one MongoDB transaction.
+        ownerships_transferred, acl_entries_deleted = await self._transfer_and_delete_acls(
+            user_id,
+            transfer_to=transfer_to,
         )
-        acl_entries_deleted = acl_result.deleted_count
         logger.info(
             "Offboarding user_id=%s step=acl ownerships_transferred=%d acl_entries_deleted=%d",
             user_id,
@@ -177,18 +172,85 @@ class UserOffboardingService:
             user_deleted=user_deleted,
         )
 
-    async def _find_sole_owned_resources(self, user_id: PydanticObjectId) -> list[SoleOwnedResourceRef]:
-        """Return Registry resources where ``user_id`` is the sole non-PUBLIC OWNER."""
+    async def _transfer_and_delete_acls(
+        self,
+        user_id: PydanticObjectId,
+        *,
+        transfer_to: PydanticObjectId | None,
+    ) -> tuple[int, int]:
+        """Atomically revalidate ownership, transfer sole-owned resources, fence co-owners, and delete ACLs.
+
+        Touching one surviving non-PUBLIC OWNER ACL entry per co-owned resource inside the
+        transaction materializes a document-level write conflict under MongoDB snapshot
+        isolation, preventing two concurrent offboardings (or an offboarding racing with
+        ``PUT /permissions``) from removing the last two owners simultaneously.
+        """
+        acl_collection = RegistryAclEntry.get_pymongo_collection()
+        async with MongoDB.get_client().start_session() as mongo_session:
+            async with await mongo_session.start_transaction():
+                sole_owned, witness_entries = await self._find_ownership_state(user_id, session=mongo_session)
+                if sole_owned and transfer_to is None:
+                    raise SoleOwnerConflictError(sole_owned)
+
+                ownerships_transferred = 0
+                if sole_owned:
+                    if transfer_to is None:
+                        raise SoleOwnerConflictError(sole_owned)
+                    for ref in sole_owned:
+                        await self._acl_service.grant_permission(
+                            principal_type=PrincipalType.USER.value,
+                            principal_id=transfer_to,
+                            resource_type=ref.resource_type.value,
+                            resource_id=ref.resource_id,
+                            perm_bits=RoleBits.OWNER,
+                            session=mongo_session,
+                        )
+                        ownerships_transferred += 1
+
+                now = datetime.now(UTC)
+                for witness in witness_entries:
+                    next_ts = _advance_updated_at(getattr(witness, "updatedAt", None), now)
+                    witness_result = await acl_collection.update_one(
+                        {"_id": witness.id, "permBits": RoleBits.OWNER},
+                        {"$set": {"updatedAt": next_ts}},
+                        session=mongo_session,
+                    )
+                    if witness_result.matched_count == 0:
+                        raise ConcurrentModificationException(
+                            "Resource ownership changed concurrently; reload and retry"
+                        )
+
+                acl_result = await acl_collection.delete_many(
+                    {
+                        "principalType": PrincipalType.USER.value,
+                        "principalId": user_id,
+                    },
+                    session=mongo_session,
+                )
+                return ownerships_transferred, acl_result.deleted_count
+
+    async def _find_ownership_state(
+        self,
+        user_id: PydanticObjectId,
+        *,
+        session: AsyncClientSession | None = None,
+    ) -> tuple[list[SoleOwnedResourceRef], list[RegistryAclEntry]]:
+        """Return ``(sole_owned_resources, co_owner_witness_entries)`` for Registry resources.
+
+        ``co_owner_witness_entries`` holds one surviving non-PUBLIC OWNER entry per co-owned
+        resource, sorted deterministically by ``_id`` for deadlock-free write-conflict fencing.
+        """
         owner_entries = await RegistryAclEntry.find(
             {
                 "principalType": PrincipalType.USER.value,
                 "principalId": user_id,
                 "resourceType": {"$in": _REGISTRY_RESOURCE_TYPES},
                 "permBits": RoleBits.OWNER,
-            }
+            },
+            session=session,
         ).to_list()
         if not owner_entries:
-            return []
+            return [], []
 
         owned_pairs = {(entry.resourceType, entry.resourceId) for entry in owner_entries}
         other_owner_entries = await RegistryAclEntry.find(
@@ -196,18 +258,31 @@ class UserOffboardingService:
                 "$or": [{"resourceType": rt.value, "resourceId": rid} for rt, rid in owned_pairs],
                 "permBits": RoleBits.OWNER,
                 "principalType": {"$ne": PrincipalType.PUBLIC.value},
-            }
+            },
+            session=session,
         ).to_list()
 
-        co_owned = {
-            (entry.resourceType, entry.resourceId)
-            for entry in other_owner_entries
-            if not (entry.principalType == PrincipalType.USER and entry.principalId == user_id)
-        }
-        return sorted(
-            (SoleOwnedResourceRef(resource_type=rt, resource_id=rid) for rt, rid in owned_pairs - co_owned),
+        witness_by_resource: dict[tuple[RegistryResourceType, PydanticObjectId], RegistryAclEntry] = {}
+        for entry in other_owner_entries:
+            if entry.principalType == PrincipalType.USER and entry.principalId == user_id:
+                continue
+            pair = (entry.resourceType, entry.resourceId)
+            existing = witness_by_resource.get(pair)
+            if existing is None or str(entry.id) < str(existing.id):
+                witness_by_resource[pair] = entry
+
+        sole_owned = sorted(
+            (
+                SoleOwnedResourceRef(resource_type=rt, resource_id=rid)
+                for rt, rid in owned_pairs - witness_by_resource.keys()
+            ),
             key=lambda ref: (ref.resource_type.value, str(ref.resource_id)),
         )
+        witness_entries = sorted(
+            {entry.id: entry for entry in witness_by_resource.values()}.values(),
+            key=lambda entry: str(entry.id),
+        )
+        return sole_owned, witness_entries
 
     async def _cancel_active_runs(self, user_id: PydanticObjectId) -> int:
         """Arm CANCEL on every active run triggered by ``user_id`` that is not already cancelling."""

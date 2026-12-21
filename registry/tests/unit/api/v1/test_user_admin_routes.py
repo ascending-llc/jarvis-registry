@@ -18,6 +18,7 @@ from registry.services.user_offboarding_service import (
     SoleOwnedResourceRef,
     SoleOwnerConflictError,
 )
+from registry_pkgs.core.exceptions import ConcurrentModificationException
 from registry_pkgs.core.scopes import map_groups_to_scopes
 from registry_pkgs.models.extended_access_role import RegistryResourceType
 
@@ -205,6 +206,26 @@ def test_http_exception_from_service_is_reraised_unchanged() -> None:
 
     assert response.status_code == 503
     assert response.json() == {"detail": "shutting down"}
+
+
+def test_concurrent_modification_and_transient_transaction_error_return_409() -> None:
+    from pymongo.errors import OperationFailure
+
+    service = MagicMock()
+    service.offboard_user = AsyncMock(side_effect=ConcurrentModificationException("ownership changed"))
+    client = _make_client(service=service)
+
+    resp1 = client.delete(f"/api/v1/users/{TARGET_ID}")
+    assert resp1.status_code == 409
+    assert resp1.json()["detail"]["error"] == "concurrent_modification"
+
+    transient = OperationFailure("WriteConflict", code=112)
+    transient._add_error_label("TransientTransactionError")
+    service.offboard_user = AsyncMock(side_effect=transient)
+
+    resp2 = client.delete(f"/api/v1/users/{TARGET_ID}")
+    assert resp2.status_code == 409
+    assert resp2.json()["detail"]["error"] == "concurrent_modification"
 
 
 def test_power_user_gets_403_from_scope_middleware_and_admin_succeeds() -> None:

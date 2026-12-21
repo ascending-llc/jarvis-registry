@@ -5,8 +5,15 @@ import logging
 from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from registry_pkgs.core.exceptions import ConcurrentModificationException
+
 from ...auth.dependencies import CurrentUser
 from ...deps import get_user_offboarding_service
+from ...schemas.errors import (
+    CONCURRENT_MODIFICATION_MESSAGE,
+    concurrent_modification_error,
+    is_transient_transaction_error,
+)
 from ...schemas.user_admin_schemas import (
     OffboardUserResponse,
     SoleOwnedResource,
@@ -73,11 +80,17 @@ async def offboard_user(
             ],
         )
         raise HTTPException(status_code=409, detail=detail.model_dump()) from exc
+    except ConcurrentModificationException as exc:
+        raise concurrent_modification_error(exc) from exc
     except HTTPException:
         raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        if is_transient_transaction_error(exc):
+            raise concurrent_modification_error(
+                ConcurrentModificationException(CONCURRENT_MODIFICATION_MESSAGE)
+            ) from exc
         logger.exception("Failed to offboard user_id=%s", user_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
 
