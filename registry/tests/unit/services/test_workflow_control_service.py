@@ -531,10 +531,11 @@ async def test_refresh_triggering_auth_context_deleted_user_returns_none(monkeyp
 
 @pytest.mark.asyncio
 async def test_refresh_triggering_auth_context_preserves_current_explicit_scopes(monkeypatch: pytest.MonkeyPatch):
-    """A same-user approval uses the request's current effective authorization context."""
-    run = SimpleNamespace(triggering_user_id="user-1")
+    """A same-user approval uses the request's current effective authorization context when the user exists."""
+    uid = "666666666666666666666666"
+    run = SimpleNamespace(triggering_user_id=uid)
     current = {
-        "user_id": "user-1",
+        "user_id": uid,
         "client_id": "client-1",
         "username": "alice",
         "groups": ["workflow-users"],
@@ -543,6 +544,7 @@ async def test_refresh_triggering_auth_context_preserves_current_explicit_scopes
         "provider": "keycloak",
         "auth_source": "request",
     }
+    monkeypatch.setattr(wcs.User, "get", AsyncMock(return_value=SimpleNamespace(id=PydanticObjectId(uid))))
     monkeypatch.setattr(wcs, "effective_scopes_from_context", MagicMock(return_value=["effective-scope"]))
 
     ctx = await wcs._refresh_triggering_auth_context(run, current)
@@ -550,6 +552,17 @@ async def test_refresh_triggering_auth_context_preserves_current_explicit_scopes
     assert ctx is not current
     assert ctx["scopes"] == ["effective-scope"]
     assert ctx["client_id"] == "client-1"
+
+
+@pytest.mark.asyncio
+async def test_refresh_triggering_auth_context_same_user_deleted_returns_none(monkeypatch: pytest.MonkeyPatch):
+    """Even when current_auth_context matches triggering_user_id, a deleted User returns None."""
+    uid = "666666666666666666666666"
+    run = SimpleNamespace(triggering_user_id=uid)
+    current = {"user_id": uid, "client_id": "client-1", "scopes": ["workflows-control"]}
+    monkeypatch.setattr(wcs.User, "get", AsyncMock(return_value=None))
+
+    assert await wcs._refresh_triggering_auth_context(run, current) is None
 
 
 @pytest.mark.asyncio
@@ -616,6 +629,83 @@ async def test_resolve_standard_requirement_dispatches_continue(monkeypatch: pyt
     assert result is refreshed_run
     atomic_write.assert_awaited_once_with(run, "review-1", {"confirmed": True})
     service._trigger_resume.assert_awaited_once_with(run, auth_context)
+
+
+@pytest.mark.asyncio
+async def test_resolve_requirement_rejects_cancelled_run(monkeypatch: pytest.MonkeyPatch):
+    run = SimpleNamespace(
+        id=PydanticObjectId(),
+        status=WorkflowRunStatus.AWAITING_APPROVAL,
+        pending_directive=WorkflowDirective.CANCEL,
+        triggering_user_id="666666666666666666666666",
+        pending_requirements=[{"step_id": "review-1", "confirmed": None}],
+    )
+    service = WorkflowControlService(directive_queue=DirectiveQueue())
+    service._load_run = AsyncMock(return_value=run)
+    service._trigger_resume = AsyncMock()
+    atomic_write = AsyncMock()
+    monkeypatch.setattr(wcs, "_atomic_write_decision", atomic_write)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.resolve_requirement(
+            "workflow-1",
+            str(run.id),
+            step_id="review-1",
+            resolution=RequirementResolution.CONFIRM,
+        )
+
+    assert exc_info.value.status_code == 409
+    atomic_write.assert_not_awaited()
+    service._trigger_resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resolve_requirement_rejects_deleted_triggering_user(monkeypatch: pytest.MonkeyPatch):
+    run = SimpleNamespace(
+        id=PydanticObjectId(),
+        status=WorkflowRunStatus.AWAITING_APPROVAL,
+        pending_directive=None,
+        triggering_user_id="666666666666666666666666",
+        pending_requirements=[{"step_id": "review-1", "confirmed": None}],
+    )
+    service = WorkflowControlService(directive_queue=DirectiveQueue())
+    service._load_run = AsyncMock(return_value=run)
+    service._trigger_resume = AsyncMock()
+    atomic_write = AsyncMock()
+    monkeypatch.setattr(wcs, "_atomic_write_decision", atomic_write)
+    monkeypatch.setattr(wcs.User, "get", AsyncMock(return_value=None))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await service.resolve_requirement(
+            "workflow-1",
+            str(run.id),
+            step_id="review-1",
+            resolution=RequirementResolution.CONFIRM,
+        )
+
+    assert exc_info.value.status_code == 403
+    atomic_write.assert_not_awaited()
+    service._trigger_resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_atomic_write_decision_excludes_cancelled_runs(monkeypatch: pytest.MonkeyPatch):
+    run = SimpleNamespace(id=PydanticObjectId())
+    collection = MagicMock()
+    collection.update_one = AsyncMock(return_value=SimpleNamespace(modified_count=1))
+    db = MagicMock()
+    db.get_collection.return_value = collection
+    monkeypatch.setattr(wcs.MongoDB, "get_database", classmethod(lambda cls: db))
+    monkeypatch.setattr(wcs.WorkflowRun, "get_settings", classmethod(lambda cls: SimpleNamespace(name="workflow_runs")))
+
+    await wcs._atomic_write_decision(run, "step-1", {"confirmed": True})
+
+    filter_doc = collection.update_one.await_args.args[0]
+    assert filter_doc == {
+        "_id": run.id,
+        "status": WorkflowRunStatus.AWAITING_APPROVAL.value,
+        "pending_directive": {"$ne": WorkflowDirective.CANCEL.value},
+    }
 
 
 @pytest.mark.asyncio
