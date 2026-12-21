@@ -26,6 +26,7 @@ class ProxyOutcome(StrEnum):
 MAX_RETURN_PATH_LENGTH = 2048
 OAUTH_AUTHORIZE_RETURN_URL_TOO_LONG_DETAIL = "OAuth authorize return URL is too long"
 OPENAPI_SESSION_COOKIE_SCHEME = "SessionCookie"
+MASKED_HEADER_VALUE = "********"
 MAX_CONSENT_REVOKE_BATCH = 100
 # DCR client IDs are 33 characters; the static IDs are short config values.
 MAX_CONSENT_CLIENT_ID_LENGTH = 256

@@ -8,6 +8,7 @@ import ServerRegistryOrEdit from './index';
 
 const api = vi.hoisted(() => ({
   getServerDetail: vi.fn(),
+  createServer: vi.fn(),
   updateServer: vi.fn(),
   deleteServer: vi.fn(),
   testServerUrl: vi.fn(),
@@ -497,10 +498,11 @@ test('a URL test from a discarded draft cannot replace the conflict notification
   expect(showToast.mock.calls).toEqual([[CONCURRENT_MODIFICATION_MESSAGE, 'info']]);
 });
 
-test('non-owner editor sees disabled URL and OAuth endpoint controls and owner-only helper text', async () => {
+test('non-owner editors see read-only endpoints and masked headers, and omit headers on save', async () => {
   api.getServerDetail.mockResolvedValue({
     ...native,
     permissions: { VIEW: true, EDIT: true, DELETE: false, SHARE: false },
+    headers: { 'X-Region': '********' },
     requiresOauth: true,
     oauth: {
       clientId: 'client-1',
@@ -523,9 +525,14 @@ test('non-owner editor sees disabled URL and OAuth endpoint controls and owner-o
   expect(screen.getByDisplayValue(native.url).hasAttribute('disabled')).toBe(true);
   expect(screen.getByTitle('Test URL').hasAttribute('disabled')).toBe(true);
   expect(screen.getByRole('button', { name: 'API Key' }).hasAttribute('disabled')).toBe(true);
-  expect(screen.getByDisplayValue('https://auth.example.com/authorize').hasAttribute('disabled')).toBe(true);
+  expect((await screen.findByDisplayValue('https://auth.example.com/authorize')).hasAttribute('disabled')).toBe(true);
   expect(screen.getByDisplayValue('https://auth.example.com/token').hasAttribute('disabled')).toBe(true);
   expect(screen.getAllByText('Only owners can change the server URL or OAuth endpoints.').length).toBeGreaterThan(0);
+  expect(screen.getByDisplayValue('X-Region').hasAttribute('disabled')).toBe(true);
+  expect(screen.getByDisplayValue('********').hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: 'Add Header' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: 'Delete' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByText('Only owners can change custom headers.')).toBeTruthy();
 
   fireEvent.change(titleInput, { target: { value: 'Renamed by Editor' } });
   fireEvent.click(screen.getByRole('button', { name: 'Update' }));
@@ -545,6 +552,7 @@ test('non-owner editor sees disabled URL and OAuth endpoint controls and owner-o
       }),
     }),
   );
+  expect(api.updateServer.mock.calls[0][1]).not.toHaveProperty('headers');
 });
 
 test('shows credential re-entry error on API key field for 400 credential_reentry_required', async () => {
@@ -609,14 +617,68 @@ test('shows credential re-entry error on clientSecret field and clears it when r
   expect(screen.queryByText("Re-enter this secret: the server's endpoint changed")).toBeNull();
 });
 
+test('a legacy empty header name does not block a non-owner from editing the title', async () => {
+  api.getServerDetail.mockResolvedValue({
+    ...native,
+    permissions: { VIEW: true, EDIT: true, DELETE: false, SHARE: false },
+    headers: { '': '********' },
+  });
+  api.updateServer.mockResolvedValue(native);
+  renderPage('?id=native');
+  fireEvent.change(await screen.findByDisplayValue(native.title), { target: { value: 'New title' } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  });
+  expect(api.updateServer).toHaveBeenCalledExactlyOnceWith(native.id, expect.objectContaining({ title: 'New title' }));
+  expect(api.updateServer.mock.calls[0][1]).not.toHaveProperty('headers');
+});
+
 test('renders custom headers security warning', async () => {
   api.getServerDetail.mockResolvedValue(native);
   renderPage('?id=native');
   expect(
     await screen.findByText(
-      "Don't put credentials in custom headers. They are stored and shown unencrypted to everyone who can view this server.",
+      "Don't put credentials in custom headers. They are stored unencrypted. Only owners can see or change them.",
     ),
   ).toBeTruthy();
+});
+
+test.each(['edit', 'clear'])('owners can %s custom headers', async action => {
+  api.getServerDetail.mockResolvedValue({ ...native, headers: { 'X-Region': 'west' } });
+  api.updateServer.mockResolvedValue(native);
+  renderPage('?id=native');
+  const value = await screen.findByDisplayValue('west');
+  expect(value.hasAttribute('disabled')).toBe(false);
+  expect(screen.queryByText('Only owners can change custom headers.')).toBeNull();
+  if (action === 'edit') {
+    fireEvent.change(value, { target: { value: 'east' } });
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  }
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+  });
+  expect(api.updateServer).toHaveBeenCalledExactlyOnceWith(
+    native.id,
+    expect.objectContaining({ headers: action === 'edit' ? { 'X-Region': 'east' } : null }),
+  );
+});
+
+test('registration submits custom headers', async () => {
+  renderPage('');
+  fireEvent.change(screen.getByLabelText(/Title/), { target: { value: native.title } });
+  fireEvent.change(screen.getByLabelText(/Path/), { target: { value: native.path } });
+  fireEvent.change(screen.getByLabelText(/MCP Server URL/), { target: { value: native.url } });
+  fireEvent.click(screen.getByLabelText(/I trust this application/));
+  fireEvent.click(screen.getByRole('button', { name: 'Add Header' }));
+  fireEvent.change(screen.getByPlaceholderText('e.g. Authorization'), { target: { value: 'X-Region' } });
+  fireEvent.change(screen.getByPlaceholderText('e.g. Bearer token...'), { target: { value: 'east' } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+  });
+  expect(api.createServer).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ headers: { 'X-Region': 'east' } }),
+  );
 });
 
 test('re-entering an unchanged short secret (<=6 chars) submits it after credential_reentry_required', async () => {

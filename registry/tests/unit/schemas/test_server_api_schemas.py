@@ -1,13 +1,21 @@
-"""oauthMetadata in server list/detail responses comes from registryOAuth, never config.oauthMetadata (AS-1929)."""
+"""MCP server request validation and response serialization."""
 
 import json
+from collections.abc import Callable
+from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 from beanie import PydanticObjectId
 
-from registry.schemas.server_api_schemas import convert_to_detail, convert_to_list_item
+from registry.schemas.acl_schema import ResourcePermissions
+from registry.schemas.server_api_schemas import (
+    convert_to_detail,
+    convert_to_list_item,
+    flatten_custom_headers,
+    mask_custom_headers,
+)
 from registry_pkgs.models.mcp_resource_capture import RESOURCE_CAPTURE_KEY, create_resource_capture
 from registry_pkgs.models.mcp_server_oauth import RegistryOAuthClient, RegistryOAuthState
 from registry_pkgs.testing.federation_metadata import make_agentcore_mcp_metadata
@@ -142,6 +150,44 @@ def test_apikey_returned_camel_case_and_masked(convert) -> None:
     assert "custom_header" not in api_key
     assert api_key["key"].startswith("************")
     assert api_key["key"].endswith("secret")
+
+
+def test_flatten_custom_headers_preserves_values_and_uses_last_entry() -> None:
+    headers = [{"X-A": "old", "X-B": "b"}, {"X-A": ["one", "two"]}]
+    assert flatten_custom_headers(headers) == {"X-A": ["one", "two"], "X-B": "b"}
+    assert mask_custom_headers(headers) == {"X-A": "********", "X-B": "********"}
+
+
+@pytest.mark.parametrize("headers", [None, {}, [], "invalid"])
+def test_empty_custom_headers(headers: object) -> None:
+    assert flatten_custom_headers(headers) == {}
+    assert mask_custom_headers(headers) is None
+
+
+@pytest.mark.parametrize("convert", [convert_to_list_item, convert_to_detail])
+@pytest.mark.parametrize("federated_shape", [False, True])
+def test_only_owners_see_custom_header_values(convert: Callable, federated_shape: bool) -> None:
+    server = _server(None)
+    values = {"X-Region": "US", "X-Features": ["one", "two"]}
+    server.config["headers"] = [{"X-Region": "old"}, values] if federated_shape else values
+    original = deepcopy(server.config)
+
+    for permissions in (None, ResourcePermissions(VIEW=True), ResourcePermissions(VIEW=True, EDIT=True)):
+        response = convert(server, acl_permission=permissions).model_dump(mode="json")
+        assert response["headers"] == {"X-Region": "********", "X-Features": "********"}
+
+    assert convert(server, acl_permission=ResourcePermissions(SHARE=True)).headers == values
+    assert server.config == original
+
+
+@pytest.mark.parametrize("convert", [convert_to_list_item, convert_to_detail])
+@pytest.mark.parametrize("headers", [None, {}, []])
+def test_no_custom_headers_returns_null(convert: Callable, headers: object) -> None:
+    server = _server(None)
+    server.config["headers"] = headers
+    for share in (False, True):
+        response = convert(server, acl_permission=ResourcePermissions(VIEW=True, SHARE=share))
+        assert response.model_dump(mode="json")["headers"] is None
 
 
 @pytest.mark.parametrize("transport", ["streamable-http", "sse", "stdio"])

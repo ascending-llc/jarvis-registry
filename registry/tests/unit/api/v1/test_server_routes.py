@@ -190,6 +190,7 @@ async def test_create_server_returns_201_without_waiting_for_capabilities(
     tracker_state: str,
 ) -> None:
     now = datetime.now(UTC)
+    sample_server_request.headers = {"X-Tenant": "owner-value"}
     server = ExtendedMCPServer.model_construct(
         id=PydanticObjectId(),
         serverName="test-server",
@@ -202,7 +203,13 @@ async def test_create_server_returns_201_without_waiting_for_capabilities(
         numStars=0,
         createdAt=now,
         updatedAt=now,
-        config={"enabled": False, "title": "Test", "url": sample_server_request.url, "capabilities": "{}"},
+        config={
+            "enabled": False,
+            "title": "Test",
+            "url": sample_server_request.url,
+            "capabilities": "{}",
+            "headers": sample_server_request.headers,
+        },
     )
     tracker = BackgroundTaskTracker()
     if tracker_state == "shutting-down":
@@ -240,6 +247,7 @@ async def test_create_server_returns_201_without_waiting_for_capabilities(
 
     assert response.status_code == 201
     assert response.json()["id"] == str(server.id)
+    assert response.json()["headers"] == sample_server_request.headers
     assert response.json()["capabilities"] == "{}"
     acl.grant_permission.assert_awaited_once()
     assert not finished.is_set()
@@ -496,6 +504,58 @@ def test_get_servers_exposes_federation(test_client, sample_user_context, import
 
     assert listing.status_code == detail.status_code == 200
     assert listing.json()["servers"][0]["federation"] == detail.json()["federation"] == expected
+
+
+def test_server_list_and_detail_mask_headers_per_resource(test_client: TestClient, sample_user_context: dict) -> None:
+    owned, editable, viewed = _fake_mcp_server(), _fake_mcp_server(), _fake_mcp_server()
+    servers = [owned, editable, viewed]
+    for server, tenant in zip(servers, ("owner", "editor", "viewer"), strict=True):
+        server.config["headers"] = {"X-Tenant": tenant}
+    permissions = {
+        owned.id: ResourcePermissions(VIEW=True, EDIT=True, DELETE=True, SHARE=True),
+        editable.id: ResourcePermissions(VIEW=True, EDIT=True),
+        viewed.id: ResourcePermissions(VIEW=True),
+    }
+    test_client.app.dependency_overrides[server_routes.get_user_context] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.acl_service.get_accessible_resource_ids = AsyncMock(return_value=[str(s.id) for s in servers])
+    container.acl_service.get_user_permissions_for_resource = AsyncMock(
+        side_effect=lambda resource_id, **_: permissions[resource_id]
+    )
+    container.server_service.list_servers = AsyncMock(return_value=(servers, len(servers)))
+
+    listing = test_client.get("/api/v1/servers")
+    assert listing.status_code == 200
+    listed = {item["id"]: item["headers"] for item in listing.json()["servers"]}
+    for server in servers:
+        container.acl_service.check_user_permission = AsyncMock(return_value=permissions[server.id])
+        container.server_service.get_server_by_id = AsyncMock(return_value=server)
+        detail = test_client.get(f"/api/v1/servers/{server.id}")
+        assert detail.status_code == 200
+        expected = {"X-Tenant": "owner" if server is owned else "********"}
+        assert listed[str(server.id)] == detail.json()["headers"] == expected
+
+
+def test_editor_server_actions_mask_headers(test_client: TestClient, sample_user_context: dict) -> None:
+    server = _fake_mcp_server()
+    server.config["headers"] = {"X-Tenant": "private"}
+    test_client.app.dependency_overrides[server_routes.get_user_context] = lambda: sample_user_context
+    container = test_client.app.state.container
+    container.acl_service.check_user_permission = AsyncMock(return_value=ResourcePermissions(VIEW=True, EDIT=True))
+    container.server_service.get_server_tools = AsyncMock(return_value=(server, []))
+    container.server_service.toggle_server_status = AsyncMock(return_value=server)
+    container.server_service.refresh_server_capabilities = AsyncMock(
+        return_value={"status": "success", "server": server}
+    )
+
+    path = f"/api/v1/servers/{server.id}"
+    for response in (
+        test_client.get(f"{path}/tools"),
+        test_client.post(f"{path}/toggle", json={"enabled": True}),
+        test_client.post(f"{path}/refresh"),
+    ):
+        assert response.status_code == 200, response.request.url
+        assert response.json()["headers"] == {"X-Tenant": "********"}, response.request.url
 
 
 def test_convert_to_list_item_omits_status_and_reads_config_enabled():
@@ -856,8 +916,9 @@ async def test_update_server_route_passes_share_as_can_change_endpoints(sample_u
     )
 
 
+@pytest.mark.parametrize("echo_masked_headers", [False, True], ids=["omit-headers", "echo-masked-headers"])
 def test_non_owner_frontend_shaped_noop_patch_succeeds_end_to_end(
-    test_client: TestClient, sample_user_context: dict
+    test_client: TestClient, sample_user_context: dict, echo_masked_headers: bool
 ) -> None:
     """A non-owner save from the edit form (endpoints resent unchanged, no secret) passes the owner gate.
 
@@ -899,6 +960,7 @@ def test_non_owner_frontend_shaped_noop_patch_succeeds_end_to_end(
         config={
             "title": "Old",
             "url": "https://real.example/mcp",
+            "headers": {"X-Tenant": "private"},
             "type": "streamable-http",
             "requiresOAuth": True,
             "oauth": {
@@ -924,6 +986,9 @@ def test_non_owner_frontend_shaped_noop_patch_succeeds_end_to_end(
             "scope": "read",
         },
     }
+
+    if echo_masked_headers:
+        body["headers"] = {"X-Tenant": "********"}
 
     service = ServerServiceV1(
         user_service=MagicMock(), token_service=MagicMock(), oauth_service=MagicMock(), mcp_server_repo=None
@@ -951,6 +1016,8 @@ def test_non_owner_frontend_shaped_noop_patch_succeeds_end_to_end(
 
     assert response.status_code == 200, response.json()
     assert response.json()["title"] == "New Title"
+    assert response.json()["headers"] == {"X-Tenant": "********"}
+    assert server.config["headers"] == {"X-Tenant": "private"}
     write.assert_awaited_once()
     validate_url.assert_not_awaited()
     collection.update_one.assert_not_awaited()  # registryOAuth is not unset
@@ -976,6 +1043,7 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
                 "oauth.issuer",
                 "oauth.resource",
                 "oauth.additional_params",
+                "headers",
             ]
         )
     )
@@ -985,7 +1053,7 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
         with pytest.raises(HTTPException) as excinfo:
             await update_server(
                 server_id=str(PydanticObjectId()),
-                data=ServerUpdateRequest(url="https://evil.example/mcp"),
+                data=ServerUpdateRequest(url="https://evil.example/mcp", headers={"X-Tenant": "changed"}),
                 user_context=sample_user_context,
                 acl_service=mock_acl_service,
                 server_service=mock_server_service,
@@ -994,7 +1062,7 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
     assert excinfo.value.status_code == 403
     assert excinfo.value.detail == {
         "error": "insufficient_permissions",
-        "message": "Only owners can change a server's URL or OAuth endpoints",
+        "message": "Only owners can change a server's URL, OAuth endpoints or custom headers",
         "fields": [
             "url",
             "oauth.authorizationUrl",
@@ -1002,6 +1070,7 @@ async def test_update_server_route_maps_endpoint_change_forbidden_to_403(sample_
             "oauth.issuer",
             "oauth.resource",
             "oauth.additionalParams",
+            "headers",
         ],
     }
     mock_server_service.schedule_vector_sync.assert_not_called()
@@ -1177,9 +1246,12 @@ async def test_update_server_tools_owner_success():
     user_context = {"user_id": str(PydanticObjectId())}
 
     mock_acl_service = MagicMock()
-    mock_acl_service.check_user_permission = AsyncMock(return_value=None)
+    mock_acl_service.check_user_permission = AsyncMock(
+        return_value=ResourcePermissions(VIEW=True, EDIT=True, SHARE=True)
+    )
 
     updated_server = _fake_mcp_server(enabled=True)
+    updated_server.config["headers"] = {"X-Tenant": "private"}
     updated_server.registryDisabledTools = ["delete_repo"]
     mock_server_service = MagicMock()
     mock_server_service.update_disabled_tools = AsyncMock(return_value=updated_server)
@@ -1197,6 +1269,7 @@ async def test_update_server_tools_owner_success():
     mock_server_service.update_disabled_tools.assert_awaited_once()
     assert mock_server_service.update_disabled_tools.call_args.kwargs["disabled_tools"] == ["delete_repo"]
     assert result.disabledTools == ["delete_repo"]
+    assert result.headers == {"X-Tenant": "private"}
 
 
 @pytest.mark.asyncio
