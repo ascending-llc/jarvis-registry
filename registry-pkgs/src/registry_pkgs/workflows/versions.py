@@ -57,8 +57,7 @@ async def resolve_workflow_version(
 
     snapshot = workflow_version.definition
     definition = definition_from_snapshot(snapshot)
-    if definition.id is None:
-        definition.id = workflow.id
+    definition.id = workflow.id
     definition.version = version
     return PreparedWorkflowRunDefinition(
         workflow_id=workflow.id,

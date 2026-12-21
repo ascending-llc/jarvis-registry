@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from beanie import PydanticObjectId
 
+from registry_pkgs.models import ScheduleDisabledReason
 from registry_pkgs.models.enums import WorkflowRunStatus
 from registry_pkgs.workflows import schedule_repository
 from registry_pkgs.workflows.schedule_repository import WorkflowScheduleRepository
@@ -187,7 +188,7 @@ async def test_disable_and_finish_claim_are_fenced(monkeypatch: pytest.MonkeyPat
     collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(matched_count=1)))
     repository = _repository(monkeypatch, collection)
 
-    disabled = await repository.disable_claim(schedule_id, "lease-1")
+    disabled = await repository.disable_claim(schedule_id, "lease-1", ScheduleDisabledReason.WORKFLOW_UNAVAILABLE)
     disable_call = collection.update_one.await_args
     finished = await repository.finish_claim(schedule_id, "lease-1", run_id, WorkflowRunStatus.COMPLETED)
     finish_call = collection.update_one.await_args
@@ -196,12 +197,18 @@ async def test_disable_and_finish_claim_are_fenced(monkeypatch: pytest.MonkeyPat
     assert finished is True
     assert disable_call.args[0] == {"_id": schedule_id, "lease_token": "lease-1"}
     assert disable_call.args[1]["$set"]["enabled"] is False
+    assert disable_call.args[1]["$set"]["disabled_reason"] == ScheduleDisabledReason.WORKFLOW_UNAVAILABLE.value
+    assert disable_call.args[1]["$set"]["next_run_at"] is None
+    assert disable_call.args[1]["$set"]["locked_until"] is None
+    assert disable_call.args[1]["$set"]["lease_token"] is None
+    assert isinstance(disable_call.args[1]["$set"]["updated_at"], datetime)
     assert finish_call.args[0] == {"_id": schedule_id, "lease_token": "lease-1"}
     assert finish_call.args[1]["$set"]["last_run_id"] == run_id
 
     fenced = await repository.disable_claim(
         schedule_id,
         "lease-1",
+        ScheduleDisabledReason.VERSION_NOT_PINNED,
         extra_filter={"workflow_version": None, "run_as_user_id": None},
     )
     assert fenced is True
@@ -211,6 +218,34 @@ async def test_disable_and_finish_claim_are_fenced(monkeypatch: pytest.MonkeyPat
         "workflow_version": None,
         "run_as_user_id": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_skip_occurrence_is_fenced_and_advances_next_run_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    schedule_id = PydanticObjectId()
+    next_run_at = datetime.now(UTC) + timedelta(minutes=15)
+    collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(matched_count=1)))
+    repository = _repository(monkeypatch, collection)
+
+    skipped = await repository.skip_occurrence(schedule_id, "lease-1", next_run_at)
+
+    assert skipped is True
+    query, update = collection.update_one.await_args.args
+    assert query == {"_id": schedule_id, "lease_token": "lease-1", "enabled": True}
+    assert update["$set"]["next_run_at"] == next_run_at
+    assert update["$set"]["locked_until"] is None
+    assert update["$set"]["lease_token"] is None
+    assert isinstance(update["$set"]["updated_at"], datetime)
+    assert "enabled" not in update["$set"]
+    assert "disabled_reason" not in update["$set"]
+
+
+@pytest.mark.asyncio
+async def test_skip_occurrence_returns_false_when_lease_or_enabled_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(matched_count=0)))
+    repository = _repository(monkeypatch, collection)
+
+    assert await repository.skip_occurrence(PydanticObjectId(), "stale-lease", datetime.now(UTC)) is False
 
 
 @pytest.mark.asyncio
