@@ -11,7 +11,7 @@ class FederatedResourceReadOnlyException(McpGatewayException):
 
 
 class EndpointChangeForbiddenException(McpGatewayException):
-    """Raised when a non-owner attempts to change a server's URL or OAuth endpoints.
+    """Raised when a non-owner attempts to change a server's URL, OAuth endpoints or custom headers.
 
     Deliberately not a ``ValueError``: a route's ``except ValueError`` must never turn it into a 400.
     """
@@ -21,7 +21,7 @@ class EndpointChangeForbiddenException(McpGatewayException):
     def __init__(
         self,
         fields: list[str],
-        message: str = "Only owners can change a server's URL or OAuth endpoints",
+        message: str = "Only owners can change a server's URL, OAuth endpoints or custom headers",
     ) -> None:
         super().__init__(message)
         self.fields = list(fields)

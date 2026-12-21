@@ -38,15 +38,25 @@ into the stored configuration, not by field presence in the request body:
 
 ### Required permissions
 
-- Updating non-endpoint fields (`title`, `description`, `tags`, `path`, `headers`, timeouts,
-  `oauth.scope`, `oauth.clientId`, or replacing `apiKey.key`) requires **`EDIT`**.
-- Changing any endpoint field listed in § 1 requires **`SHARE`** (owner permission, exposed
-  as `permissions.SHARE` in `GET /servers/{id}` and `GET /servers`).
+- Updating a server requires **`EDIT`**. Editors can change `title`, `description`, `tags`,
+  `path`, timeouts, `oauth.scope`, `oauth.clientId`, or replace `apiKey.key`.
+- Changing any endpoint field in § 1 or the custom `headers` also requires **`SHARE`**
+  (owner permission, exposed as `permissions.SHARE` in `GET /servers/{id}` and `GET /servers`).
 
-### `403 Forbidden` — Non-owner endpoint change
+### Saving custom headers as a non-owner
 
-Returned when a caller without `permissions.SHARE` changes one or more endpoint fields.
-Nothing is written to the database and egress DNS validation is not performed.
+Omit `headers` when editing other fields. Clients can also send the exact stored values or
+the complete masked view from § 5 (same names, every value `"********"`). In all three
+cases the server preserves the original headers, including their stored structure.
+
+Any other header change returns `403`, including adding, renaming or removing a header.
+When headers exist, sending `null` or `{}` requests their removal. Both count as unchanged
+when no headers exist.
+
+### `403 Forbidden` — Non-owner endpoint or custom header change
+
+If an editor changes protected fields, `detail.fields` lists all of them, including
+`"headers"` for a custom header change. The server skips egress DNS validation and writes nothing.
 
 ```http
 HTTP/1.1 403 Forbidden
@@ -55,8 +65,8 @@ Content-Type: application/json
 {
   "detail": {
     "error": "insufficient_permissions",
-    "message": "Only owners can change a server's URL or OAuth endpoints",
-    "fields": ["url", "oauth.tokenUrl"]
+    "message": "Only owners can change a server's URL, OAuth endpoints or custom headers",
+    "fields": ["url", "oauth.tokenUrl", "headers"]
   }
 }
 ```
@@ -150,9 +160,32 @@ without `clientId` uses dynamic client registration and is not affected.
 
 ---
 
-## 5. Custom Headers Security Note
+## 5. Custom Headers
 
-Custom headers (`headers`) are **not** treated as secrets. They are stored in plaintext and
-returned unmasked in both `GET /servers` and `GET /servers/{id}` to every user with `VIEW`
-permission. Never store API keys, bearer tokens, or other credentials in custom headers; use
-the dedicated `apiKey` or `oauth` authentication configuration instead.
+Registry stores custom headers in **plaintext** and treats them as configuration.
+Keep credentials in the dedicated `apiKey` or `oauth` settings.
+
+Every server response, including `GET /servers`, `GET /servers/{id}` and `PATCH /servers/{id}`,
+shows real values only to callers with `permissions.SHARE` on that server. The list checks
+each server separately. Other callers see the names with each value replaced by a single
+`"********"`, even for a list of values. Servers without headers return `"headers": null`.
+
+An owner sees the original values.
+
+```json
+{
+  "headers": {"X-Region": "US", "X-Features": ["search", "export"]}
+}
+```
+
+A viewer or editor sees the same names.
+
+```json
+{
+  "headers": {"X-Region": "********", "X-Features": "********"}
+}
+```
+
+Owners can replace or remove headers. Registry stores submitted values verbatim, including
+a literal `"********"`. Changing only headers does not require credential re-entry or reset
+OAuth registration. Outbound MCP requests continue to use the stored values.
