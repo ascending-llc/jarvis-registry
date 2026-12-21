@@ -5,10 +5,15 @@ from datetime import UTC, datetime, timedelta
 from beanie import PydanticObjectId
 
 from registry_pkgs.database.leased_job import Lease, interruptible_sleep
-from registry_pkgs.models import WorkflowDefinition, WorkflowRun, WorkflowSchedule
+from registry_pkgs.models import ScheduleDisabledReason, WorkflowDefinition, WorkflowRun, WorkflowSchedule
 from registry_pkgs.models.enums import WorkflowRunStatus
 from registry_pkgs.types import UserContextDict
 from registry_pkgs.workflows.helpers import extract_user_text
+from registry_pkgs.workflows.run_access import (
+    RunAccessDenialReason,
+    RunAccessDeniedError,
+    check_run_principal_access,
+)
 from registry_pkgs.workflows.run_lease import (
     LEASED_RUN_STATUSES,
     LeasedRunStateWriter,
@@ -29,6 +34,12 @@ logger = logging.getLogger(__name__)
 
 _MINIMUM_HEARTBEAT_INTERVAL_SECONDS = 1.0
 _WORKER_SHUTDOWN_REASON = "Interrupted by workflow-worker shutdown; retry the run"
+_DENIAL_TO_DISABLED_REASON: dict[RunAccessDenialReason, ScheduleDisabledReason] = {
+    RunAccessDenialReason.NO_PRINCIPAL: ScheduleDisabledReason.RUN_AS_USER_NOT_FOUND,
+    RunAccessDenialReason.USER_NOT_FOUND: ScheduleDisabledReason.RUN_AS_USER_NOT_FOUND,
+    RunAccessDenialReason.WORKFLOW_PERMISSION: ScheduleDisabledReason.WORKFLOW_ACCESS_REVOKED,
+    RunAccessDenialReason.EXECUTOR: ScheduleDisabledReason.EXECUTOR_ACCESS_REVOKED,
+}
 
 
 async def _renew_lease(
@@ -192,21 +203,27 @@ async def _prepare_scheduled_run(
     repository: WorkflowScheduleRepository,
     lease_owner: str,
 ) -> tuple[WorkflowSchedule, PreparedWorkflowRunDefinition, WorkflowRun, Lease] | None:
-    """Validate the claim, resolve the pinned workflow version, and create the leased run record.
+    """Validate the claim, resolve the pinned workflow version, check run-as access, and create the leased run.
 
     Returns None (skip, no error) when:
     1. Lease was lost or schedule disabled between claim and execution
-    2. Workflow definition is missing or disabled — auto-disables the schedule
-    3. Schedule has no pinned version or run_as_user_id — fail-closed auto-disable
-    4. Pinned workflow version no longer exists — auto-disables the schedule
-    5. Schedule was concurrently modified (cron/tz/version/run_as/input changed) — skip this cycle
+    2. Workflow definition is missing or disabled — auto-disables with WORKFLOW_UNAVAILABLE
+    3. Schedule has no pinned version or run_as_user_id — fail-closed auto-disable with VERSION_NOT_PINNED
+    4. Pinned workflow version no longer exists — auto-disables with VERSION_NOT_FOUND
+    5. Run-as user is missing or lacks workflow/executor VIEW — auto-disables with the mapped reason
+    6. Transient user/executor/ACL lookup outage — skips this occurrence and advances next_run_at
+    7. Schedule was concurrently modified (cron/tz/version/run_as/input changed) — skip this cycle
     """
     claimed = await _load_current_claim(schedule, repository)
     if claimed is None:
         return None
     definition = await WorkflowDefinition.get(claimed.workflow_definition_id)
     if definition is None or not definition.enabled:
-        await repository.disable_claim(claimed.id, claimed.lease_token)
+        await repository.disable_claim(
+            claimed.id,
+            claimed.lease_token,
+            ScheduleDisabledReason.WORKFLOW_UNAVAILABLE,
+        )
         logger.warning(
             "Schedule %s skipped: workflow %s is missing or disabled",
             claimed.id,
@@ -217,6 +234,7 @@ async def _prepare_scheduled_run(
         disabled = await repository.disable_claim(
             claimed.id,
             claimed.lease_token,
+            ScheduleDisabledReason.VERSION_NOT_PINNED,
             extra_filter={
                 "workflow_version": claimed.workflow_version,
                 "run_as_user_id": claimed.run_as_user_id,
@@ -236,6 +254,7 @@ async def _prepare_scheduled_run(
         disabled = await repository.disable_claim(
             claimed.id,
             claimed.lease_token,
+            ScheduleDisabledReason.VERSION_NOT_FOUND,
             extra_filter={"workflow_version": claimed.workflow_version},
         )
         if disabled:
@@ -247,6 +266,42 @@ async def _prepare_scheduled_run(
             )
         else:
             logger.info("Schedule %s was modified before disable; skipping this cycle", claimed.id)
+        return None
+    try:
+        await check_run_principal_access(
+            str(claimed.run_as_user_id),
+            prepared.definition,
+            workflow_permission="VIEW",
+        )
+    except RunAccessDeniedError as exc:
+        disabled_reason = _DENIAL_TO_DISABLED_REASON[exc.reason]
+        disabled = await repository.disable_claim(
+            claimed.id,
+            claimed.lease_token,
+            disabled_reason,
+            extra_filter={
+                "workflow_version": claimed.workflow_version,
+                "run_as_user_id": claimed.run_as_user_id,
+            },
+        )
+        if disabled:
+            logger.warning(
+                "Schedule %s disabled during preflight: reason=%s key=%s",
+                claimed.id,
+                disabled_reason.value,
+                exc.key,
+            )
+        else:
+            logger.info("Schedule %s was modified before disable; skipping this cycle", claimed.id)
+        return None
+    except RuntimeError as exc:
+        next_run_at = calculate_next_run_at(claimed.cron_expression, claimed.timezone)
+        await repository.skip_occurrence(claimed.id, claimed.lease_token, next_run_at)
+        logger.warning(
+            "Schedule %s skipped occurrence due to transient access-check outage: %s",
+            claimed.id,
+            exc,
+        )
         return None
     created = await _create_scheduled_run(claimed, prepared, repository, lease_owner)
     if created is None:

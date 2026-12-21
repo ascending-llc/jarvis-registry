@@ -465,6 +465,7 @@ class WorkflowScheduleService:
     ) -> dict[str, Any]:
         updates: dict[str, Any] = {
             "enabled": enabled,
+            "disabled_reason": None,
             "locked_until": None,
             "lease_token": None,
             "updated_at": datetime.now(UTC),
