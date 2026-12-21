@@ -39,6 +39,7 @@ group_mappings:
     - workflows-share
     - models-read
     - models-write
+    - users-admin
   jarvis-registry-power-user:
     - servers-read
     - servers-write
@@ -614,3 +615,10 @@ models-write:
   - action: set_skill_scan_model
     method: PUT
     endpoint: /model-gateway/selection/skill-scan-model
+
+users-admin:
+  description: "Offboard users: delete a user and revoke everything the Registry holds for them."
+  actions:
+  - action: offboard_user
+    method: DELETE
+    endpoint: /users/{user_id}
