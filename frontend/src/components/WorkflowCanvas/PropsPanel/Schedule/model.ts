@@ -1,5 +1,6 @@
 import type {
   CreateWorkflowScheduleRequest,
+  ScheduleDisabledReason,
   UpdateWorkflowScheduleRequest,
   WorkflowSchedule,
   WorkflowScheduleInitialInput,
@@ -342,4 +343,27 @@ export const convertInitialInputMode = (
     initialInputMode: mode,
     initialInputFields: _initialInputToFields(parsed.value),
   };
+};
+
+export const getScheduleDisabledReasonMessage = (
+  reason: ScheduleDisabledReason,
+  runAsDisplay?: string | null,
+): string => {
+  const actor = runAsDisplay?.trim() || 'the run-as user';
+  switch (reason) {
+    case 'WORKFLOW_UNAVAILABLE':
+      return 'Disabled because this workflow is disabled or no longer available.';
+    case 'VERSION_NOT_PINNED':
+      return 'Select a workflow version and re-enable.';
+    case 'VERSION_NOT_FOUND':
+      return 'Disabled because the pinned workflow version no longer exists. Select another version and re-enable.';
+    case 'RUN_AS_USER_NOT_FOUND':
+      return 'The user this schedule runs as no longer exists. Re-enable it to run it as you.';
+    case 'WORKFLOW_ACCESS_REVOKED':
+      return `Disabled because ${actor} lost access to this workflow.`;
+    case 'EXECUTOR_ACCESS_REVOKED':
+      return `Disabled because ${actor} lost access to one of this workflow's tools.`;
+    case 'USER_OFFBOARDED':
+      return 'Disabled because the user this schedule ran as was offboarded. Re-enable it to run it as you.';
+  }
 };

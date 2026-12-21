@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'vitest';
-import type { WorkflowSchedule, WorkflowScheduleInitialInput } from '@/services/workflow/type';
+import {
+  SCHEDULE_DISABLED_REASONS,
+  type ScheduleDisabledReason,
+  type WorkflowSchedule,
+  type WorkflowScheduleInitialInput,
+} from '@/services/workflow/type';
 import {
   createDefaultScheduleDraft,
+  getScheduleDisabledReasonMessage,
   getScheduleDraftKey,
   scheduleDraftToRequest,
   scheduleDraftToUpdateRequest,
@@ -19,6 +25,7 @@ const _makeSchedule = (overrides: Partial<WorkflowSchedule> = {}): WorkflowSched
   timezone: 'UTC',
   initialInput: { env: 'prod' },
   enabled: false,
+  disabledReason: null,
   nextRunAt: null,
   lastRunAt: null,
   lastRunId: null,
@@ -95,5 +102,48 @@ describe('schedule update request', () => {
   test('returns null for an invalid draft', () => {
     const schedule = _makeSchedule();
     expect(scheduleDraftToUpdateRequest({ ...scheduleToDraft(schedule), workflowVersion: null }, schedule)).toBeNull();
+  });
+});
+
+describe('getScheduleDisabledReasonMessage', () => {
+  test('maps every ScheduleDisabledReason to a non-empty message', () => {
+    for (const reason of SCHEDULE_DISABLED_REASONS) {
+      expect(getScheduleDisabledReasonMessage(reason, 'alice').length).toBeGreaterThan(0);
+    }
+  });
+
+  test('formats access-revoked messages with runAsDisplay and falls back when null', () => {
+    const cases: Array<[ScheduleDisabledReason, string | null, string]> = [
+      [
+        'RUN_AS_USER_NOT_FOUND',
+        null,
+        'The user this schedule runs as no longer exists. Re-enable it to run it as you.',
+      ],
+      ['WORKFLOW_ACCESS_REVOKED', 'alice', 'Disabled because alice lost access to this workflow.'],
+      ['WORKFLOW_ACCESS_REVOKED', 'you', 'Disabled because you lost access to this workflow.'],
+      ['WORKFLOW_ACCESS_REVOKED', null, 'Disabled because the run-as user lost access to this workflow.'],
+      ['EXECUTOR_ACCESS_REVOKED', 'bob', "Disabled because bob lost access to one of this workflow's tools."],
+      [
+        'EXECUTOR_ACCESS_REVOKED',
+        null,
+        "Disabled because the run-as user lost access to one of this workflow's tools.",
+      ],
+      ['VERSION_NOT_PINNED', null, 'Select a workflow version and re-enable.'],
+      [
+        'VERSION_NOT_FOUND',
+        null,
+        'Disabled because the pinned workflow version no longer exists. Select another version and re-enable.',
+      ],
+      ['WORKFLOW_UNAVAILABLE', null, 'Disabled because this workflow is disabled or no longer available.'],
+      [
+        'USER_OFFBOARDED',
+        null,
+        'Disabled because the user this schedule ran as was offboarded. Re-enable it to run it as you.',
+      ],
+    ];
+
+    for (const [reason, runAsDisplay, expected] of cases) {
+      expect(getScheduleDisabledReasonMessage(reason, runAsDisplay)).toBe(expected);
+    }
   });
 });
