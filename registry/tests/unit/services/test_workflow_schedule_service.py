@@ -543,7 +543,25 @@ async def test_toggle_schedule_enabling_rebinds_and_blocks_unpinned(monkeypatch:
     access_check.assert_awaited_once()
     update_payload = repository.update_schedule.await_args.args[2]
     assert update_payload["enabled"] is True
+    assert update_payload["disabled_reason"] is None
     assert update_payload["run_as_user_id"] == caller
+
+    # 3. Disabling an enabled schedule clears disabled_reason and does not rebind run_as_user_id
+    enabled_schedule = _schedule(enabled=True, workflow_version=2)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(enabled_schedule))
+    repository.update_schedule.return_value = enabled_schedule
+
+    await service.toggle_schedule(
+        str(enabled_schedule.workflow_definition_id),
+        str(enabled_schedule.id),
+        False,
+        str(caller),
+    )
+
+    disable_payload = repository.update_schedule.await_args.args[2]
+    assert disable_payload["enabled"] is False
+    assert disable_payload["disabled_reason"] is None
+    assert "run_as_user_id" not in disable_payload
 
 
 @pytest.mark.asyncio
