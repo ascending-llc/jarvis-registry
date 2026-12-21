@@ -9,6 +9,7 @@ from registry.schemas.acl_schema import ResourcePermissions
 from registry.schemas.workflow_schedule_schemas import ScheduleCreateRequest, ScheduleUpdateRequest
 from registry.services import workflow_schedule_service
 from registry.services.workflow_schedule_service import ScheduleAccess, WorkflowScheduleService
+from registry_pkgs.models import ScheduleDisabledReason
 from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
 from registry_pkgs.workflows.schedule_repository import WorkflowScheduleRepository
 from registry_pkgs.workflows.versions import PreparedWorkflowRunDefinition, WorkflowVersionNotFoundError
@@ -155,7 +156,12 @@ async def test_list_schedules_filters_by_child_schedule_acl(monkeypatch: pytest.
     acl_service.get_user_permissions_for_resources.assert_awaited_once()
 
 
-def _schedule(*, enabled: bool = False, workflow_version: int | None = 1) -> SimpleNamespace:
+def _schedule(
+    *,
+    enabled: bool = False,
+    workflow_version: int | None = 1,
+    disabled_reason: ScheduleDisabledReason | None = None,
+) -> SimpleNamespace:
     creator = PydanticObjectId()
     return SimpleNamespace(
         id=PydanticObjectId(),
@@ -166,6 +172,7 @@ def _schedule(*, enabled: bool = False, workflow_version: int | None = 1) -> Sim
         timezone="UTC",
         initial_input=None,
         enabled=enabled,
+        disabled_reason=disabled_reason,
         created_by=creator,
         created_at=None,
         next_run_at=None,
@@ -647,3 +654,57 @@ async def test_lookup_usernames_never_falls_back_to_email(monkeypatch: pytest.Mo
     result = await _service(AsyncMock())._lookup_usernames([named, display, email_only])
 
     assert result == {named: "alice", display: "Bob B", email_only: None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_reason", "should_clear"),
+    [
+        (ScheduleDisabledReason.USER_OFFBOARDED, True),
+        (ScheduleDisabledReason.EXECUTOR_ACCESS_REVOKED, True),
+        (ScheduleDisabledReason.VERSION_NOT_PINNED, True),
+        (ScheduleDisabledReason.RUN_AS_USER_NOT_FOUND, True),
+        (ScheduleDisabledReason.WORKFLOW_UNAVAILABLE, False),
+    ],
+)
+async def test_update_schedule_rebind_clears_stale_disabled_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_reason: ScheduleDisabledReason,
+    should_clear: bool,
+) -> None:
+    schedule = _schedule(enabled=False, workflow_version=1, disabled_reason=initial_reason)
+    workflow = SimpleNamespace(id=schedule.workflow_definition_id, version=2, enabled=True)
+    _patch_transaction(monkeypatch)
+    repository = AsyncMock(spec=WorkflowScheduleRepository)
+    service = _service(AsyncMock(), repository)
+    service._load_authorized_schedule = AsyncMock(return_value=_access(schedule))
+    service._lookup_usernames = AsyncMock(return_value={})
+    monkeypatch.setattr(workflow_schedule_service.WorkflowDefinition, "get", AsyncMock(return_value=workflow))
+    monkeypatch.setattr(
+        workflow_schedule_service,
+        "resolve_workflow_version",
+        AsyncMock(return_value=PreparedWorkflowRunDefinition(workflow.id, workflow, {}, 2)),
+    )
+    monkeypatch.setattr(workflow_schedule_service, "check_run_principal_access", AsyncMock())
+
+    async def _update_schedule(_schedule_id, _workflow_id, updates, _session):
+        for key, value in updates.items():
+            setattr(schedule, key, value)
+        return schedule
+
+    repository.update_schedule.side_effect = _update_schedule
+
+    await service.update_schedule(
+        str(schedule.workflow_definition_id),
+        str(schedule.id),
+        ScheduleUpdateRequest(workflow_version=2),
+        str(PydanticObjectId()),
+    )
+
+    written = repository.update_schedule.await_args.args[2]
+    if should_clear:
+        assert written["disabled_reason"] is None
+        assert schedule.disabled_reason is None
+    else:
+        assert "disabled_reason" not in written
+        assert schedule.disabled_reason == initial_reason

@@ -12,7 +12,7 @@ from registry.schemas.errors import ErrorCode, create_error_detail
 from registry.schemas.workflow_schedule_schemas import ScheduleCreateRequest, ScheduleUpdateRequest
 from registry.services.access_control_service import ACLService
 from registry_pkgs.database.mongodb import MongoDB
-from registry_pkgs.models import PrincipalType, User, WorkflowDefinition, WorkflowSchedule
+from registry_pkgs.models import PrincipalType, ScheduleDisabledReason, User, WorkflowDefinition, WorkflowSchedule
 from registry_pkgs.models.enums import RoleBits
 from registry_pkgs.models.extended_access_role import RegistryResourceType
 from registry_pkgs.workflows.run_access import RunAccessDeniedError, check_run_principal_access
@@ -448,6 +448,9 @@ class WorkflowScheduleService:
                 raise _http_error(status.HTTP_404_NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, "Workflow not found")
             await self._resolve_and_authorize_version(workflow, target_version, user_id, session=session)
             updates["run_as_user_id"] = user_oid
+            disabled_reason = getattr(schedule, "disabled_reason", None)
+            if disabled_reason is not None and disabled_reason != ScheduleDisabledReason.WORKFLOW_UNAVAILABLE:
+                updates["disabled_reason"] = None
 
         cron_changed = cron_expression != schedule.cron_expression or timezone_name != schedule.timezone
         if schedule.enabled and cron_changed:
