@@ -925,9 +925,9 @@ class ServerServiceV1:
 
         headers_changed = False
         if not can_change_endpoints and "headers" in data.model_fields_set:
-            incoming = flatten_custom_headers(data.headers)
-            stored = flatten_custom_headers(previous_config.get("headers"))
-            headers_changed = incoming != stored and incoming != (mask_custom_headers(stored) or {})
+            # Accept only the masked view: accepting the real values would confirm an editor's guesses.
+            masked = mask_custom_headers(previous_config.get("headers")) or {}
+            headers_changed = flatten_custom_headers(data.headers) != masked
 
         # Merging even a masked echo would invalidate the resource capture before permission checks.
         updated_config = _update_config_from_request(

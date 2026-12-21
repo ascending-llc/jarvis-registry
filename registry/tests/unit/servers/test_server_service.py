@@ -2297,6 +2297,7 @@ class TestUpdateServerEndpointProtection:
             ({"oauth": {"additionalParams": {"prompt": "login"}}}, ["oauth.additional_params"]),
             ({"headers": {"X-A": "a", "X-B": "b", "X-C": "c"}}, ["headers"]),
             ({"headers": {"X-A": "a"}}, ["headers"]),
+            ({"headers": {"X-A": "a", "X-B": "b"}}, ["headers"]),
             ({"headers": {"X-A": "a", "X-C": "b"}}, ["headers"]),
             ({"headers": {"X-A": "changed", "X-B": "b"}}, ["headers"]),
             ({"headers": {"X-A": "a", "X-B": "********"}}, ["headers"]),
@@ -2350,14 +2351,12 @@ class TestUpdateServerEndpointProtection:
         ("stored", "patch_data"),
         [
             ({"headers": {"X-A": "a"}}, {}),
-            ({"headers": {"X-A": "a"}}, {"headers": {"X-A": "a"}}),
             ({"headers": {"X-A": "a"}}, {"headers": {"X-A": "********"}}),
-            ({"headers": [{"X-A": ["a", "b"]}]}, {"headers": {"X-A": ["a", "b"]}}),
             ({"headers": [{"X-A": ["a", "b"]}, {"X-B": "c"}]}, {"headers": {"X-A": "********", "X-B": "********"}}),
             ({}, {"headers": None}),
             ({"headers": {}}, {"headers": {}}),
         ],
-        ids=["omitted", "stored", "masked", "flattened", "masked-list", "absent", "empty"],
+        ids=["omitted", "masked", "masked-list", "absent", "empty"],
     )
     async def test_non_owner_save_preserves_headers_and_capture(
         self, guarded_write: AsyncMock, stored: dict, patch_data: dict

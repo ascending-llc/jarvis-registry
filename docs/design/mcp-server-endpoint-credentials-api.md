@@ -45,9 +45,10 @@ into the stored configuration, not by field presence in the request body:
 
 ### Saving custom headers as a non-owner
 
-Omit `headers` when editing other fields. Clients can also send the exact stored values or
-the complete masked view from § 5 (same names, every value `"********"`). In all three
-cases the server preserves the original headers, including their stored structure.
+Omit `headers` when editing other fields, or send back the complete masked view from § 5
+(same names, every value `"********"`). In both cases the server preserves the original
+headers, including their stored structure. Sending real values returns `403` even when they
+match the stored ones, so the response never confirms a guessed value.
 
 Any other header change returns `403`, including adding, renaming or removing a header.
 When headers exist, sending `null` or `{}` requests their removal. Both count as unchanged
