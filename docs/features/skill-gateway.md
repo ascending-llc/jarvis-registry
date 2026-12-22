@@ -1,6 +1,8 @@
 ---
-template: skill-gateway.html
 description: "Create or import private AI skills in Jarvis Registry. Review scan results for each version and grant developers access before they sync with the AI Skills CLI."
+schema_type: TechArticle
+image: img/skill-access-check.webp
+image_alt: Only the account with VIEW can fetch the private skill in this two-account test.
 ---
 
 # Skill Gateway
