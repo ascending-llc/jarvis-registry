@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-21T13:34:25Z
+Last updated: 2026-12-22T17:47:42Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -2260,8 +2260,10 @@ Published URL: https://jarvisregistry.com/features/skill-gateway/
 Source Markdown: docs/features/skill-gateway.md
 
 ---
-template: skill-gateway.html
 description: "Create or import private AI skills in Jarvis Registry. Review scan results for each version and grant developers access before they sync with the AI Skills CLI."
+schema_type: TechArticle
+image: img/skill-access-check.webp
+image_alt: Only the account with VIEW can fetch the private skill in this two-account test.
 ---
 
 # Skill Gateway
