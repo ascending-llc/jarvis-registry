@@ -773,8 +773,8 @@ agent_card_data = agent_card.model_dump(mode="json", exclude_none=True, by_alias
 - `404 Not Found` if there is no agent card at the provided URL
 - `422 Unprocessable Entity` if the URL is missing, malformed, unsupported, or too long
 - `500 Internal Server Error` for an unexpected registry error
-- `502 Bad Gateway` if the upstream returns an error or an invalid card
-- `503 Service Unavailable` if the registry cannot reach the upstream
+- `502 Bad Gateway` for an invalid card or an upstream HTTP error other than `404`. This includes connection failures that the A2A SDK reports as HTTP `503`.
+- `503 Service Unavailable` when the registry classifies the failure as a transport error (`A2AAgentCardTransportException`).
 
 **Permission**: No specific resource permission required (uses authenticated user context only)
 

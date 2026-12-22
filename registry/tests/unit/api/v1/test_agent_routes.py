@@ -912,6 +912,12 @@ def agent_write_client(test_client: TestClient, sample_user_context: dict) -> Te
     return test_client
 
 
+_INVALID_AGENT_URLS = (
+    pytest.param("ftp://agent.example.com", id="ftp"),
+    pytest.param("https://example.invalid/".ljust(2084, "a"), id="2084-characters"),
+)
+
+
 @pytest.mark.parametrize(
     ("method", "path", "operation"),
     [
@@ -919,9 +925,7 @@ def agent_write_client(test_client: TestClient, sample_user_context: dict) -> Te
         ("PATCH", "/api/v1/agents/0123456789abcdef01234567", "update_agent"),
     ],
 )
-@pytest.mark.parametrize(
-    "url", ["ftp://agent.example.com", pytest.param("https://example.invalid/".ljust(2084, "a"), id="overlong")]
-)
+@pytest.mark.parametrize("url", _INVALID_AGENT_URLS)
 def test_agent_write_rejects_invalid_url_before_service(
     agent_write_client: TestClient, method: str, path: str, operation: str, url: str
 ) -> None:
@@ -1026,11 +1030,10 @@ async def test_federation_managed_agent_actions_return_conflict(route, kwargs, h
     acl.delete_acl_entries_for_resource.assert_not_awaited()
 
 
-def test_wellknown_probe_rejects_invalid_url_before_fetch(agent_write_client: TestClient) -> None:
+@pytest.mark.parametrize("url", _INVALID_AGENT_URLS)
+def test_wellknown_probe_rejects_invalid_url_before_fetch(agent_write_client: TestClient, url: str) -> None:
     service = agent_write_client.app.state.container.a2a_agent_service
-    response = agent_write_client.get(
-        "/api/v1/agents/.well-known/agent-cards", params={"url": "ftp://agent.example.com"}
-    )
+    response = agent_write_client.get("/api/v1/agents/.well-known/agent-cards", params={"url": url})
 
     assert response.status_code == 422
     assert response.json()["detail"].startswith("url:")
