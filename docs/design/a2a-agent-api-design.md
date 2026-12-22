@@ -261,7 +261,7 @@ The `wellKnown` object contains sync status only (no URL):
 - `path` (required, string): Unique registry path identifier. Input may contain slashes (e.g., `/code-reviewer` or `/team/a2a/code-reviewer`) but is normalized and stored as a slash-free slug (e.g., `code-reviewer` or `team-a2a-code-reviewer`). The value `/` is invalid and returns `400 Bad Request`.
 - `title` (required, string): Display title for the agent in the registry (stored in `config.title`)
 - `description` (optional, string): Description of the agent for the registry (stored in `config.description`)
-- `url` (required, string): Agent endpoint URL - the agent card will be automatically fetched from `{url}/.well-known/agent-card.json`
+- `url` (required, string) must be an absolute `http` or `https` URL of at most 2083 characters. Invalid input returns `422 Unprocessable Entity` before the registry fetches the agent card.
 - `type` (required, string): Transport type - must be one of: `jsonrpc`, `grpc`, `http_json`
 
 **Data Storage Structure**:
@@ -334,8 +334,9 @@ The `wellKnown` object contains sync status only (no URL):
 - User-provided configuration is stored separately in `config` field
 
 **Error**:
-- `400` Validation error, invalid transport type, invalid path (including `/`), or failed to fetch agent card from URL
+- `400` Invalid transport type, invalid path (including `/`), or URL blocked by the outbound network policy
 - `409` Path already exists, including when another input normalizes to the same slash-free path
+- `422` Missing, malformed, unsupported, or overlong URL
 
 ---
 
@@ -363,7 +364,7 @@ Federation-managed agents return `409` with `detail.error = "federated_resource_
 - `path` (string): Update the registry path. Input may contain slashes, but the stored/returned value is normalized to a slash-free slug. The value `/` is invalid and returns `400 Bad Request`.
 - `title` (string): Update the display title (stored in `config.title`)
 - `description` (string): Update the description (stored in `config.description`)
-- `url` (string): Update the agent endpoint URL
+- `url` (string or `null`) must be an absolute `http` or `https` URL of at most 2083 characters when set. Omit it or send `null` to keep the current URL. Invalid input returns `422 Unprocessable Entity`.
 - `type` (string): Update the transport type - must be one of: `jsonrpc`, `grpc`, `http_json`
 - `enabled` (boolean): Update the enabled state
 
@@ -439,10 +440,11 @@ Federation-managed agents return `409` with `detail.error = "federated_resource_
 - User-provided configuration is stored separately in `config` field
 
 **Error**:
-- `400` Validation error, invalid transport type, invalid path (including `/`), or failed to fetch agent card from new URL
+- `400` Invalid transport type, invalid path (including `/`), or URL blocked by the outbound network policy
 - `404` Agent not found
 - `403` Access denied
 - `409` New path conflicts with existing agent, including when another input normalizes to the same slash-free path
+- `422` Malformed, unsupported, or overlong URL
 
 **Permission**: Requires EDIT permission
 
@@ -697,7 +699,7 @@ Federation-managed agents return `409` with `detail.error = "federated_resource_
 **Description**: Fetch and validate agent card from a remote A2A agent URL. This endpoint is used during agent creation (before ID is assigned) to validate and preview the agent card from the provided URL. It uses the A2A SDK to fetch and validate the card from the remote agent's `.well-known/agent-card.json` endpoint.
 
 **Query Parameters**:
-- `url` (required, string): The base URL of the A2A agent to fetch card from (e.g., `https://example.com/agents/code-reviewer`)
+- `url` (required, string) must be an absolute `http` or `https` base URL of at most 2083 characters. Invalid input returns `422 Unprocessable Entity` before the registry fetches the agent card.
 
 **Example Request**:
 ```
@@ -755,11 +757,8 @@ Content-Type: application/json
 
 **Implementation**:
 ```python
-# Fetch and validate from remote URL using SDK
-async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
-    resolver = A2ACardResolver(base_url=url, httpx_client=client)
-    agent_card = await resolver.get_agent_card()
-
+# The service checks the outbound policy before fetching the card.
+agent_card = await a2a_agent_service._fetch_agent_card_from_url(str(url))
 agent_card_data = agent_card.model_dump(mode="json", exclude_none=True, by_alias=True)
 ```
 
@@ -770,9 +769,12 @@ agent_card_data = agent_card.model_dump(mode="json", exclude_none=True, by_alias
 - URL validation: Verify the agent URL is accessible and valid
 
 **Error Responses**:
-- `400 Bad Request`: Invalid URL format
-- `404 Not Found`: Agent card not found at the provided URL
-- `500 Internal Server Error`: Failed to fetch or parse agent card from remote URL
+- `400 Bad Request` if the outbound network policy blocks the URL
+- `404 Not Found` if there is no agent card at the provided URL
+- `422 Unprocessable Entity` if the URL is missing, malformed, unsupported, or too long
+- `500 Internal Server Error` for an unexpected registry error
+- `502 Bad Gateway` if the upstream returns an error or an invalid card
+- `503 Service Unavailable` if the registry cannot reach the upstream
 
 **Permission**: No specific resource permission required (uses authenticated user context only)
 

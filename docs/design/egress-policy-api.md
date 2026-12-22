@@ -16,6 +16,8 @@ This document describes the HTTP error responses returned by server, agent and O
 | `POST /api/v1/agents/{agent_id}/wellknown` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
 | `POST /api/v1/agents/{agent_id}/refresh` | `400 Bad Request` | `{"detail": {"error": "invalid_request", "message": "<message>"}}` |
 
+For agent creation, updates, and the agent card preview (`GET /api/v1/agents/.well-known/agent-cards`), request validation runs before the outbound network policy. A submitted `url` with a non-HTTP(S) scheme, a missing host, or more than 2083 characters returns `422 Unprocessable Entity` with a string `detail`. The outbound policy still rejects otherwise valid URLs containing credentials with `400 Bad Request`.
+
 For A2A agent routes, both the discovery base URL and every invocation URL advertised in the fetched agent card (`url` and `additionalInterfaces[].url`) are validated before the card is stored or returned.
 
 ## Fixed 400 Error Messages

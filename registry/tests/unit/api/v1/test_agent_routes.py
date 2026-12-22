@@ -7,12 +7,14 @@ import pytest
 from beanie import PydanticObjectId
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pydantic import HttpUrl
 from pymongo.errors import OperationFailure, PyMongoError
 
 from registry.api.v1.a2a.agent_routes import (
     create_agent,
     delete_agent,
     get_agent_stats,
+    get_agent_wellknown_card,
     list_agents,
     refresh_agent_capabilities,
     sync_wellknown,
@@ -911,6 +913,28 @@ def agent_write_client(test_client: TestClient, sample_user_context: dict) -> Te
 
 
 @pytest.mark.parametrize(
+    ("method", "path", "operation"),
+    [
+        ("POST", "/api/v1/agents", "create_agent"),
+        ("PATCH", "/api/v1/agents/0123456789abcdef01234567", "update_agent"),
+    ],
+)
+@pytest.mark.parametrize(
+    "url", ["ftp://agent.example.com", pytest.param("https://example.invalid/".ljust(2084, "a"), id="overlong")]
+)
+def test_agent_write_rejects_invalid_url_before_service(
+    agent_write_client: TestClient, method: str, path: str, operation: str, url: str
+) -> None:
+    service = agent_write_client.app.state.container.a2a_agent_service
+    body = {"path": "agent", "title": "Agent", "type": "jsonrpc", "url": url}
+    response = agent_write_client.request(method, path, json=body)
+
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("url:")
+    getattr(service, operation).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
     ("method", "suffix", "body", "operation"),
     [
         ("PATCH", "", {"title": "New title"}, "update_agent"),
@@ -1000,6 +1024,32 @@ async def test_federation_managed_agent_actions_return_conflict(route, kwargs, h
     agent.delete.assert_not_awaited()
     fetch.assert_not_awaited()
     acl.delete_acl_entries_for_resource.assert_not_awaited()
+
+
+def test_wellknown_probe_rejects_invalid_url_before_fetch(agent_write_client: TestClient) -> None:
+    service = agent_write_client.app.state.container.a2a_agent_service
+    response = agent_write_client.get(
+        "/api/v1/agents/.well-known/agent-cards", params={"url": "ftp://agent.example.com"}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("url:")
+    service._fetch_agent_card_from_url.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wellknown_probe_does_not_expose_url_or_exception(caplog: pytest.LogCaptureFixture) -> None:
+    service = MagicMock(spec=A2AAgentService)
+    service._fetch_agent_card_from_url.side_effect = RuntimeError("CANARY-SDK")
+    url = "https://example.invalid/CANARY-PATH?token=CANARY-TOKEN"
+    with pytest.raises(HTTPException) as exc:
+        await get_agent_wellknown_card(HttpUrl(url), service)
+
+    service._fetch_agent_card_from_url.assert_awaited_once_with(url)
+    assert exc.value.status_code == 500
+    assert "RuntimeError" in caplog.text
+    assert "CANARY" not in caplog.text
+    assert "CANARY" not in str(exc.value.detail)
 
 
 def test_wellknown_probe_502_omits_secret_upstream_json(test_client: TestClient) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,9 +14,11 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from registry.schemas.a2a_agent_api_schemas import AgentCreateRequest, AgentUpdateRequest
 from registry.services.a2a_agent_service import A2AAgentService, _normalize_config_url
 from registry.services.background_task_tracker import TrackerShutdownError
+from registry_pkgs.core.egress import EgressDeniedError
 from registry_pkgs.core.exceptions import (
     A2AAgentCardNotFoundException,
     A2AAgentCardTransportException,
+    A2AAgentCardUpstreamException,
     ConcurrentModificationException,
     EmbeddingReindexInProgressException,
 )
@@ -347,8 +350,11 @@ async def test_update_agent_normalizes_existing_config_url_when_unchanged(guarde
 
 
 @pytest.mark.asyncio
-async def test_update_agent_refetches_changed_card_url(guarded_write: AsyncMock):
+async def test_update_agent_refetches_changed_card_url(
+    guarded_write: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
     service = _service()
+    caplog.set_level(logging.INFO, logger="registry.services.a2a_agent_service")
     old_card = SimpleNamespace(
         name="Test Agent",
         description="old desc",
@@ -390,6 +396,9 @@ async def test_update_agent_refetches_changed_card_url(guarded_write: AsyncMock)
         await service.update_agent(agent_id=str(PydanticObjectId()), data=AgentUpdateRequest(url=updated_card.url))
 
     fetch.assert_awaited_once_with("https://new-agent.example.com")
+    assert "URL changed" in caplog.text
+    assert old_card.url not in caplog.text
+    assert updated_card.url not in caplog.text
     assert fake_agent.card is updated_card
     assert fake_agent.config.url == "https://new-agent.example.com"
     guarded_write.assert_awaited_once()
@@ -547,6 +556,21 @@ async def test_create_agent_propagates_database_error():
 
 
 @pytest.mark.asyncio
+async def test_create_agent_does_not_log_credentials_before_egress_check(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="registry.services.a2a_agent_service")
+    data = AgentCreateRequest(
+        path="agent", title="Agent", type="jsonrpc", url="https://user:CANARY-PASS@example.invalid/?token=CANARY-TOKEN"
+    )
+    with (
+        patch.object(A2AAgent, "find_one", AsyncMock(return_value=None)),
+        pytest.raises(EgressDeniedError, match="credentials"),
+    ):
+        await _service().create_agent(data, user_id=str(PydanticObjectId()))
+
+    assert "CANARY" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_create_agent_propagates_agent_card_error():
     """Agent-card fetch failures reach the route unwrapped, so it can map them to 404/502/503."""
     service = _service()
@@ -698,12 +722,16 @@ async def test_agent_write_conflict_propagates_without_retry_or_vector_sync(
     [
         (A2AAgentCardTransportException("timeout"), False, "HTTP error: timeout"),
         (A2AAgentCardNotFoundException("missing"), PyMongoError("unavailable"), "missing"),
-        (RuntimeError("invalid response"), True, "invalid response"),
+        (RuntimeError("CANARY-INTERNAL"), True, "Well-known sync failed (RuntimeError)"),
     ],
     ids=["guard-miss", "database-error", "status-written"],
 )
 async def test_sync_wellknown_records_only_failure_status_and_preserves_original_error(
-    card_error: Exception, status_write: bool | Exception, expected_message: str, guarded_write: AsyncMock
+    card_error: Exception,
+    status_write: bool | Exception,
+    expected_message: str,
+    guarded_write: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     service = _service()
     agent = _managed_card_agent(config=AgentConfig(title="Weather", type="jsonrpc", url="https://agent.example.com"))
@@ -728,7 +756,35 @@ async def test_sync_wellknown_records_only_failure_status_and_preserves_original
     )
     assert agent.wellKnown.lastSyncStatus == "failed"
     assert agent.wellKnown.syncError == expected_message
+    assert "CANARY" not in caplog.text
     schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_failure_omits_card_url_and_sdk_message(
+    guarded_write: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = _managed_card_agent()
+    agent.card.url = "https://example.invalid/CANARY-PATH?token=CANARY-TOKEN"
+    agent.wellKnown = WellKnownConfig(enabled=True)
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(side_effect=A2AClientHTTPError(502, "CANARY-SDK"))
+
+    with (
+        patch.object(A2AAgent, "get", return_value=agent),
+        patch("registry.services.a2a_agent_service.validate_egress_url", AsyncMock()),
+        patch("registry.services.a2a_agent_service.guarded_a2a_client", return_value=_AsyncCM(object())),
+        patch("registry.services.a2a_agent_service.A2ACardResolver", return_value=resolver),
+        pytest.raises(A2AAgentCardUpstreamException) as exc,
+    ):
+        await _service().sync_wellknown(str(agent.id))
+
+    assert "falling back to card.url" in caplog.text
+    assert "upstream returned HTTP 502" in caplog.text
+    assert "CANARY" not in caplog.text
+    assert "CANARY" not in str(exc.value)
+    assert agent.wellKnown.syncError == str(exc.value)
+    guarded_write.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +800,9 @@ async def test_sync_wellknown_records_only_failure_status_and_preserves_original
         ("https://agent.example.com/.well-known/agent-card.json", "https://agent.example.com"),
         ("https://agent.example.com/.well-known/agent.json/", "https://agent.example.com"),
         ("https://agent.example.com/.well-known", "https://agent.example.com"),
+        ("https://x.example/.well-knownish/x/.well-known/agent.json", "https://x.example/.well-knownish/x"),
+        ("https://x.example/.well-known/a/.well-known/b", "https://x.example"),
+        ("https://x.example/.well-known/agent.json?q=1#f", "https://x.example"),
         ("https://agent.example.com/i-just-like-this", "https://agent.example.com/i-just-like-this"),
         ("https://api.example.com/.well-known-data/v1", "https://api.example.com/.well-known-data/v1"),
         (
@@ -752,8 +811,20 @@ async def test_sync_wellknown_records_only_failure_status_and_preserves_original
         ),
     ],
 )
-def test_normalize_config_url(raw: str, expected: str):
+def test_normalize_config_url(raw: str, expected: str) -> None:
     assert _normalize_config_url(raw) == expected
+
+
+def test_normalize_config_url_handles_long_multiline_suffix_in_linear_time() -> None:
+    root = "https://example.invalid"
+    url = root + "/.well-known/a" * 20_000 + "\n!"
+
+    start = time.perf_counter()
+    result = _normalize_config_url(url)
+    elapsed = time.perf_counter() - start
+
+    assert result == root
+    assert elapsed < 1.0
 
 
 @pytest.mark.asyncio
@@ -984,7 +1055,7 @@ async def test_sync_wellknown_persists_marker_in_same_write_and_schedules_full_r
 
 
 @pytest.mark.asyncio
-async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json():
+async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json(caplog: pytest.LogCaptureFixture) -> None:
     import socket
 
     from registry_pkgs.core import a2a_http, egress
@@ -1010,13 +1081,16 @@ async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json():
         patch("registry.services.a2a_agent_service.guarded_a2a_client", side_effect=make_client),
         pytest.raises(A2AAgentCardParseException) as exc_info,
     ):
-        await service._resolve_agent_card_with_fallback(base_url="https://agent.example.com", timeout_seconds=5.0)
+        await service._resolve_agent_card_with_fallback(
+            base_url="https://agent.example.com/CANARY-PATH?token=CANARY-TOKEN", timeout_seconds=5.0
+        )
 
     msg = str(exc_info.value)
     assert "upstream returned an invalid response" in msg
-    assert "ASIA-CANARY" not in msg
-    assert "CANARY-SECRET" not in msg
+    assert "CANARY" not in msg
     assert "SecretAccessKey" not in msg
+    assert "upstream returned an invalid response" in caplog.text
+    assert "CANARY" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1024,7 +1098,6 @@ async def test_blocked_card_invocation_url_rejected_in_fetch_and_sync():
     import socket
 
     from registry_pkgs.core import a2a_http, egress
-    from registry_pkgs.core.egress import EgressDeniedError
 
     service = _service()
     card_payload = {
@@ -1084,7 +1157,6 @@ async def test_blocked_card_additional_interface_url_rejected():
     import socket
 
     from registry_pkgs.core import a2a_http, egress
-    from registry_pkgs.core.egress import EgressDeniedError
 
     service = _service()
     card_payload = {

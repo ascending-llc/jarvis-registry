@@ -13,8 +13,10 @@ from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse
+from pydantic import HttpUrl
 
 from registry.auth.dependencies import CurrentUser
+from registry.constants import AGENT_CARD_ERRORS
 from registry.core.telemetry_decorators import track_registry_operation
 from registry.deps import get_a2a_agent_service, get_acl_service
 from registry.schemas.a2a_agent_api_schemas import (
@@ -34,9 +36,7 @@ from registry.schemas.a2a_agent_api_schemas import (
 from registry_pkgs.core.egress import EgressDeniedError
 from registry_pkgs.core.exceptions import (
     A2AAgentCardNotFoundException,
-    A2AAgentCardParseException,
     A2AAgentCardTransportException,
-    A2AAgentCardUpstreamException,
     ConcurrentModificationException,
     EmbeddingReindexInProgressException,
     FederatedResourceReadOnlyException,
@@ -76,15 +76,6 @@ def check_admin_permission(user_context: dict) -> bool:
     """
     scopes = user_context.get("scopes", [])
     return "mcp-registry-admin" in scopes
-
-
-# Agent-card fetch failures raised by A2AAgentService whenever it fetches a remote agent card.
-AGENT_CARD_ERRORS = (
-    A2AAgentCardNotFoundException,
-    A2AAgentCardTransportException,
-    A2AAgentCardUpstreamException,
-    A2AAgentCardParseException,
-)
 
 
 def agent_card_http_error(exc: Exception) -> HTTPException:
@@ -368,14 +359,13 @@ async def create_agent(
         )
 
     except HTTPException:
-        logger.exception("HTTPException in create_agent")
         raise
     except Exception as e:
-        logger.error(f"Error creating agent: {e}", exc_info=True)
+        logger.error("Error creating agent (%s)", type(e).__name__)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while creating agent"),
-        )
+        ) from e
 
 
 @router.patch(
@@ -449,12 +439,11 @@ async def update_agent(
         )
 
     except HTTPException:
-        logger.exception("HTTPException in update_agent")
         raise
     except Exception as e:
         if is_transient_transaction_error(e):
             raise concurrent_modification_error(ConcurrentModificationException(_TRANSACTION_CONFLICT_MESSAGE)) from e
-        logger.error(f"Error updating agent {agent_id}: {e}", exc_info=True)
+        logger.error("Error updating agent %s (%s)", agent_id, type(e).__name__)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while updating agent"),
@@ -722,13 +711,13 @@ async def refresh_agent_capabilities(
         # Re-raise HTTPException as-is (e.g., from ACL permission checks)
         raise
     except Exception as e:
-        logger.error(f"Error refreshing capabilities for agent {agent_id}: {e}", exc_info=True)
+        logger.error("Error refreshing capabilities for agent %s (%s)", agent_id, type(e).__name__)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(
                 ErrorCode.INTERNAL_ERROR, "Internal server error while refreshing agent capabilities"
             ),
-        )
+        ) from e
 
 
 @router.post(
@@ -799,11 +788,11 @@ async def sync_wellknown(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error syncing well-known for agent {agent_id}: {e}", exc_info=True)
+        logger.error("Error syncing well-known for agent %s (%s)", agent_id, type(e).__name__)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while syncing well-known"),
-        )
+        ) from e
 
 
 @router.get(
@@ -812,7 +801,7 @@ async def sync_wellknown(
     description="Get agent card from well-known endpoint by URL following A2A protocol",
 )
 async def get_agent_wellknown_card(
-    url: Annotated[str, Query(description="The A2A agent URL to fetch card from")],
+    url: Annotated[HttpUrl, Query(description="The A2A agent URL to fetch card from")],
     a2a_agent_service: A2AAgentService = Depends(get_a2a_agent_service),
 ) -> JSONResponse:
     """
@@ -825,7 +814,7 @@ async def get_agent_wellknown_card(
     """
     try:
         # Use service layer method with built-in egress validation and fallback logic
-        agent_card = await a2a_agent_service._fetch_agent_card_from_url(url)
+        agent_card = await a2a_agent_service._fetch_agent_card_from_url(str(url))
 
         # Convert agent card to dict
         agent_card_data = agent_card.model_dump(mode="json", exclude_none=True, by_alias=True)
@@ -835,7 +824,6 @@ async def get_agent_wellknown_card(
             "Content-Type": "application/json",
         }
 
-        logger.info(f"Successfully fetched and returned agent card from URL: {url}")
         return JSONResponse(content=agent_card_data, headers=headers)
 
     except EgressDeniedError as e:
@@ -848,8 +836,8 @@ async def get_agent_wellknown_card(
     except AGENT_CARD_ERRORS as e:
         raise agent_card_http_error(e) from e
     except Exception as e:
-        logger.error(f"Error getting well-known agent card from URL {url}: {e}", exc_info=True)
+        logger.error("Error getting well-known agent card (%s)", type(e).__name__)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=create_error_detail(ErrorCode.INTERNAL_ERROR, f"Failed to fetch agent card from {url}"),
-        )
+            detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Failed to fetch agent card"),
+        ) from e

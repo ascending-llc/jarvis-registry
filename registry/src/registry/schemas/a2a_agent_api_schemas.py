@@ -87,7 +87,7 @@ class AgentCreateRequest(APIBaseModel):
     )
     title: str = Field(description="Agent title")
     description: str | None = Field(None, description="Agent description")
-    url: HttpUrl | str = Field(description="Agent endpoint URL - agent card will be fetched from this URL")
+    url: HttpUrl = Field(description="Agent endpoint URL - agent card will be fetched from this URL")
     type: str = Field(description="Transport type: jsonrpc, grpc, http_json")
 
 
@@ -101,7 +101,7 @@ class AgentUpdateRequest(APIBaseModel):
     )
     title: str | None = Field(None, description="Agent title")
     description: str | None = Field(None, description="Agent description")
-    url: HttpUrl | str | None = Field(None, description="Agent endpoint URL - agent card will be fetched from this URL")
+    url: HttpUrl | None = Field(None, description="Agent endpoint URL - agent card will be fetched from this URL")
     type: str | None = Field(None, description="Transport type: jsonrpc, grpc, http_json")
     enabled: bool | None = Field(None, description="Whether agent is enabled")
 
