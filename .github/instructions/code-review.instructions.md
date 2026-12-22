@@ -8,6 +8,7 @@ description: "Code review behaviour for Jarvis Registry: duplicate code and code
 
 `AGENTS.md` defines the workspace boundaries and conventions. Do not restate them in comments; use them.
 This file only adds how to report problems in a review.
+The `AGENTS.md` section "Design and Review Discussions" is for live sessions with a developer and does not apply here: do not ask which mode to use, do not wait for answers, do not rank issues by severity, and do not offer lettered options.
 Write a comment only if you can give the file and the line.
 Write one problem in each comment.
 
