@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block extrahead %}
+  {{ super() }}
+  {% if page and page.canonical_url %}
+    {% set description = page.meta.description or config.site_description %}
+    {% set image = page.meta.image or "img/overall-architecture.jpg" %}
+    {% set image_url = config.site_url | trim('/') ~ '/' ~ image | trim('/') %}
+    {% set title = page.meta.title or page.title | striptags %}
+    <meta property="og:type" content="{{ 'article' if page.meta.schema_type else 'website' }}">
+    <meta property="og:site_name" content="{{ config.site_name | e }}">
+    <meta property="og:title" content="{% if title and not page.is_homepage %}{{ title | e }} - {% endif %}{{ config.site_name | e }}">
+    <meta property="og:url" content="{{ page.canonical_url | e }}">
+    <meta property="og:description" content="{{ description | e }}">
+    <meta property="og:image" content="{{ image_url | e }}">
+    {% if page.meta.image_alt %}
+      <meta property="og:image:alt" content="{{ page.meta.image_alt | e }}">
+    {% elif not page.meta.image %}
+      <meta property="og:image:alt" content="Jarvis Registry architecture overview">
+    {% endif %}
+    <meta name="twitter:card" content="summary_large_image">
+    {% if page.meta.schema_type %}
+      <script type="application/ld+json">
+        {{ {
+          "@context": "https://schema.org",
+          "@type": page.meta.schema_type,
+          "headline": title,
+          "description": description,
+          "url": page.canonical_url,
+          "image": image_url,
+          "author": {"@type": "Organization", "name": config.site_author},
+          "isPartOf": {"@type": "WebSite", "name": config.site_name, "url": config.site_url}
+        } | tojson }}
+      </script>
+    {% endif %}
+  {% endif %}
+{% endblock %}
