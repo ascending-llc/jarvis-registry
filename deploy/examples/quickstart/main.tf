@@ -19,6 +19,7 @@ module "registry" {
   namespace                      = var.namespace
   domain                         = var.domain
   certificate_arn                = var.certificate_arn
+  hsts_header_value              = var.hsts_header_value
   ingress_class_name             = module.eks_cluster.ingress_class_name
   chart_version                  = var.chart_version
   chart_path                     = var.chart_path

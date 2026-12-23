@@ -44,6 +44,12 @@ variable "certificate_arn" {
   type        = string
 }
 
+variable "hsts_header_value" {
+  description = "Optional Strict-Transport-Security value for the standalone HTTPS listener."
+  type        = string
+  default     = ""
+}
+
 variable "chart_version" {
   description = "Published jarvis-registry Helm chart version (ignored when chart_path is set)."
   type        = string

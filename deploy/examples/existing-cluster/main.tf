@@ -22,6 +22,7 @@ module "registry" {
   domain                         = var.domain
   ingress_class_name             = var.ingress_class_name
   certificate_arn                = var.certificate_arn
+  hsts_header_value              = var.hsts_header_value
   alb_group_name                 = var.alb_group_name
   alb_group_order                = var.alb_group_order
   alb_join_existing              = var.alb_join_existing

@@ -21,6 +21,9 @@ locals {
       var.certificate_arn != "" ? {
         "alb.ingress.kubernetes.io/certificate-arn" = var.certificate_arn
       } : {},
+      var.hsts_header_value != "" ? {
+        "alb.ingress.kubernetes.io/listener-attributes.HTTPS-443" = "routing.http.response.strict_transport_security.header_value=${var.hsts_header_value}"
+      } : {},
       var.alb_group_name != "" ? {
         "alb.ingress.kubernetes.io/group.name"  = var.alb_group_name
         "alb.ingress.kubernetes.io/group.order" = tostring(var.alb_group_order)

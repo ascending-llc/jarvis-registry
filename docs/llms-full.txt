@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-22T17:47:42Z
+Last updated: 2026-12-23T06:21:58Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -1602,6 +1602,30 @@ On **Azure**, Terraform modules cover AWS only; Azure installs configure the Hel
 - `registry.mongodb.enabled`, `registry.redis.enabled`, `registry.weaviate.enabled`
 - `registry.extraEnv` or Key Vault entries for service URLs and AI Foundry settings
 
+#### Dedicated hostname and HTTP Strict Transport Security (HSTS)
+
+Serve Registry and Chat on a dedicated subdomain such as `jarvis.client.com`. HSTS covers every path on the hostname, including `/gateway` and `/auth`. Keep the HTTP-to-HTTPS redirect because browsers learn the policy only after receiving a valid HTTPS response.
+
+Once HTTPS works, enable HSTS where TLS terminates. Check every hostname on the listener first, since the ALB adds the header to all of its responses.
+
+- **Standalone AWS ALB** — Set `hsts_header_value = "max-age=300"` in Terraform. The default `""` omits the annotation. A configured domain and certificate are required.
+
+    If your custom Helm values already set `alb.ingress.kubernetes.io/listener-attributes.HTTPS-443`, enabling `hsts_header_value` replaces the entire annotation. To preserve other listener attributes, leave `hsts_header_value` empty and add `routing.http.response.strict_transport_security.header_value=max-age=300` to the existing comma-separated list.
+
+- **Shared AWS ALB** — Leave `hsts_header_value` empty. Set the following annotation once on the primary (Chat) Ingress, even if several environments share the listener.
+
+  ```yaml
+  alb.ingress.kubernetes.io/listener-attributes.HTTPS-443: routing.http.response.strict_transport_security.header_value=max-age=300
+  ```
+
+- **Azure** — Set `Strict-Transport-Security` at Application Gateway for Containers or the gateway that terminates TLS.
+
+For a self-managed AWS Load Balancer Controller, verify that the running controller image is [v2.10.1](https://github.com/kubernetes-sigs/aws-load-balancer-controller/releases/tag/v2.10.1) or later for [HTTPS listener attributes](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/ingress/annotations/#listener-attributes). Check that the controller's IAM role allows `elasticloadbalancing:DescribeListenerAttributes` and `elasticloadbalancing:ModifyListenerAttributes` on the target listener. For EKS Auto Mode, check whether `IngressClassParams.spec.listeners` overrides the annotation.
+
+Start with `max-age=300` (five minutes). After a full day without HTTPS issues, increase it to `max-age=31536000` (one year). Omit `preload`. Use `includeSubDomains` only if you control every subdomain below the hostname and all of them support HTTPS. Never use it on an apex domain shared with other services.
+
+To withdraw the policy, serve `max-age=0` over valid HTTPS. Removing the annotation alone does not clear a browser's cached policy.
+
 ### 5.4 Outbound Network Policy
 
 Jarvis Registry enforces a configurable outbound network policy on all user-registered MCP servers, A2A agents and their OAuth endpoints (in both `registry-backend` and `registry-workflow-worker`).
@@ -1656,6 +1680,8 @@ After the Helm release is deployed, read the **Application Gateway for Container
 - [ ] All `jarvis-registry-*` Deployments in the target namespace are **Available** (`kubectl rollout status`)
 - [ ] `deploy/scripts/smoke-test.sh https://<your-domain>` passes all three checks (`/gateway/`, `/gateway/api/auth/config`, `/.well-known/openid-configuration`)
 - [ ] HTTPS is accessible on the domain with a valid TLS certificate
+- [ ] If HSTS is enabled on AWS, `aws elbv2 describe-listener-attributes --listener-arn "$LISTENER_ARN"` shows the expected `routing.http.response.strict_transport_security.header_value` on HTTPS 443 with no embedded quotes.
+- [ ] If HSTS is enabled, `curl -sSI https://<domain>/gateway/ | grep -i '^strict-transport-security:'` returns exactly one header with the configured value and no extra quotes. Verify the same header on the auth endpoint with `curl -sS -D - -o /dev/null https://<domain>/auth/oauth2/providers | grep -i '^strict-transport-security:'` (GET).
 - [ ] Users can sign in via Entra ID or Google Workspace
 - [ ] [MCP servers and agents](https://exploreagentic.ai/) are visible and discoverable in the Registry UI
 
