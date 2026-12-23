@@ -304,6 +304,11 @@ run "domain_without_alb_group_sets_certificate_and_no_group_name" {
   }
 
   assert {
+    condition     = !contains(keys(yamldecode(helm_release.registry.values[0]).registry.ingress.annotations), "alb.ingress.kubernetes.io/listener-attributes.HTTPS-443")
+    error_message = "Standalone Ingress must omit HTTPS listener attributes by default."
+  }
+
+  assert {
     condition     = local.seeded_weaviate_settings.ENABLE_MODULES == "text2vec-aws"
     error_message = "Seeded secret must enable Weaviate's text2vec-aws module (Registry's default vectorizer)."
   }
@@ -404,10 +409,120 @@ run "alb_join_existing_emits_only_per_ingress_annotations" {
         "alb.ingress.kubernetes.io/subnets",
         "alb.ingress.kubernetes.io/ssl-redirect",
         "alb.ingress.kubernetes.io/certificate-arn",
+        "alb.ingress.kubernetes.io/listener-attributes.HTTPS-443",
       ] : !contains(keys(yamldecode(helm_release.registry.values[0]).registry.ingress.annotations), forbidden)
     ])
-    error_message = "alb_join_existing = true must not emit scheme, subnets, ssl-redirect, or certificate-arn."
+    error_message = "Joined Ingress must leave ALB and HTTPS listener settings to the primary Ingress."
   }
+}
+
+run "standalone_hsts_applies_only_to_https" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=31536000"
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/listener-attributes.HTTPS-443"] == "routing.http.response.strict_transport_security.header_value=max-age=31536000"
+    error_message = "Expected the exact HSTS value on the standalone HTTPS listener."
+  }
+
+  assert {
+    condition = (
+      !contains(keys(yamldecode(helm_release.registry.values[0]).registry.ingress.annotations), "alb.ingress.kubernetes.io/listener-attributes.HTTP-80") &&
+      yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/ssl-redirect"] == "443"
+    )
+    error_message = "HTTP must still redirect to HTTPS without setting listener attributes."
+  }
+}
+
+run "standalone_hsts_preserves_explicit_include_subdomains" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=31536000; includeSubDomains"
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/listener-attributes.HTTPS-443"] == "routing.http.response.strict_transport_security.header_value=max-age=31536000; includeSubDomains"
+    error_message = "The HTTPS listener must preserve the exact HSTS directives supplied by the caller."
+  }
+}
+
+run "alb_group_owner_can_clear_hsts" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    alb_group_name    = "group"
+    hsts_header_value = "max-age=0"
+  }
+
+  assert {
+    condition     = yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/listener-attributes.HTTPS-443"] == "routing.http.response.strict_transport_security.header_value=max-age=0"
+    error_message = "The group owner must be able to send max-age=0 to clear HSTS."
+  }
+}
+
+run "hsts_on_joined_alb_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "jarvis.example.com"
+    alb_group_name    = "group"
+    alb_join_existing = true
+    hsts_header_value = "max-age=300"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_without_domain_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = ""
+    hsts_header_value = "max-age=300"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_without_leading_max_age_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "includeSubDomains; max-age=300"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_with_non_numeric_max_age_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=abc"
+  }
+
+  expect_failures = [var.hsts_header_value]
 }
 
 run "irsa_trust_condition_and_helm_defaults" {

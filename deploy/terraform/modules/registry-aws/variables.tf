@@ -216,6 +216,28 @@ variable "certificate_arn" {
   }
 }
 
+variable "hsts_header_value" {
+  description = "Exact Strict-Transport-Security value for the standalone HTTPS listener, e.g. max-age=31536000. Leave empty to omit it. Use includeSubDomains only if you control every subdomain under the configured host."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.hsts_header_value == "" || can(regex("^max-age=[0-9]+", var.hsts_header_value))
+    error_message = "hsts_header_value must start with max-age= followed by digits."
+  }
+
+  validation {
+    condition     = var.hsts_header_value == "" || var.domain != ""
+    error_message = "Set domain before enabling hsts_header_value."
+  }
+
+  validation {
+    condition     = var.hsts_header_value == "" || !local.alb_join_mode
+    error_message = "For a shared ALB, configure HSTS on the primary Ingress and leave hsts_header_value empty."
+  }
+}
+
 variable "alb_group_name" {
   description = "AWS Load Balancer Controller IngressGroup name (for self-managed AWS Load Balancer Controller only; EKS Auto Mode configures groups via IngressClassParams, not annotations)."
   type        = string

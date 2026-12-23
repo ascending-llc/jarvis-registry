@@ -77,6 +77,12 @@ variable "certificate_arn" {
   default     = ""
 }
 
+variable "hsts_header_value" {
+  description = "Optional Strict-Transport-Security value for the standalone HTTPS listener."
+  type        = string
+  default     = ""
+}
+
 variable "alb_group_name" {
   description = "Self-managed AWS Load Balancer Controller IngressGroup name to join an existing ALB."
   type        = string

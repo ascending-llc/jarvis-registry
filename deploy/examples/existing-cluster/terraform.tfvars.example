@@ -10,11 +10,14 @@ create_databases = false
 seed_secret      = false
 
 # Join Chat's existing IngressGroup ALB on a self-managed AWS Load Balancer Controller.
-# With alb_join_existing = true, scheme/listen-ports/certificate-arn stay on Chat's Ingress.
+# With alb_join_existing = true, Chat's Ingress owns the scheme, certificate and HTTPS listener.
 domain            = "jarvis.example.com"
 alb_group_name    = "group"
 alb_group_order   = 10
 alb_join_existing = true
+
+# Standalone ALB only. In joined mode, configure HSTS on the primary (Chat) Ingress.
+# hsts_header_value = "max-age=31536000"
 
 # Published chart version from oci://ghcr.io/ascending-llc/jarvis-chart/jarvis-registry.
 # Check GitHub Releases for the latest version.
