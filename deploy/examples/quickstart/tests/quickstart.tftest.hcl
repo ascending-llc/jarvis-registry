@@ -86,12 +86,13 @@ run "quickstart_with_local_chart_path" {
   command = plan
 
   variables {
-    region          = "us-east-1"
-    name            = "jarvis-quickstart-test"
-    domain          = "registry.example.com"
-    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
-    chart_path      = "../../helm/jarvis-registry"
-    image_tag       = "asc0.5.21"
+    region            = "us-east-1"
+    name              = "jarvis-quickstart-test"
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=300"
+    chart_path        = "../../helm/jarvis-registry"
+    image_tag         = "asc0.5.21"
     app_secrets = {
       AUTH_PROVIDER                              = "entra"
       ENTRA_TENANT_ID                            = "00000000-0000-0000-0000-000000000000"
@@ -107,6 +108,17 @@ run "quickstart_with_local_chart_path" {
   assert {
     condition     = output.registry_url == "https://registry.example.com/gateway"
     error_message = "Expected quickstart output.registry_url to equal https://registry.example.com/gateway."
+  }
+
+  assert {
+    condition = alltrue([
+      for example in ["quickstart", "existing-cluster"] :
+      can(regex(
+        "(?m)^ *# *hsts_header_value *= *\"${var.hsts_header_value}\" *\r?$",
+        file("${path.module}/../${example}/terraform.tfvars.example")
+      ))
+    ])
+    error_message = "Both examples must show HSTS as an opt-in setting with a five-minute initial max-age."
   }
 
   assert {

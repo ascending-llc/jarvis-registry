@@ -423,11 +423,11 @@ run "standalone_hsts_applies_only_to_https" {
     seed_secret       = false
     domain            = "registry.example.com"
     certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
-    hsts_header_value = "max-age=31536000"
+    hsts_header_value = "max-age=300"
   }
 
   assert {
-    condition     = yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/listener-attributes.HTTPS-443"] == "routing.http.response.strict_transport_security.header_value=max-age=31536000"
+    condition     = yamldecode(helm_release.registry.values[0]).registry.ingress.annotations["alb.ingress.kubernetes.io/listener-attributes.HTTPS-443"] == "routing.http.response.strict_transport_security.header_value=max-age=300"
     error_message = "Expected the exact HSTS value on the standalone HTTPS listener."
   }
 
@@ -520,6 +520,58 @@ run "hsts_with_non_numeric_max_age_fails_validation" {
     domain            = "registry.example.com"
     certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
     hsts_header_value = "max-age=abc"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_with_comma_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=300,other=value"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_with_duplicate_max_age_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=300; max-age=100"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_with_newline_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=123\nabc"
+  }
+
+  expect_failures = [var.hsts_header_value]
+}
+
+run "hsts_with_invalid_max_age_suffix_fails_validation" {
+  command = plan
+
+  variables {
+    seed_secret       = false
+    domain            = "registry.example.com"
+    certificate_arn   = "arn:aws:acm:us-east-1:123456789012:certificate/11111111-1111-1111-1111-111111111111"
+    hsts_header_value = "max-age=300s"
   }
 
   expect_failures = [var.hsts_header_value]

@@ -217,14 +217,14 @@ variable "certificate_arn" {
 }
 
 variable "hsts_header_value" {
-  description = "Exact Strict-Transport-Security value for the standalone HTTPS listener, e.g. max-age=31536000. Leave empty to omit it. Use includeSubDomains only if you control every subdomain under the configured host."
+  description = "Strict-Transport-Security value for the standalone HTTPS listener. Leave empty to omit it or start with max-age=300. Use includeSubDomains only if you control every subdomain under the configured host."
   type        = string
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.hsts_header_value == "" || can(regex("^max-age=[0-9]+", var.hsts_header_value))
-    error_message = "hsts_header_value must start with max-age= followed by digits."
+    condition     = var.hsts_header_value == "" || can(regex("^max-age=[0-9]+(; *(?i:includeSubDomains))?$", var.hsts_header_value))
+    error_message = "hsts_header_value must be empty or max-age=<seconds>, optionally followed by a semicolon and includeSubDomains."
   }
 
   validation {
