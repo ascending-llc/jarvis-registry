@@ -1,0 +1,36 @@
+{
+  "server_name": "battle.training MCP Server",
+  "description": "Hosted Streamable HTTP MCP server for the battle.training AI bot-programming arena (12 keyless read-only inspection tools and 9 bearer-authenticated account, upload, ladder, and payout-wallet tools).",
+  "path": "/battle-training",
+  "proxy_pass_url": "https://api.battle.training/mcp",
+  "supported_transports": ["streamable-http"],
+  "auth_scheme": "none-or-bearer",
+  "tags": ["gaming", "simulation", "ai-bots", "mcp", "streamable-http"],
+  "documentation_url": "https://api.battle.training/llms.txt",
+  "homepage_url": "https://battle.training",
+  "read_only_tools": [
+    "get_started",
+    "controller_api",
+    "get_starter",
+    "get_starter_sub",
+    "get_rules",
+    "get_bot",
+    "get_ladder",
+    "list_matches",
+    "get_match",
+    "list_ladders",
+    "get_cup",
+    "get_live"
+  ],
+  "authenticated_write_tools": [
+    "create_account",
+    "whoami",
+    "create_bot",
+    "set_bot_x",
+    "set_operator_x",
+    "upload_version",
+    "enrol_ladder",
+    "set_payout_wallet",
+    "scrimmage"
+  ]
+}
