@@ -258,12 +258,6 @@ class WorkflowControlService:
                 ),
             )
 
-        if getattr(run, "pending_directive", None) == WorkflowDirective.CANCEL:
-            raise HTTPException(
-                status_code=409,
-                detail="Run has been cancelled and cannot be resolved",
-            )
-
         triggering_user_id = getattr(run, "triggering_user_id", None)
         if triggering_user_id:
             try:
@@ -942,11 +936,7 @@ async def _atomic_write_decision(
     db = MongoDB.get_database()
     collection = db.get_collection(WorkflowRun.get_settings().name)
     raw_result = await collection.update_one(
-        {
-            "_id": run.id,
-            "status": WorkflowRunStatus.AWAITING_APPROVAL.value,
-            "pending_directive": {"$ne": WorkflowDirective.CANCEL.value},
-        },
+        {"_id": run.id, "status": WorkflowRunStatus.AWAITING_APPROVAL.value},
         {"$set": set_payload},
         array_filters=[{"elem.step_id": step_id, "elem.confirmed": None}],
     )
