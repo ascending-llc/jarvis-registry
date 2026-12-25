@@ -122,11 +122,15 @@ describe('getScheduleDisabledReasonMessage', () => {
       ['WORKFLOW_ACCESS_REVOKED', 'alice', 'Disabled because alice lost access to this workflow.'],
       ['WORKFLOW_ACCESS_REVOKED', 'you', 'Disabled because you lost access to this workflow.'],
       ['WORKFLOW_ACCESS_REVOKED', null, 'Disabled because the run-as user lost access to this workflow.'],
-      ['EXECUTOR_ACCESS_REVOKED', 'bob', "Disabled because bob lost access to one of this workflow's tools."],
+      [
+        'EXECUTOR_ACCESS_REVOKED',
+        'bob',
+        "Disabled because one of this workflow's tools is unavailable, or bob lost access to it.",
+      ],
       [
         'EXECUTOR_ACCESS_REVOKED',
         null,
-        "Disabled because the run-as user lost access to one of this workflow's tools.",
+        "Disabled because one of this workflow's tools is unavailable, or the run-as user lost access to it.",
       ],
       ['VERSION_NOT_PINNED', null, 'Select a workflow version and re-enable.'],
       [
@@ -134,7 +138,11 @@ describe('getScheduleDisabledReasonMessage', () => {
         null,
         'Disabled because the pinned workflow version no longer exists. Select another version and re-enable.',
       ],
-      ['WORKFLOW_UNAVAILABLE', null, 'Disabled because this workflow is disabled or no longer available.'],
+      [
+        'WORKFLOW_UNAVAILABLE',
+        null,
+        'Disabled because this workflow was disabled or unavailable when the schedule fired.',
+      ],
       [
         'USER_OFFBOARDED',
         null,
