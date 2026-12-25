@@ -11,6 +11,7 @@ from ...auth.dependencies import CurrentUser
 from ...deps import get_user_offboarding_service
 from ...schemas.errors import (
     CONCURRENT_MODIFICATION_MESSAGE,
+    APIErrorResponse,
     concurrent_modification_error,
     is_transient_transaction_error,
 )
@@ -20,7 +21,11 @@ from ...schemas.user_admin_schemas import (
     SoleOwnerConflictDetail,
     SoleOwnerConflictResponse,
 )
-from ...services.user_offboarding_service import SoleOwnerConflictError, UserOffboardingService
+from ...services.user_offboarding_service import (
+    OffboardingInputError,
+    SoleOwnerConflictError,
+    UserOffboardingService,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/users", tags=["User Administration"])
@@ -30,7 +35,7 @@ def _parse_object_id(raw: str, field_name: str) -> PydanticObjectId:
     try:
         return PydanticObjectId(raw)
     except Exception as exc:
-        raise ValueError(f"Invalid {field_name}") from exc
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name}") from exc
 
 
 @router.delete(
@@ -40,8 +45,12 @@ def _parse_object_id(raw: str, field_name: str) -> PydanticObjectId:
         400: {"description": "Invalid ObjectId, self-offboarding attempt, or invalid transfer_to user."},
         403: {"description": "Caller lacks the users-admin scope or has no user ID."},
         409: {
-            "model": SoleOwnerConflictResponse,
-            "description": "Target user is the sole non-PUBLIC OWNER of one or more Registry resources.",
+            "model": SoleOwnerConflictResponse | APIErrorResponse,
+            "description": (
+                "Either the target user is the sole non-PUBLIC OWNER of one or more Registry resources "
+                "(`detail.soleOwnedResources`; retry with `transfer_to`), or ownership changed concurrently "
+                "(`detail.error` is `concurrent_modification`; retry the same request)."
+            ),
         },
     },
 )
@@ -84,7 +93,7 @@ async def offboard_user(
         raise concurrent_modification_error(exc) from exc
     except HTTPException:
         raise
-    except ValueError as exc:
+    except OffboardingInputError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         if is_transient_transaction_error(exc):

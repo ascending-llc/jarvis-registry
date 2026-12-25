@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from registry.services import user_offboarding_service as module
 from registry.services.user_offboarding_service import (
+    OffboardingInputError,
     OffboardingResult,
     SoleOwnedResourceRef,
     SoleOwnerConflictError,
@@ -210,7 +211,7 @@ async def test_offboard_rejects_self_offboarding(monkeypatch: pytest.MonkeyPatch
     mocks = _wire_collections(monkeypatch)
     service, deps = _make_service()
 
-    with pytest.raises(ValueError, match="cannot offboard themselves"):
+    with pytest.raises(OffboardingInputError, match="cannot offboard themselves"):
         await service.offboard_user(ACTOR_ID, actor_user_id=ACTOR_ID)
 
     mocks["acl_find"].assert_not_called()
@@ -221,7 +222,7 @@ async def test_offboard_rejects_transfer_to_same_user(monkeypatch: pytest.Monkey
     mocks = _wire_collections(monkeypatch)
     service, _ = _make_service()
 
-    with pytest.raises(ValueError, match="transfer_to cannot be the user"):
+    with pytest.raises(OffboardingInputError, match="transfer_to cannot be the user"):
         await service.offboard_user(TARGET_ID, actor_user_id=ACTOR_ID, transfer_to=TARGET_ID)
 
     mocks["user_get"].assert_not_awaited()
@@ -231,7 +232,7 @@ async def test_offboard_rejects_missing_transfer_to_user(monkeypatch: pytest.Mon
     mocks = _wire_collections(monkeypatch, transfer_user_exists=False)
     service, _ = _make_service()
 
-    with pytest.raises(ValueError, match="transfer_to user not found"):
+    with pytest.raises(OffboardingInputError, match="transfer_to user not found"):
         await service.offboard_user(TARGET_ID, actor_user_id=ACTOR_ID, transfer_to=TRANSFER_ID)
 
     mocks["user_get"].assert_awaited_once_with(TRANSFER_ID)
@@ -362,9 +363,9 @@ async def test_full_cascade_order_exact_filters_and_transfer(monkeypatch: pytest
     assert call_log == [
         "acl_find",
         "acl_find",
+        "schedule_update_many",
         "run_find",
         "send_cancel",
-        "schedule_update_many",
         "token_delete_many",
         "key_delete_many",
         "purge_user",

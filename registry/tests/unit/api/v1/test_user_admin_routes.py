@@ -7,6 +7,7 @@ import pytest
 from beanie import PydanticObjectId
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter, ValidationError
 from starlette.types import Receive, Scope, Send
 
 from registry.api.v1.user_admin_routes import router as user_admin_router
@@ -14,6 +15,7 @@ from registry.auth.dependencies import get_current_user
 from registry.deps import get_user_offboarding_service
 from registry.middleware.rbac import ScopePermissionMiddleware
 from registry.services.user_offboarding_service import (
+    OffboardingInputError,
     OffboardingResult,
     SoleOwnedResourceRef,
     SoleOwnerConflictError,
@@ -145,9 +147,9 @@ def test_malformed_object_ids_return_400(path: str, params: dict[str, str] | Non
     service.offboard_user.assert_not_awaited()
 
 
-def test_value_error_from_service_returns_400() -> None:
+def test_input_error_from_service_returns_400() -> None:
     service = MagicMock()
-    service.offboard_user = AsyncMock(side_effect=ValueError("Admins cannot offboard themselves"))
+    service.offboard_user = AsyncMock(side_effect=OffboardingInputError("Admins cannot offboard themselves"))
     client = _make_client(service=service)
 
     response = client.delete(f"/api/v1/users/{ACTOR_ID}")
@@ -186,15 +188,27 @@ def test_sole_owner_conflict_returns_409_with_resource_list() -> None:
     assert "transfer_to" in body["detail"]["message"]
 
 
-def test_unexpected_exception_returns_500() -> None:
+def _stored_data_validation_error() -> ValidationError:
+    with pytest.raises(ValidationError) as exc_info:
+        TypeAdapter(int).validate_python("stored-value")
+    return exc_info.value
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("boom"), ValueError("No role found"), _stored_data_validation_error()],
+    ids=["runtime", "value", "pydantic-validation"],
+)
+def test_server_side_failure_is_logged_and_returns_500(error: Exception, caplog: pytest.LogCaptureFixture) -> None:
     service = MagicMock()
-    service.offboard_user = AsyncMock(side_effect=RuntimeError("boom"))
+    service.offboard_user = AsyncMock(side_effect=error)
     client = _make_client(service=service)
 
     response = client.delete(f"/api/v1/users/{TARGET_ID}")
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Internal server error"}
+    assert "Failed to offboard" in caplog.text
 
 
 def test_http_exception_from_service_is_reraised_unchanged() -> None:

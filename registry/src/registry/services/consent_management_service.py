@@ -196,7 +196,6 @@ class ConsentManagementService:
 
     async def purge_user(self, user_id: str) -> int:
         """Delete every consent hash and cached client-info entry for ``user_id``, regardless of category."""
-        # Delete client-info before consent hashes so a retry after a partial failure can still discover hashes.
         cache_count = await self._client_info.delete_all_for_user(user_id)
         client_ids = await self._consents.list_client_ids(user_id)
         deleted = await self._consents.delete_clients(user_id, client_ids) if client_ids else {}

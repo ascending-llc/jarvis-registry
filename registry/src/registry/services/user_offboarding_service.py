@@ -50,8 +50,20 @@ class SoleOwnedResourceRef:
     resource_id: PydanticObjectId
 
 
+class OffboardingInputError(Exception):
+    """Raised before any write when the request's user IDs are not acceptable.
+
+    Deliberately not a ``ValueError``: Pydantic's ``ValidationError`` is one, and a stored document that
+    fails validation is a server-side failure, not bad input.
+    """
+
+
 class SoleOwnerConflictError(Exception):
-    """Raised before any write when the user is the sole non-PUBLIC OWNER of one or more resources."""
+    """Raised when the user is the sole non-PUBLIC OWNER of one or more resources and no transfer target was given.
+
+    Normally raised before any write. The step 4 recheck can also raise it, after execution was stopped
+    and credentials were revoked, if a co-owner was removed in the meantime.
+    """
 
     def __init__(self, resources: list[SoleOwnedResourceRef]) -> None:
         self.resources = resources
@@ -103,26 +115,26 @@ class UserOffboardingService:
         """
         # Step 0: Validate inputs before touching any state.
         if user_id == actor_user_id:
-            raise ValueError("Admins cannot offboard themselves")
+            raise OffboardingInputError("Admins cannot offboard themselves")
         if transfer_to is not None:
             if transfer_to == user_id:
-                raise ValueError("transfer_to cannot be the user being offboarded")
+                raise OffboardingInputError("transfer_to cannot be the user being offboarded")
             if await User.get(transfer_to) is None:
-                raise ValueError("transfer_to user not found")
+                raise OffboardingInputError("transfer_to user not found")
 
         # Step 1: Fast pre-write sole-owner check so a normal 409 performs zero writes.
         sole_owned, _ = await self._find_ownership_state(user_id)
         if sole_owned and transfer_to is None:
             raise SoleOwnerConflictError(sole_owned)
 
-        # Step 2: Stop execution (active runs and enabled schedules).
-        runs_cancelled = await self._cancel_active_runs(user_id)
+        # Step 2: Stop execution. Disable schedules first so none can start a run the cancel query misses.
         schedules_disabled = await self._disable_user_schedules(user_id)
+        runs_cancelled = await self._cancel_active_runs(user_id)
         logger.info(
-            "Offboarding user_id=%s step=stop_execution runs_cancelled=%d schedules_disabled=%d",
+            "Offboarding user_id=%s step=stop_execution schedules_disabled=%d runs_cancelled=%d",
             user_id,
-            runs_cancelled,
             schedules_disabled,
+            runs_cancelled,
         )
 
         # Step 3: Revoke credentials and Redis consents/client-info.
@@ -193,19 +205,16 @@ class UserOffboardingService:
                     raise SoleOwnerConflictError(sole_owned)
 
                 ownerships_transferred = 0
-                if sole_owned:
-                    if transfer_to is None:
-                        raise SoleOwnerConflictError(sole_owned)
-                    for ref in sole_owned:
-                        await self._acl_service.grant_permission(
-                            principal_type=PrincipalType.USER.value,
-                            principal_id=transfer_to,
-                            resource_type=ref.resource_type.value,
-                            resource_id=ref.resource_id,
-                            perm_bits=RoleBits.OWNER,
-                            session=mongo_session,
-                        )
-                        ownerships_transferred += 1
+                for ref in sole_owned:
+                    await self._acl_service.grant_permission(
+                        principal_type=PrincipalType.USER.value,
+                        principal_id=transfer_to,
+                        resource_type=ref.resource_type.value,
+                        resource_id=ref.resource_id,
+                        perm_bits=RoleBits.OWNER,
+                        session=mongo_session,
+                    )
+                    ownerships_transferred += 1
 
                 now = datetime.now(UTC)
                 for witness in witness_entries:
