@@ -18,7 +18,7 @@ At the `auth-server` token endpoint, every OAuth `refresh_token` exchange re-res
 
 > [!WARNING]
 > **Known coverage limits:**
-> - **Uncovered refresh flows:** Dashboard cookie session refresh and direct-connect OAuth refresh do not perform these live authorization checks or check whether the MongoDB user still exists. Neither IdP group removal nor the offboarding API revokes already-issued JWT access tokens before expiry.
+> - **Already-issued access tokens are not revoked:** Neither IdP group removal nor the offboarding API revokes a JWT access token before it expires. OAuth access tokens from `auth-server` last `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` (default 1 hour), dashboard session access tokens last 24 hours, and tokens a user generated for themselves last up to 24 hours. Every refresh flow, including dashboard session and direct-connect refresh, rejects a user whose MongoDB document no longer exists.
 > - **Disabled or suspended IdP accounts are NOT detected automatically:** Disabling an Entra account (`accountEnabled=false`) or suspending a Google Workspace account without removing group memberships is **not** detected during token refresh until the account is deleted or removed from the role groups. Entra `accountEnabled` requires `User.Read.All`, and Google suspension status is not visible to the `cloud-identity.groups.readonly` service account. Always remove the user from the role groups (or delete the account) as part of offboarding.
 > - **Google email reassignment:** Google group lookups query Cloud Identity by email (`cloud-identity.groups.readonly`). If an offboarded Google Workspace email address is reassigned to another user, offboard the old user via the [User Offboarding API](#registry-side-offboarding-api) below so any existing `auth-server` refresh chains bound to the old `_id` cannot reuse the reassigned address's memberships.
 
@@ -35,7 +35,7 @@ For an immediate and complete Registry-side cut-off, call the admin-only offboar
      "https://<registry-host>/api/v1/users/<user-id>"
    ```
 
-2. **If the user is the sole non-PUBLIC `OWNER` of any Registry resources**, the API returns `409 Conflict` with `detail.soleOwnedResources` and writes nothing. Re-run with `transfer_to=<new-owner-user-id>` to transfer ownership of those resources before deleting the user's ACLs:
+2. **If the user is the sole non-PUBLIC `OWNER` of any Registry resources**, the API returns `409 Conflict` with `detail.soleOwnedResources`, normally before writing anything. In rare cases a co-owner is removed while the call is running and the same `409` arrives after runs, schedules, and credentials were already handled; the user is then only partly offboarded. In both cases, re-run with `transfer_to=<new-owner-user-id>` to transfer ownership of those resources before deleting the user's ACLs:
 
    ```bash
    curl -X DELETE \
@@ -45,15 +45,17 @@ For an immediate and complete Registry-side cut-off, call the admin-only offboar
    ```
 
 3. **What the cascade removes (in order):**
-   - Arms `CANCEL` on the user's active workflow runs (`RUNNING`, `PAUSED`, `AWAITING_APPROVAL`) and disables all enabled schedules with `run_as_user_id == <user-id>` (`disabled_reason = USER_OFFBOARDED`, clearing any active worker lease). Transferred schedules stay disabled until the new owner re-enables them.
+   - Disables all enabled schedules with `run_as_user_id == <user-id>` (`disabled_reason = USER_OFFBOARDED`, clearing any active worker lease), then arms `CANCEL` on the user's active workflow runs (`RUNNING`, `PAUSED`, `AWAITING_APPROVAL`). Transferred schedules stay disabled until the new owner re-enables them.
    - Deletes all MongoDB `tokens` (MCP OAuth, skill-sync, and Chat tokens) and `keys` for the user, and purges all Redis OAuth consents and MCP client-info cache entries across every client category.
    - Transfers sole-owned Registry resources to `transfer_to` (if applicable) and deletes all `USER`-principal ACL entries for the user across all resource types.
    - Deletes the MongoDB `users` document last.
 
-4. **Idempotency and retries:** Every step is idempotent. If a request fails partway through (e.g. a transient Redis or MongoDB error), re-run the exact same request to finish the remaining steps. Calling the endpoint again after completion returns `200` with zero counts and `userDeleted: false`.
+4. **Idempotency and retries:** Every step is idempotent. If a request fails partway through (e.g. a transient Redis or MongoDB error, or a `409` whose `detail.error` is `concurrent_modification`), re-run the exact same request to finish the remaining steps. Calling the endpoint again after completion returns `200` with zero counts and `userDeleted: false`.
 
-5. **Important notes:**
-   - **Already-issued access tokens** remain valid until expiration; `auth-server` refresh-token chains bound to `<user-id>` fail with `400 invalid_grant` on their next refresh.
+5. **Repeat the call 24 hours later.** The user's dashboard session token can stay valid for up to 24 hours after offboarding, and with it they can still create state such as a workflow owned by the deleted user ID. Once 24 hours have passed, call the endpoint again for the same `<user-id>` to clean up. If it returns `409` with `detail.soleOwnedResources`, those resources were created in that window; re-run with `transfer_to`.
+
+6. **Important notes:**
+   - **Refresh tokens:** `auth-server` refresh-token chains bound to `<user-id>` fail with `400 invalid_grant` on their next refresh.
    - **Jarvis Chat account deletion:** The `users` collection is shared with Jarvis Chat. Calling this endpoint also removes the user's Jarvis Chat account.
    - **IdP still controls future sign-ins:** If the user can still authenticate with the IdP and signs in again, Registry provisions a new `users` document with a **new `_id`** (carrying none of the old user-bound ACL entries, consents, or tokens, though group-based ACLs may still apply). Always complete the IdP-driven offboarding steps above.
 
