@@ -205,6 +205,18 @@ def test_missing_name(tmp_path):
     assert result.errors[0].errorCode == SkillSyncSkillErrorCode.SKILL_NAME_MISSING
 
 
+def test_skill_md_with_utf8_bom_is_discovered(tmp_path):
+    content = b"\xef\xbb\xbf" + _md("bom-skill", body="Do it").encode("utf-8")
+
+    result = SkillSyncDiscoveryService().discover_skills(
+        _extraction([_skill_folder(tmp_path, "skills/bom-skill", content)])
+    )
+
+    assert result.errors == []
+    assert result.skills[0].name == "bom-skill"
+    assert result.skills[0].body == "Do it"
+
+
 def test_frontmatter_validation_message_omits_rejected_input(tmp_path):
     long_description = "x" * 1025
     folder = _skill_folder(tmp_path, "skills/verbose", _md("verbose", long_description))

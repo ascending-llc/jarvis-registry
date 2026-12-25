@@ -103,7 +103,8 @@ def _process_skill_folder(
         )
 
     try:
-        content = raw.decode("utf-8")
+        # utf-8-sig also drops a leading BOM, which Windows editors may add and which would hide the first fence.
+        content = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return SkillSyncSkillError(
             skillPath=path,
