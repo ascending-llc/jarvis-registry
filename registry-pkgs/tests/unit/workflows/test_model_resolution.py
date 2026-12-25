@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import litellm
 import pytest
 from agno.models.litellm import LiteLLM
 from beanie import PydanticObjectId
@@ -14,6 +15,7 @@ from registry_pkgs.models.model_source import (
     ModelSource,
     OpenAIModelConfig,
 )
+from registry_pkgs.telemetry.workflow_metrics import ModelPricing
 from registry_pkgs.workflows import model_resolution
 from registry_pkgs.workflows.types import WorkflowConfigError
 
@@ -211,6 +213,124 @@ def test_build_agno_model_rejects_unknown_provider_config() -> None:
             encryption_key=b"unused",
             azure_ad_token_provider=None,
         )
+
+
+@pytest.mark.parametrize(
+    ("provider_config", "route", "priced_as"),
+    [
+        (
+            AwsBedrockModelConfig(
+                awsRegion="us-east-1",
+                modelIdOrArn="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/profile-id",
+                baseModelId="amazon.nova-lite-v1:0",
+            ),
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/profile-id",
+            "bedrock/amazon.nova-lite-v1:0",
+        ),
+        (
+            AzureOpenAIModelConfig(
+                endpoint="https://example.openai.azure.com",
+                deploymentName="chat",
+                baseModelId="gpt-4o",
+                apiVersion="2024-10-21",
+            ),
+            "azure/chat",
+            "azure/gpt-4o",
+        ),
+        (
+            AnthropicModelConfig(modelId="claude-sonnet-4-5", apiKeyEncrypted="encrypted"),
+            "anthropic/claude-sonnet-4-5",
+            "anthropic/claude-sonnet-4-5",
+        ),
+        (
+            OpenAIModelConfig(modelId="gpt-4.1", apiKeyEncrypted="encrypted"),
+            "openai/gpt-4.1",
+            "openai/gpt-4.1",
+        ),
+    ],
+    ids=["bedrock", "azure", "anthropic", "openai"],
+)
+def test_built_model_carries_the_price_of_the_canonical_model(
+    monkeypatch: pytest.MonkeyPatch, provider_config, route: str, priced_as: str
+) -> None:
+    # The model is called by its route, which a deployment name or profile ARN makes unpricable;
+    # the price is the canonical model's, the same lookup the Models page shows. LiteLLM answers
+    # with the entry's key, which need not be the string it was asked about.
+    monkeypatch.setattr(model_resolution, "decrypt_value", lambda *_a, **_kw: "plain-key")
+    entry = {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+    monkeypatch.setitem(litellm.model_cost, "jarvis-test-entry", entry)
+    looked_up: list[str] = []
+
+    def fake_info(model: str):
+        looked_up.append(model)
+        return {"key": "jarvis-test-entry", **entry}
+
+    monkeypatch.setattr(model_resolution, "get_litellm_model_info", fake_info)
+
+    model = model_resolution.build_agno_model(
+        _source(provider_config), encryption_key=b"unused", azure_ad_token_provider=lambda: "t"
+    )
+
+    assert model.id == route
+    assert model.metadata_key == priced_as
+    assert model.pricing == ModelPricing(input=1.5e-07, output=6e-07)
+    assert looked_up == [priced_as]
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        Exception("This model isn't mapped yet"),
+        # A model only a fallback rule matched: LiteLLM answers 0 for both rates, and the key it
+        # returns is not in the model map.
+        {"key": "openai/new-model", "input_cost_per_token": 0, "output_cost_per_token": 0},
+    ],
+    ids=["unmapped", "no-pricing-entry"],
+)
+def test_built_model_without_a_price_carries_none(monkeypatch: pytest.MonkeyPatch, info) -> None:
+    # Without a price the model still has a name for the metrics' model label.
+    def fake_info(model: str):
+        if isinstance(info, Exception):
+            raise info
+        return info
+
+    monkeypatch.setattr(model_resolution, "get_litellm_model_info", fake_info)
+    monkeypatch.setattr(model_resolution, "decrypt_value", lambda *_a, **_kw: "plain-key")
+    monkeypatch.delitem(litellm.model_cost, "openai/new-model", raising=False)
+
+    model = model_resolution.build_agno_model(
+        _source(OpenAIModelConfig(modelId="new-model", apiKeyEncrypted="encrypted")),
+        encryption_key=b"unused",
+        azure_ad_token_provider=None,
+    )
+
+    assert model.id == "openai/new-model"
+    assert model.metadata_key == "openai/new-model"
+    assert model.pricing is None
+
+
+def test_a_rate_the_model_map_entry_lacks_is_no_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = "openai/jarvis-test-one-rate"
+    entry = {"litellm_provider": "openai", "mode": "chat", "max_input_tokens": 128000, "input_cost_per_token": 3e-06}
+    monkeypatch.setitem(litellm.model_cost, model, entry)
+
+    # LiteLLM answers 0 for the output rate, just as it would for a free model.
+    assert litellm.get_model_info(model)["output_cost_per_token"] == 0
+    assert model_resolution.get_model_pricing(model) is None
+
+
+def test_zero_rates_in_the_model_map_entry_are_a_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = "openai/jarvis-test-free"
+    entry = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "max_input_tokens": 128000,
+        "input_cost_per_token": 0,
+        "output_cost_per_token": 0,
+    }
+    monkeypatch.setitem(litellm.model_cost, model, entry)
+
+    assert model_resolution.get_model_pricing(model) == ModelPricing(input=0, output=0)
 
 
 def _bedrock_source_model() -> LiteLLM:
