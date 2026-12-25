@@ -204,7 +204,7 @@ class A2AAgentService:
 
         async with guarded_a2a_client(timeout=timeout) as client:
             for path in well_known_paths:
-                # SDK exceptions can include the full URL and card payload. Only log fixed paths and safe summaries.
+                # SDK exceptions can include the card payload, so log a safe summary instead of the exception.
                 target = path or "<base url>"
                 try:
                     resolver = A2ACardResolver(
@@ -228,7 +228,8 @@ class A2AAgentService:
                 except Exception as e:
                     reason = describe_upstream_failure(e)
                     first_parse_error = first_parse_error or reason
-                logger.error("Failed to fetch agent card from %s (%s)", target, reason)
+                # %r escapes newlines: a base URL taken from a stored card is not validated.
+                logger.error("Failed to fetch agent card from %r at %s (%s)", base_url, target, reason)
 
         if fetched_card is not None:
             if fetched_card.url:
@@ -270,7 +271,7 @@ class A2AAgentService:
             raise
         except Exception as e:
             reason = describe_upstream_failure(e)
-            logger.error("Unexpected agent card fetch failure (%s)", reason)
+            logger.exception("Unexpected error fetching agent card from %r", url)
             raise A2AAgentCardUpstreamException(f"Failed to fetch agent card: {reason}") from e
 
     @staticmethod

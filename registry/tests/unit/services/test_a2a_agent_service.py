@@ -761,7 +761,7 @@ async def test_sync_wellknown_records_only_failure_status_and_preserves_original
 
 
 @pytest.mark.asyncio
-async def test_sync_failure_omits_card_url_and_sdk_message(
+async def test_sync_failure_logs_card_url_but_omits_sdk_message(
     guarded_write: AsyncMock, caplog: pytest.LogCaptureFixture
 ) -> None:
     agent = _managed_card_agent()
@@ -781,7 +781,8 @@ async def test_sync_failure_omits_card_url_and_sdk_message(
 
     assert "falling back to card.url" in caplog.text
     assert "upstream returned HTTP 502" in caplog.text
-    assert "CANARY" not in caplog.text
+    assert agent.card.url in caplog.text
+    assert "CANARY-SDK" not in caplog.text
     assert "CANARY" not in str(exc.value)
     assert agent.wellKnown.syncError == str(exc.value)
     guarded_write.assert_awaited_once()
@@ -1062,6 +1063,7 @@ async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json(caplog
     from registry_pkgs.core.exceptions import A2AAgentCardParseException
 
     service = _service()
+    base_url = "https://agent.example.com/CANARY-PATH?token=CANARY-TOKEN"
     secret_payload = {"AccessKeyId": "ASIA-CANARY", "SecretAccessKey": "CANARY-SECRET"}
 
     def handler(request: a2a_http.Request) -> a2a_http.Response:
@@ -1081,16 +1083,31 @@ async def test_resolve_agent_card_parse_failure_does_not_echo_secret_json(caplog
         patch("registry.services.a2a_agent_service.guarded_a2a_client", side_effect=make_client),
         pytest.raises(A2AAgentCardParseException) as exc_info,
     ):
-        await service._resolve_agent_card_with_fallback(
-            base_url="https://agent.example.com/CANARY-PATH?token=CANARY-TOKEN", timeout_seconds=5.0
-        )
+        await service._resolve_agent_card_with_fallback(base_url=base_url, timeout_seconds=5.0)
 
     msg = str(exc_info.value)
     assert "upstream returned an invalid response" in msg
     assert "CANARY" not in msg
     assert "SecretAccessKey" not in msg
     assert "upstream returned an invalid response" in caplog.text
-    assert "CANARY" not in caplog.text
+    assert base_url in caplog.text
+    assert "ASIA-CANARY" not in caplog.text
+    assert "CANARY-SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fetch_agent_card_logs_unexpected_error_with_url(caplog: pytest.LogCaptureFixture) -> None:
+    service = _service()
+    url = "https://agent.example.com/a"
+    with (
+        patch.object(service, "_resolve_agent_card_with_fallback", side_effect=TypeError("CANARY-BUG")),
+        pytest.raises(A2AAgentCardUpstreamException) as exc,
+    ):
+        await service._fetch_agent_card_from_url(url)
+
+    assert url in caplog.text
+    assert "TypeError: CANARY-BUG" in caplog.text
+    assert "CANARY" not in str(exc.value)
 
 
 @pytest.mark.asyncio
