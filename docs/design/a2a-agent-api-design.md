@@ -261,7 +261,7 @@ The `wellKnown` object contains sync status only (no URL):
 - `path` (required, string): Unique registry path identifier. Input may contain slashes (e.g., `/code-reviewer` or `/team/a2a/code-reviewer`) but is normalized and stored as a slash-free slug (e.g., `code-reviewer` or `team-a2a-code-reviewer`). The value `/` is invalid and returns `400 Bad Request`.
 - `title` (required, string): Display title for the agent in the registry (stored in `config.title`)
 - `description` (optional, string): Description of the agent for the registry (stored in `config.description`)
-- `url` (required, string) must be an absolute `http` or `https` URL of at most 2083 characters. Invalid input returns `422 Unprocessable Entity` before the registry fetches the agent card.
+- `url` (required, string): Agent endpoint URL - the agent card will be automatically fetched from `{url}/.well-known/agent-card.json`. Must be an absolute `http` or `https` URL of at most 2083 characters. Invalid input returns `422 Unprocessable Entity` before the registry fetches the agent card.
 - `type` (required, string): Transport type - must be one of: `jsonrpc`, `grpc`, `http_json`
 
 **Data Storage Structure**:
@@ -364,7 +364,7 @@ Federation-managed agents return `409` with `detail.error = "federated_resource_
 - `path` (string): Update the registry path. Input may contain slashes, but the stored/returned value is normalized to a slash-free slug. The value `/` is invalid and returns `400 Bad Request`.
 - `title` (string): Update the display title (stored in `config.title`)
 - `description` (string): Update the description (stored in `config.description`)
-- `url` (string or `null`) must be an absolute `http` or `https` URL of at most 2083 characters when set. Omit it or send `null` to keep the current URL. Invalid input returns `422 Unprocessable Entity`.
+- `url` (string or `null`): Update the agent endpoint URL. Must be an absolute `http` or `https` URL of at most 2083 characters when set. Omit it or send `null` to keep the current URL. Invalid input returns `422 Unprocessable Entity`.
 - `type` (string): Update the transport type - must be one of: `jsonrpc`, `grpc`, `http_json`
 - `enabled` (boolean): Update the enabled state
 
@@ -699,7 +699,7 @@ Federation-managed agents return `409` with `detail.error = "federated_resource_
 **Description**: Fetch and validate agent card from a remote A2A agent URL. This endpoint is used during agent creation (before ID is assigned) to validate and preview the agent card from the provided URL. It uses the A2A SDK to fetch and validate the card from the remote agent's `.well-known/agent-card.json` endpoint.
 
 **Query Parameters**:
-- `url` (required, string) must be an absolute `http` or `https` base URL of at most 2083 characters. Invalid input returns `422 Unprocessable Entity` before the registry fetches the agent card.
+- `url` (required, string): The base URL of the A2A agent to fetch card from (e.g., `https://example.com/agents/code-reviewer`). Must be an absolute `http` or `https` URL of at most 2083 characters. Invalid input returns `422 Unprocessable Entity` before the registry fetches the agent card.
 
 **Example Request**:
 ```
