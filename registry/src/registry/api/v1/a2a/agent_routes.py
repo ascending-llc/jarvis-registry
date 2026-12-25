@@ -361,7 +361,7 @@ async def create_agent(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error creating agent (%s)", type(e).__name__)
+        logger.exception("Error creating agent")
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while creating agent"),
@@ -443,7 +443,7 @@ async def update_agent(
     except Exception as e:
         if is_transient_transaction_error(e):
             raise concurrent_modification_error(ConcurrentModificationException(_TRANSACTION_CONFLICT_MESSAGE)) from e
-        logger.error("Error updating agent %s (%s)", agent_id, type(e).__name__)
+        logger.exception("Error updating agent %s", agent_id)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while updating agent"),
@@ -711,7 +711,7 @@ async def refresh_agent_capabilities(
         # Re-raise HTTPException as-is (e.g., from ACL permission checks)
         raise
     except Exception as e:
-        logger.error("Error refreshing capabilities for agent %s (%s)", agent_id, type(e).__name__)
+        logger.exception("Error refreshing capabilities for agent %s", agent_id)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(
@@ -788,7 +788,7 @@ async def sync_wellknown(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("Error syncing well-known for agent %s (%s)", agent_id, type(e).__name__)
+        logger.exception("Error syncing well-known for agent %s", agent_id)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Internal server error while syncing well-known"),
@@ -836,7 +836,7 @@ async def get_agent_wellknown_card(
     except AGENT_CARD_ERRORS as e:
         raise agent_card_http_error(e) from e
     except Exception as e:
-        logger.error("Error getting well-known agent card (%s)", type(e).__name__)
+        logger.exception("Error getting well-known agent card from %s", url)
         raise HTTPException(
             status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=create_error_detail(ErrorCode.INTERNAL_ERROR, "Failed to fetch agent card"),

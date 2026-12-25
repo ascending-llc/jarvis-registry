@@ -756,7 +756,7 @@ async def test_sync_wellknown_records_only_failure_status_and_preserves_original
     )
     assert agent.wellKnown.lastSyncStatus == "failed"
     assert agent.wellKnown.syncError == expected_message
-    assert "CANARY" not in caplog.text
+    assert f"{type(card_error).__name__}: {card_error}" in caplog.text
     schedule.assert_not_called()
 
 

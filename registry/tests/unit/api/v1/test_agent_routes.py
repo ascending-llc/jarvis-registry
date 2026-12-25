@@ -1041,7 +1041,7 @@ def test_wellknown_probe_rejects_invalid_url_before_fetch(agent_write_client: Te
 
 
 @pytest.mark.asyncio
-async def test_wellknown_probe_does_not_expose_url_or_exception(caplog: pytest.LogCaptureFixture) -> None:
+async def test_wellknown_probe_logs_exception_without_exposing_it(caplog: pytest.LogCaptureFixture) -> None:
     service = MagicMock(spec=A2AAgentService)
     service._fetch_agent_card_from_url.side_effect = RuntimeError("CANARY-SDK")
     url = "https://example.invalid/CANARY-PATH?token=CANARY-TOKEN"
@@ -1050,8 +1050,9 @@ async def test_wellknown_probe_does_not_expose_url_or_exception(caplog: pytest.L
 
     service._fetch_agent_card_from_url.assert_awaited_once_with(url)
     assert exc.value.status_code == 500
-    assert "RuntimeError" in caplog.text
-    assert "CANARY" not in caplog.text
+    assert "Traceback" in caplog.text
+    assert "RuntimeError: CANARY-SDK" in caplog.text
+    assert url in caplog.text
     assert "CANARY" not in str(exc.value.detail)
 
 

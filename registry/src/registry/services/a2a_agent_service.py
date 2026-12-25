@@ -941,7 +941,7 @@ class A2AAgentService:
             else:
                 message = f"Well-known sync failed ({type(e).__name__})"
             await self._record_wellknown_failure(agent, original_card, snapshot, message, session)
-            logger.error("Error syncing agent %s from well-known (%s)", agent_id, type(e).__name__)
+            logger.exception("Error syncing agent %s from well-known", agent_id)
             raise
 
         logger.info("Successfully synced agent %s from well-known: %d changes", agent_id, len(changes))
@@ -977,5 +977,5 @@ class A2AAgentService:
                 logger.info(
                     "Agent %s changed or was deleted during well-known sync; not recording the sync error", agent.id
                 )
-        except Exception as e:
-            logger.error("Could not record the well-known sync error for agent %s (%s)", agent.id, type(e).__name__)
+        except Exception:
+            logger.exception("Could not record the well-known sync error for agent %s", agent.id)
