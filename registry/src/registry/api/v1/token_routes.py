@@ -3,14 +3,15 @@ import time
 import uuid
 
 from beanie import PydanticObjectId
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
 from registry_pkgs.core.jwt_tokens import mint_managed_agent_token_with_scope
-from registry_pkgs.models import User
+from registry_pkgs.oauth.user_service import UserService
 
 from ...auth.dependencies import CurrentUser
 from ...core.config import settings
+from ...deps import get_user_service
 from ...schemas.common_api_schemas import TokenData, TokenGenerateRequest, TokenGenerateResponse
 from ...services.generated_token_policy import (
     get_user_token_scopes,
@@ -27,6 +28,7 @@ router = APIRouter()
 async def generate_user_token(
     request_data: TokenGenerateRequest,
     user_context: CurrentUser,
+    user_service: UserService = Depends(get_user_service),
 ) -> TokenGenerateResponse:
     """
     Generate a JWT token for the authenticated user.
@@ -66,11 +68,7 @@ async def generate_user_token(
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Invalid user ID in user context") from exc
 
-        existing_user = await User.get_pymongo_collection().find_one(
-            {"_id": user_oid},
-            projection={"_id": 1},
-        )
-        if existing_user is None:
+        if not await user_service.user_exists(user_oid):
             raise HTTPException(status_code=401, detail="User account no longer exists")
 
         available_scopes = get_user_token_scopes(user_groups)
