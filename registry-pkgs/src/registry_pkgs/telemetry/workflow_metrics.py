@@ -115,10 +115,12 @@ def record_llm_usage(
 ) -> None:
     """Record the tokens one agent run used, and what they cost at list price.
 
-    ``usage`` is agno's ``RunOutput.metrics``. ``model`` is the agno model the agent ran with;
-    its ``pricing`` is the price model_resolution attached to it, so the cost is left out for a
-    model LiteLLM has no price for. A run that reports no tokens, such as one whose model call
-    failed, is not recorded; a run that fails after using tokens still is.
+    ``usage`` is agno's ``RunOutput.metrics``. ``model`` is the agno model the agent ran with. It is
+    labelled by ``metadata_key``, the canonical model model_resolution looked up: the route the model
+    is called by can be the same for two different models (an Azure deployment name) or carry an
+    account id (a Bedrock inference profile ARN). The model's ``pricing`` is that model's list price,
+    so the cost is left out for a model LiteLLM has no price for. A run that reports no tokens, such
+    as one whose model call failed, is not recorded; a run that fails after using tokens still is.
     """
     input_tokens = getattr(usage, "input_tokens", 0) or 0
     output_tokens = getattr(usage, "output_tokens", 0) or 0
@@ -128,7 +130,7 @@ def record_llm_usage(
     attrs = {
         "agent_type": agent_type,
         "executor_key": executor_key,
-        "model": getattr(model, "id", None) or "unknown",
+        "model": getattr(model, "metadata_key", None) or "unknown",
     }
     metrics.record_counter("workflow_llm_tokens_total", input_tokens, {**attrs, "direction": "input"})
     metrics.record_counter("workflow_llm_tokens_total", output_tokens, {**attrs, "direction": "output"})

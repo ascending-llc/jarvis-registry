@@ -4,16 +4,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import call, patch
 
+import litellm
 import pytest
 from agno.workflow import StepInput
 from agno.workflow.types import StepOutput
+from beanie import PydanticObjectId
 from opentelemetry.metrics import Histogram as HistogramInstrument
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import Histogram, InMemoryMetricReader, Sum
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 
 from registry_pkgs.core.config import TelemetryConfig
-from registry_pkgs.models.enums import WorkflowRunStatus
+from registry_pkgs.models.enums import ModelSourceMode, WorkflowRunStatus
+from registry_pkgs.models.model_source import AwsBedrockModelConfig, AzureOpenAIModelConfig, ModelSource
 from registry_pkgs.telemetry import WORKFLOW_LATENCY_BUCKETS
 from registry_pkgs.telemetry import workflow_metrics as _wf_metrics_module
 from registry_pkgs.telemetry.metrics_client import create_metrics_client
@@ -26,6 +29,7 @@ from registry_pkgs.telemetry.workflow_metrics import (
     record_tool_calls,
     record_workflow_run,
 )
+from registry_pkgs.workflows import model_resolution
 from registry_pkgs.workflows.executor_resolver import _detect_agent_type, _instrumented_executor
 from registry_pkgs.workflows.runner import WorkflowRunner
 
@@ -279,7 +283,7 @@ _POOL_LLM_ATTRS = {"agent_type": "a2a_pool", "executor_key": "__pool__p1", "mode
 @patch.object(metrics, "record_histogram")
 def test_record_llm_usage_records_tokens_by_direction_and_their_list_price(mock_hist, mock_ctr):
     usage = SimpleNamespace(input_tokens=3000, output_tokens=150)
-    model = SimpleNamespace(id="openai/gpt-4o-mini", pricing=ModelPricing(input=1.5e-07, output=6e-07))
+    model = SimpleNamespace(metadata_key="openai/gpt-4o-mini", pricing=ModelPricing(input=1.5e-07, output=6e-07))
 
     record_llm_usage(usage, agent_type="mcp", executor_key="github-server", model=model)
 
@@ -298,7 +302,7 @@ def test_record_llm_usage_leaves_out_cost_for_an_unpriced_model(mock_hist, mock_
     usage = SimpleNamespace(input_tokens=12, output_tokens=3)
 
     record_llm_usage(
-        usage, agent_type="a2a_pool", executor_key="__pool__p1", model=SimpleNamespace(id="bedrock/new-model")
+        usage, agent_type="a2a_pool", executor_key="__pool__p1", model=SimpleNamespace(metadata_key="bedrock/new-model")
     )
 
     assert mock_ctr.call_args_list == [
@@ -320,12 +324,117 @@ def test_record_llm_usage_skips_a_run_that_used_no_tokens(mock_hist, mock_ctr, u
     mock_hist.assert_not_called()
 
 
+@pytest.mark.parametrize("model", [None, SimpleNamespace(id="azure/chat")], ids=["no-model", "route-only"])
 @patch.object(metrics, "record_counter")
 @patch.object(metrics, "record_histogram")
-def test_record_llm_usage_marks_an_unknown_model(mock_hist, mock_ctr):
-    record_llm_usage(SimpleNamespace(input_tokens=1, output_tokens=1), agent_type="mcp", executor_key="k", model=None)
+def test_record_llm_usage_marks_a_model_without_a_canonical_key_as_unknown(mock_hist, mock_ctr, model):
+    # The route is never a fallback label: two deployments can share it, and an ARN has an account id.
+    record_llm_usage(SimpleNamespace(input_tokens=1, output_tokens=1), agent_type="mcp", executor_key="k", model=model)
 
     assert {c.args[2]["model"] for c in mock_ctr.call_args_list} == {"unknown"}
+
+
+def _usage(input_tokens: int, output_tokens: int) -> SimpleNamespace:
+    return SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens)
+
+
+def _model_source(provider_config) -> ModelSource:
+    return ModelSource.model_construct(
+        id=PydanticObjectId(),
+        displayName="model",
+        mode=ModelSourceMode.CHAT,
+        providerConfig=provider_config,
+        deletedAt=None,
+    )
+
+
+def _azure_chat_deployment(base_model_id: str) -> AzureOpenAIModelConfig:
+    return AzureOpenAIModelConfig(
+        endpoint="https://example.openai.azure.com",
+        deploymentName="chat",
+        baseModelId=base_model_id,
+        apiVersion="2024-10-21",
+        apiKeyEncrypted="encrypted",
+    )
+
+
+def _give_every_lookup_the_same_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+    monkeypatch.setitem(litellm.model_cost, "jarvis-test-entry", entry)
+    monkeypatch.setattr(model_resolution, "get_litellm_model_info", lambda model: {"key": "jarvis-test-entry", **entry})
+
+
+def _recorded_models(mock_ctr) -> list[str]:
+    return [c.args[2]["model"] for c in mock_ctr.call_args_list]
+
+
+@patch.object(metrics, "record_counter")
+def test_record_llm_usage_tells_apart_same_named_azure_deployments(mock_ctr, monkeypatch):
+    # Two Azure resources can each run a deployment called "chat" on a different model: same route.
+    monkeypatch.setattr(model_resolution, "decrypt_value", lambda *_a, **_kw: "plain-key")
+    _give_every_lookup_the_same_price(monkeypatch)
+    models = [
+        model_resolution.build_agno_model(
+            _model_source(_azure_chat_deployment(base_model_id)), encryption_key=b"unused", azure_ad_token_provider=None
+        )
+        for base_model_id in ("gpt-4o", "gpt-4o-mini")
+    ]
+
+    for model in models:
+        record_llm_usage(_usage(1000, 100), agent_type="mcp", executor_key="server", model=model)
+
+    assert {model.id for model in models} == {"azure/chat"}
+    # Input tokens, output tokens and cost, for each model in turn.
+    assert _recorded_models(mock_ctr) == ["azure/gpt-4o"] * 3 + ["azure/gpt-4o-mini"] * 3
+
+
+@patch.object(metrics, "record_counter")
+def test_record_llm_usage_labels_a_bedrock_profile_arn_by_its_base_model(mock_ctr, monkeypatch):
+    # The route is the inference profile ARN, which carries the AWS account id.
+    _give_every_lookup_the_same_price(monkeypatch)
+    profile_arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/profile-id"
+    model = model_resolution.build_agno_model(
+        _model_source(
+            AwsBedrockModelConfig(awsRegion="us-east-1", modelIdOrArn=profile_arn, baseModelId="amazon.nova-lite-v1:0")
+        ),
+        encryption_key=b"unused",
+        azure_ad_token_provider=None,
+    )
+
+    record_llm_usage(_usage(1000, 100), agent_type="mcp", executor_key="server", model=model)
+
+    assert model.id == f"bedrock/converse/{profile_arn}"
+    assert set(_recorded_models(mock_ctr)) == {"bedrock/amazon.nova-lite-v1:0"}
+
+
+@patch.object(metrics, "record_counter")
+def test_record_llm_usage_omits_the_cost_of_a_model_only_a_fallback_rule_matched(mock_ctr, monkeypatch):
+    # LiteLLM answers 0 for both rates of such a model, e.g. bedrock/anthropic.claude-sonnet-5.5 with
+    # its bundled map. That is an unknown price, not a free one: tokens in, no cost series.
+    monkeypatch.setattr(
+        model_resolution,
+        "get_litellm_model_info",
+        lambda model: {"key": model, "input_cost_per_token": 0, "output_cost_per_token": 0},
+    )
+    monkeypatch.delitem(litellm.model_cost, "bedrock/anthropic.claude-sonnet-5.5", raising=False)
+    model = model_resolution.build_agno_model(
+        _model_source(
+            AwsBedrockModelConfig(
+                awsRegion="us-east-1",
+                modelIdOrArn="anthropic.claude-sonnet-5.5",
+                baseModelId="anthropic.claude-sonnet-5.5",
+            )
+        ),
+        encryption_key=b"unused",
+        azure_ad_token_provider=None,
+    )
+
+    record_llm_usage(_usage(1000, 100), agent_type="mcp", executor_key="server", model=model)
+
+    assert [(c.args[0], c.args[1]) for c in mock_ctr.call_args_list] == [
+        ("workflow_llm_tokens_total", 1000),
+        ("workflow_llm_tokens_total", 100),
+    ]
 
 
 def test_shipped_config_registers_the_llm_usage_counters():

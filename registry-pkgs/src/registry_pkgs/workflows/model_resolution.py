@@ -44,14 +44,16 @@ def _bedrock_request_params(aws_region: str) -> dict[str, Any]:
 
 @dataclass
 class PricedLiteLLM(LiteLLM):
-    """LiteLLM model that keeps the list price of its ModelSource's canonical model.
+    """LiteLLM model that keeps what the usage metrics need to know about its ModelSource's model.
 
     The route a model is called by is often not a key in LiteLLM's model map: an Azure deployment
-    name is arbitrary, and an inference profile ARN is not a model id. So the price is looked up
-    while the ModelSource is at hand, and the model carries it for the usage metrics.
+    name is arbitrary, and an inference profile ARN is not a model id. So the canonical model is
+    looked up while the ModelSource is at hand, and the model carries the lookup's key for the
+    metrics' ``model`` label and the list price it found.
     """
 
     pricing: ModelPricing | None = None
+    metadata_key: str | None = None
 
 
 def _litellm_model(
@@ -112,16 +114,24 @@ def litellm_metadata_key(provider_config: ModelSourceProviderConfig) -> str:
     return f"{provider_config.providerType}/{provider_config.modelId}"
 
 
-def get_model_pricing(provider_config: ModelSourceProviderConfig) -> ModelPricing | None:
-    """The list price of the config's canonical model, or None when LiteLLM has no price for it."""
-    key = litellm_metadata_key(provider_config)
+def get_model_pricing(key: str) -> ModelPricing | None:
+    """The list price of the model ``key`` names in LiteLLM's model map, or None when it has none.
+
+    LiteLLM answers ``0`` for a per-token price it doesn't have, so the price comes from the map
+    entry ``info["key"]`` names rather than from its answer. That is the model's own entry when the
+    lookup matched one (under a key an alias resolves to), and no entry at all when only a fallback
+    rule matched. An entry without both rates is unpriced; one that lists both as ``0`` is free.
+    """
     try:
         info = get_litellm_model_info(key)
     except Exception as exc:  # litellm raises a bare Exception for an unmapped model
         logger.debug("No LiteLLM model metadata for %s: %s", key, exc)
         return None
-    input_price = info.get("input_cost_per_token")
-    output_price = info.get("output_cost_per_token")
+    entry = litellm.model_cost.get(info.get("key"))
+    if entry is None:
+        return None
+    input_price = entry.get("input_cost_per_token")
+    output_price = entry.get("output_cost_per_token")
     if input_price is None or output_price is None:
         return None
     return ModelPricing(input=input_price, output=output_price)
@@ -135,7 +145,9 @@ def build_agno_model(
 ) -> Model:
     """Build the agno Model for one ModelSource. No client/connection is constructed here.
 
-    The returned model carries the canonical model's list price in ``pricing``, for the usage metrics.
+    The returned model is called by the route its provider needs. For the usage metrics it also
+    carries that route's canonical model: the key it was looked up under in ``metadata_key``, and
+    its list price in ``pricing``.
     """
     config = model_source.providerConfig
     if isinstance(config, AwsBedrockModelConfig):
@@ -167,7 +179,9 @@ def build_agno_model(
         )
     else:
         raise TypeError(f"Unsupported model source provider config: {type(config).__name__}")
-    model.pricing = get_model_pricing(config)
+    key = litellm_metadata_key(config)
+    model.metadata_key = key
+    model.pricing = get_model_pricing(key)
     return model
 
 

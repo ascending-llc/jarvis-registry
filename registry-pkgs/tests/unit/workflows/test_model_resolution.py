@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import litellm
 import pytest
 from agno.models.litellm import LiteLLM
 from beanie import PydanticObjectId
@@ -253,13 +254,16 @@ def test_built_model_carries_the_price_of_the_canonical_model(
     monkeypatch: pytest.MonkeyPatch, provider_config, route: str, priced_as: str
 ) -> None:
     # The model is called by its route, which a deployment name or profile ARN makes unpricable;
-    # the price is the canonical model's, the same lookup the Models page shows.
+    # the price is the canonical model's, the same lookup the Models page shows. LiteLLM answers
+    # with the entry's key, which need not be the string it was asked about.
     monkeypatch.setattr(model_resolution, "decrypt_value", lambda *_a, **_kw: "plain-key")
+    entry = {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+    monkeypatch.setitem(litellm.model_cost, "jarvis-test-entry", entry)
     looked_up: list[str] = []
 
     def fake_info(model: str):
         looked_up.append(model)
-        return {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+        return {"key": "jarvis-test-entry", **entry}
 
     monkeypatch.setattr(model_resolution, "get_litellm_model_info", fake_info)
 
@@ -268,16 +272,23 @@ def test_built_model_carries_the_price_of_the_canonical_model(
     )
 
     assert model.id == route
+    assert model.metadata_key == priced_as
     assert model.pricing == ModelPricing(input=1.5e-07, output=6e-07)
     assert looked_up == [priced_as]
 
 
 @pytest.mark.parametrize(
     "info",
-    [Exception("This model isn't mapped yet"), {"max_input_tokens": 128000}],
-    ids=["unmapped", "no-prices"],
+    [
+        Exception("This model isn't mapped yet"),
+        # A model only a fallback rule matched: LiteLLM answers 0 for both rates, and the key it
+        # returns is not in the model map.
+        {"key": "openai/new-model", "input_cost_per_token": 0, "output_cost_per_token": 0},
+    ],
+    ids=["unmapped", "no-pricing-entry"],
 )
 def test_built_model_without_a_price_carries_none(monkeypatch: pytest.MonkeyPatch, info) -> None:
+    # Without a price the model still has a name for the metrics' model label.
     def fake_info(model: str):
         if isinstance(info, Exception):
             raise info
@@ -285,6 +296,7 @@ def test_built_model_without_a_price_carries_none(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(model_resolution, "get_litellm_model_info", fake_info)
     monkeypatch.setattr(model_resolution, "decrypt_value", lambda *_a, **_kw: "plain-key")
+    monkeypatch.delitem(litellm.model_cost, "openai/new-model", raising=False)
 
     model = model_resolution.build_agno_model(
         _source(OpenAIModelConfig(modelId="new-model", apiKeyEncrypted="encrypted")),
@@ -293,7 +305,32 @@ def test_built_model_without_a_price_carries_none(monkeypatch: pytest.MonkeyPatc
     )
 
     assert model.id == "openai/new-model"
+    assert model.metadata_key == "openai/new-model"
     assert model.pricing is None
+
+
+def test_a_rate_the_model_map_entry_lacks_is_no_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = "openai/jarvis-test-one-rate"
+    entry = {"litellm_provider": "openai", "mode": "chat", "max_input_tokens": 128000, "input_cost_per_token": 3e-06}
+    monkeypatch.setitem(litellm.model_cost, model, entry)
+
+    # LiteLLM answers 0 for the output rate, just as it would for a free model.
+    assert litellm.get_model_info(model)["output_cost_per_token"] == 0
+    assert model_resolution.get_model_pricing(model) is None
+
+
+def test_zero_rates_in_the_model_map_entry_are_a_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = "openai/jarvis-test-free"
+    entry = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "max_input_tokens": 128000,
+        "input_cost_per_token": 0,
+        "output_cost_per_token": 0,
+    }
+    monkeypatch.setitem(litellm.model_cost, model, entry)
+
+    assert model_resolution.get_model_pricing(model) == ModelPricing(input=0, output=0)
 
 
 def _bedrock_source_model() -> LiteLLM:
