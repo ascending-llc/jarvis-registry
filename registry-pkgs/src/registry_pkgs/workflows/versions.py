@@ -33,8 +33,9 @@ async def resolve_workflow_version(
     """Resolve ``version`` of ``workflow`` from either the live doc or ``WorkflowVersion`` history.
 
     Returns the live document when ``version == workflow.version``. Otherwise loads the archived
-    ``WorkflowVersion`` snapshot, reconstructs a ``WorkflowDefinition`` in memory (defaulting
-    ``id`` to ``workflow.id`` and ``version`` to ``version``), and raises
+    ``WorkflowVersion`` snapshot, reconstructs a ``WorkflowDefinition`` in memory, and sets its
+    ``id`` to ``workflow.id`` and ``version`` to ``version``, overriding any values embedded in the
+    snapshot so callers (e.g. workflow ACL checks) always target ``workflow``. Raises
     :class:`WorkflowVersionNotFoundError` when no matching row exists.
     """
     if version == workflow.version:
@@ -57,8 +58,7 @@ async def resolve_workflow_version(
 
     snapshot = workflow_version.definition
     definition = definition_from_snapshot(snapshot)
-    if definition.id is None:
-        definition.id = workflow.id
+    definition.id = workflow.id
     definition.version = version
     return PreparedWorkflowRunDefinition(
         workflow_id=workflow.id,

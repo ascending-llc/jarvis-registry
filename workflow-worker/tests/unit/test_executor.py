@@ -9,8 +9,10 @@ import pytest
 from beanie import PydanticObjectId
 
 from registry_pkgs.database.leased_job import Lease
+from registry_pkgs.models import ScheduleDisabledReason
 from registry_pkgs.models.enums import WorkflowRunStatus
 from registry_pkgs.workflows import run_lease
+from registry_pkgs.workflows.run_access import RunAccessDenialReason, RunAccessDeniedError
 from registry_pkgs.workflows.types import WorkflowConfigError
 from registry_pkgs.workflows.versions import PreparedWorkflowRunDefinition, WorkflowVersionNotFoundError
 from workflow_worker import executor
@@ -646,7 +648,11 @@ async def test_prepare_scheduled_run_disables_schedule_when_definition_missing(
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
 
     assert result is None
-    repository.disable_claim.assert_awaited_once_with(claimed.id, claimed.lease_token)
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        ScheduleDisabledReason.WORKFLOW_UNAVAILABLE,
+    )
     repository.advance_and_insert_run.assert_not_awaited()
 
 
@@ -667,7 +673,11 @@ async def test_prepare_scheduled_run_disables_schedule_when_definition_disabled(
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
 
     assert result is None
-    repository.disable_claim.assert_awaited_once_with(claimed.id, claimed.lease_token)
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        ScheduleDisabledReason.WORKFLOW_UNAVAILABLE,
+    )
     repository.advance_and_insert_run.assert_not_awaited()
 
 
@@ -684,6 +694,7 @@ async def test_prepare_scheduled_run_skips_when_fencing_check_fails(monkeypatch:
     )
     monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
     monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(executor, "check_run_principal_access", AsyncMock())
     monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: datetime.now(UTC))
 
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
@@ -708,7 +719,9 @@ async def test_prepare_scheduled_run_returns_claim_definition_and_run_on_happy_p
     )
     monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
     resolve_mock = AsyncMock(return_value=prepared)
+    access_mock = AsyncMock()
     monkeypatch.setattr(executor, "resolve_workflow_version", resolve_mock)
+    monkeypatch.setattr(executor, "check_run_principal_access", access_mock)
     monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: datetime.now(UTC))
 
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
@@ -724,6 +737,11 @@ async def test_prepare_scheduled_run_returns_claim_definition_and_run_on_happy_p
     assert result_run.id == result_lease.doc_id
     assert result_run.lease_owner == "owner-1"
     resolve_mock.assert_awaited_once_with(definition, 1)
+    access_mock.assert_awaited_once_with(
+        str(claimed.run_as_user_id),
+        prepared.definition,
+        workflow_permission="VIEW",
+    )
     repository.disable_claim.assert_not_awaited()
 
 
@@ -755,6 +773,7 @@ async def test_prepare_scheduled_run_disables_unpinned_or_unbound_schedule(
     repository.disable_claim.assert_awaited_once_with(
         claimed.id,
         claimed.lease_token,
+        ScheduleDisabledReason.VERSION_NOT_PINNED,
         extra_filter={
             "workflow_version": claimed.workflow_version,
             "run_as_user_id": claimed.run_as_user_id,
@@ -788,8 +807,184 @@ async def test_prepare_scheduled_run_disables_schedule_when_pinned_version_missi
     repository.disable_claim.assert_awaited_once_with(
         claimed.id,
         claimed.lease_token,
+        ScheduleDisabledReason.VERSION_NOT_FOUND,
         extra_filter={"workflow_version": 99},
     )
+    repository.advance_and_insert_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("denial_reason", "key", "expected_disabled_reason"),
+    [
+        (RunAccessDenialReason.NO_PRINCIPAL, None, ScheduleDisabledReason.RUN_AS_USER_NOT_FOUND),
+        (RunAccessDenialReason.USER_NOT_FOUND, None, ScheduleDisabledReason.RUN_AS_USER_NOT_FOUND),
+        (RunAccessDenialReason.WORKFLOW_PERMISSION, None, ScheduleDisabledReason.WORKFLOW_ACCESS_REVOKED),
+        (RunAccessDenialReason.EXECUTOR, "github-mcp", ScheduleDisabledReason.EXECUTOR_ACCESS_REVOKED),
+    ],
+)
+async def test_prepare_scheduled_run_disables_schedule_on_preflight_denial(
+    monkeypatch: pytest.MonkeyPatch,
+    denial_reason: RunAccessDenialReason,
+    key: str | None,
+    expected_disabled_reason: ScheduleDisabledReason,
+) -> None:
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(workflow_version=2)
+    definition = _definition(version=2)
+    prepared = _prepared(definition)
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(return_value=True),
+        skip_occurrence=AsyncMock(),
+        advance_and_insert_run=AsyncMock(),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(
+        executor,
+        "check_run_principal_access",
+        AsyncMock(side_effect=RunAccessDeniedError("denied", reason=denial_reason, key=key)),
+    )
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is None
+    repository.disable_claim.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        expected_disabled_reason,
+        extra_filter={
+            "workflow_version": claimed.workflow_version,
+            "run_as_user_id": claimed.run_as_user_id,
+        },
+    )
+    repository.skip_occurrence.assert_not_awaited()
+    repository.advance_and_insert_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_scheduled_run_fires_when_user_lost_edit_but_kept_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from registry_pkgs.access_control import ResourcePermissions
+    from registry_pkgs.workflows import run_access
+
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(workflow_version=2)
+    definition = _definition(version=2)
+    definition.nodes = []
+    prepared = _prepared(definition)
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(),
+        skip_occurrence=AsyncMock(),
+        advance_and_insert_run=AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: datetime.now(UTC))
+    monkeypatch.setattr(
+        run_access.User,
+        "get",
+        AsyncMock(return_value=SimpleNamespace(id=claimed.run_as_user_id)),
+    )
+    monkeypatch.setattr(run_access, "resolve_group_ids_for_loaded_user", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        run_access,
+        "get_user_permissions_for_resources",
+        AsyncMock(return_value={definition.id: ResourcePermissions(VIEW=True, EDIT=False)}),
+    )
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is not None
+    repository.disable_claim.assert_not_awaited()
+    repository.skip_occurrence.assert_not_awaited()
+    repository.advance_and_insert_run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_prepare_scheduled_run_skips_occurrence_on_transient_access_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(workflow_version=2)
+    definition = _definition(version=2)
+    prepared = _prepared(definition)
+    next_run_at = datetime.now(UTC) + timedelta(minutes=30)
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(),
+        skip_occurrence=AsyncMock(return_value=True),
+        release_claim=AsyncMock(),
+        advance_and_insert_run=AsyncMock(),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(
+        executor,
+        "check_run_principal_access",
+        AsyncMock(side_effect=RuntimeError("ACL outage")),
+    )
+    monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: next_run_at)
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is None
+    repository.skip_occurrence.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        next_run_at,
+        extra_filter={
+            "cron_expression": claimed.cron_expression,
+            "timezone": claimed.timezone,
+        },
+    )
+    repository.release_claim.assert_not_awaited()
+    repository.disable_claim.assert_not_awaited()
+    repository.advance_and_insert_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_scheduled_run_releases_claim_when_skip_fencing_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(workflow_version=2)
+    definition = _definition(version=2)
+    prepared = _prepared(definition)
+    next_run_at = datetime.now(UTC) + timedelta(minutes=30)
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(),
+        skip_occurrence=AsyncMock(return_value=False),
+        release_claim=AsyncMock(return_value=True),
+        advance_and_insert_run=AsyncMock(),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(
+        executor,
+        "check_run_principal_access",
+        AsyncMock(side_effect=RuntimeError("ACL outage")),
+    )
+    monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: next_run_at)
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is None
+    repository.skip_occurrence.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        next_run_at,
+        extra_filter={
+            "cron_expression": claimed.cron_expression,
+            "timezone": claimed.timezone,
+        },
+    )
+    repository.release_claim.assert_awaited_once_with(claimed.id, claimed.lease_token)
+    repository.disable_claim.assert_not_awaited()
     repository.advance_and_insert_run.assert_not_awaited()
 
 

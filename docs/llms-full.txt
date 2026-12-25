@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-25T00:28:01Z
+Last updated: 2026-12-22T17:47:42Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -2259,9 +2259,16 @@ That means Jarvis Registry gives you a single control plane for both:
 Published URL: https://jarvisregistry.com/features/skill-gateway/
 Source Markdown: docs/features/skill-gateway.md
 
+---
+description: "Create or import private AI skills in Jarvis Registry. Review scan results for each version and grant developers access before they sync with the AI Skills CLI."
+schema_type: TechArticle
+image: img/skill-access-check.webp
+image_alt: Only the account with VIEW can fetch the private skill in this two-account test.
+---
+
 # Skill Gateway
 
-The **Skill Gateway** is a private, organization-managed catalog for authoring, importing, governing, and distributing approved AI skills. Skills remain private by default and are shared through Registry ACLs; the [AI Skills CLI](ai-skills-cli.md) delivers accessible skills to supported developer tools without publishing private content to a public marketplace.
+The **Skill Gateway** is a private catalog for your team’s AI skills. Write a skill in Jarvis Registry or import it from Git. Each skill starts out private. Once you approve it, choose who can use it. Developers use the [AI Skills CLI](ai-skills-cli.md) to sync the skills they can access without posting them to a public marketplace.
 
 [Request a Skill Gateway demo](https://ascendingdc.com/about/contact-us/?p=https%3A%2F%2Fjarvisregistry.com%2Ffeatures%2Fskill-gateway%2F){ .md-button .md-button--primary }
 
@@ -2269,13 +2276,13 @@ The **Skill Gateway** is a private, organization-managed catalog for authoring, 
 
 ## Manage Skills in the Registry
 
-Skills can be created and edited through the Registry UI or API. Teams can organize them with categories and tags, track a version, and enable or disable a skill as its availability changes. Each skill can include its `SKILL.md` content and supporting text or binary files.
+Create a skill in the Registry UI or through the API. You can also import it from Git. Give the skill a version, add tags and choose a category. You can edit, enable or disable it as needs change. Each skill can include its `SKILL.md` file and supporting text or binary files.
 
-Supporting files are validated before they are stored. Paths must be normalized relative POSIX paths, individual files are limited to 5 MiB, a skill can contain up to 200 files, and the total supporting-file payload is limited to 10 MiB. These limits keep skill content predictable for both the Registry and downstream sync clients.
+The Registry checks each file before it saves it. Use a normalized, relative POSIX path. Each file can be up to 5 MiB. A skill can have up to 200 supporting files, with a combined limit of 10 MiB.
 
 ## Govern Access with ACLs
 
-Skills are private resources by default. The Registry applies resource-level ACL permissions so access can be scoped to the authenticated user and the individual skill:
+Skills are private by default. An **access control list** is the set of grants for one skill. Each grant defines what a user or group can do with that skill.
 
 | Permission | What it allows |
 | --- | --- |
@@ -2284,36 +2291,59 @@ Skills are private resources by default. The Registry applies resource-level ACL
 | **DELETE** | Remove the skill or its supporting files |
 | **SHARE** | Manage access for other users or groups |
 
-The skill creator receives full permissions, while other users receive only the access explicitly granted to them. Listing and content endpoints filter by ACL, so an inaccessible skill is not presented as an available delivery target.
+The creator has all four rights. Other users get only the rights you grant them, directly or through a group. The Registry checks these grants when a user lists or reads skills. A skill the user cannot access will not appear as a sync target.
 
 <span id="import-from-github"></span>
 
 ## Import from Git Providers
 
-Skill Gateway supports any Git provider, including GitHub and GitLab. Repository import moves skills in one direction: source repository to Registry. The Registry does not push changes back to the source repository.
+You can import from any Git provider, including GitHub and GitLab. Skills move from the source repo to the Registry. The Registry never pushes changes back to Git.
 
-The [GitHub source sync API](../design/skill-sync-source-api.md) documents the GitHub App connection and provider-specific fields used in the [private skill walkthrough](../walkthroughs/private-skill-lifecycle.md). These examples describe the GitHub integration rather than limiting Skill Gateway to one provider.
+The [private skill walkthrough](../walkthroughs/private-skill-lifecycle.md) uses GitHub. See the [GitHub source sync API](../design/skill-sync-source-api.md) for the GitHub App setup and the fields you need.
 
-The documented GitHub import pipeline resolves the selected ref to a commit, downloads an immutable repository snapshot, and discovers skill folders containing `SKILL.md` in configured repository paths. It safely extracts those paths with protections for traversal, links, oversized files, and decompression bombs. Each discovered skill is parsed and validated before the sync applies the batch atomically; item-level errors are retained so operators can see which skills were skipped or failed without losing the job's overall report.
+The Registry finds the commit for your GitHub branch or tag. It fetches a fixed copy and looks for `SKILL.md` in the paths you set. As it unpacks the files, it checks paths, links, file sizes and the size of the expanded data. It checks each skill before it applies the batch in one step. Read the job report to see what failed or was skipped.
+
+### How do I review a GitHub import before sharing it?
+
+With the optional scan worker enabled, a supported GitHub import queues an advisory scan. The worker runs [Cisco Skill Scanner](https://github.com/cisco-ai-defense/skill-scanner) and [NVIDIA SkillSpector](https://github.com/NVIDIA/SkillSpector). Check the [scanner versions for your release](https://github.com/ascending-llc/jarvis-registry/blob/asc0.6.0/docker/skill-scanners/README.md). A **finding** is a reason to inspect the files. Your team decides who may use the skill.
+
+1. Open the skill in the Skills UI. Match the findings to the package version you plan to share.
+2. Check [the status of each scan](../design/skill-scan-api.md#6-semantics-the-ui-must-respect). For example, a job can finish even if one tool only ran part of its checks. Read the findings and check the files yourself.
+3. Record the version, who reviewed it, the findings and the decision. If you approve that version, grant access to the intended users or groups. Repeat the review when the skill changes.
+
+**Scan results at a glance.** Check the version even if the screen still shows a result. Use these [scan fields](../design/skill-scan-api.md#1-overview) to decide what to do next.
+
+| What you see | What to check |
+| --- | --- |
+| Pending or scanning | The summary can still show the last run. Wait for the new one. |
+| Partial result | Keep the findings. Check which part did not run and why. |
+| Stale result | The skill changed since the scan. Ask a team member with EDIT to run it again. |
+| Outdated tool | The tool or model has changed. Check which one produced the report. |
+
+For example, suppose a skill that writes release notes now asks to send a file to a new site. Check the change in Git. Does the task need that step? Which file would it send, and who owns the site? If you cannot explain the change, hold the grant and ask the author. Keep the commit ID with the review so the next person can see what you checked. See [NIST’s guidance on reviewing code](https://csrc.nist.gov/pubs/sp/800/218/final) for the broader review process.
 
 ## Private Hosting and Governance
 
-The enterprise benefit is controlled distribution:
+Use [least privilege](https://csrc.nist.gov/glossary/term/least_privilege) when you share a skill. Give VIEW to a developer who needs to read and download it. Keep EDIT and SHARE for the people who own those tasks.
 
 - Keep organization-approved skills in a private Registry deployment.
 - Scope access per user, group, and skill resource through ACLs.
 - Protect source-provider and Registry credentials behind the configured authentication flow.
 - Share approved content with developers without publishing private skills to a public marketplace.
 
+**Test setup for a new grant.** Use a test skill and two accounts with the same read scope. Give one account VIEW. Check that the other has no grant, even through a group. Sign in as each user in a clean project. Only the first should be able to fetch the skill. Check a fresh download each time. An old file on disk tells you nothing about the current grant.
+
+![Two users try to fetch the same private skill. Only the user with VIEW should receive a fresh copy.](../img/skill-access-check.webp){ width="720" height="424" loading="lazy" }
+
 ## Deliver Skills to Developer Tools
 
-Skill Gateway supports skill consumers including Claude Code, Codex, GitHub Copilot, and Cursor. The [AI Skills CLI](ai-skills-cli.md) delivers accessible Registry skills into personal or project environments using its documented directory modes. Use the client-specific setup for skill loading; the CLI repository contains the operational installation and command reference. MCP client connections are a separate capability.
+Skill Gateway supports Claude Code, Codex, GitHub Copilot and Cursor. Use the [AI Skills CLI](ai-skills-cli.md) to sync the skills you can access to a personal or project folder. The [CLI repository](https://github.com/ascending-llc/jarvis-registry-cli) covers installation and commands. Follow the setup for your client to check which files it loads. Connecting to an MCP server is a separate step.
 
 ## Common Questions
 
 ### What is a private skill marketplace?
 
-A private skill marketplace is an organization-controlled catalog for approved skills, with access limited by the organization's policies. Jarvis Skill Gateway provides Registry-based authoring, Git-provider import, version and metadata management, and ACL-governed sharing rather than publishing private skills to a public marketplace.
+A **private skill marketplace** is a catalog where your team controls who can get each skill. In Jarvis Skill Gateway, you can write a skill, import it from Git or do both. You control the version, metadata and access without publishing it to a public site.
 
 ### Which developer tools can receive Registry skills?
 

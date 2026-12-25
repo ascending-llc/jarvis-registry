@@ -767,6 +767,7 @@ class WorkflowService:
             {
                 "$set": {
                     "enabled": False,
+                    "disabled_reason": None,
                     "next_run_at": None,
                     "locked_until": None,
                     "lease_token": None,

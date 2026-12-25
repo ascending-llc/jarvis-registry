@@ -42,7 +42,14 @@ from .skill_scan_toolset import SKILL_SCAN_TOOLSET_ID, SkillScanToolDescriptor, 
 from .skill_sync_job import SkillSyncJob
 from .skill_sync_source import SkillSyncSource
 from .token_type import TokenType
-from .workflow import NodeRun, WorkflowDefinition, WorkflowRun, WorkflowSchedule, WorkflowVersion
+from .workflow import (
+    NodeRun,
+    ScheduleDisabledReason,
+    WorkflowDefinition,
+    WorkflowRun,
+    WorkflowSchedule,
+    WorkflowVersion,
+)
 
 __all__ = [
     "A2AAgent",
@@ -76,6 +83,7 @@ __all__ = [
     "SkillSyncSource",
     "RegistryAccessRole",
     "NodeRun",
+    "ScheduleDisabledReason",
     "WorkflowDefinition",
     "WorkflowRun",
     "WorkflowSchedule",
