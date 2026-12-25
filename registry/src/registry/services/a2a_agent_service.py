@@ -37,7 +37,12 @@ from registry_pkgs.models.a2a_agent import (
 from registry_pkgs.models.federation_metadata import is_federated_resource
 from registry_pkgs.vector.repositories.a2a_agent_repository import A2AAgentRepository
 
-from ..constants import SYNC_MARKER_FIELDS, VECTOR_DELETE_SKIPPED_FALLBACK, VECTOR_SYNC_SKIPPED_FALLBACK
+from ..constants import (
+    AGENT_CARD_ERRORS,
+    SYNC_MARKER_FIELDS,
+    VECTOR_DELETE_SKIPPED_FALLBACK,
+    VECTOR_SYNC_SKIPPED_FALLBACK,
+)
 from ..core.config import settings
 from ..schemas.a2a_agent_api_schemas import AgentCreateRequest, AgentUpdateRequest
 from .background_task_tracker import BackgroundTaskTracker, TrackerShutdownError
@@ -46,7 +51,8 @@ from .vector_sync_helpers import VectorSyncBusyError, VectorSyncPlan, sync_pendi
 
 logger = logging.getLogger(__name__)
 
-_WELL_KNOWN_SUFFIX_RE = re.compile(r"/\.well-known(/.*)?$")
+# DOTALL keeps suffix matching linear even when a fallback card URL contains newlines.
+_WELL_KNOWN_SUFFIX_RE = re.compile(r"/\.well-known(?:/.*)?\Z", re.DOTALL)
 _A2A_PROXY_SCOPE = "a2a-proxy-ops"
 _A2A_PROXY_SCOPE_DESCRIPTION = "Invoke managed A2A agents via the Jarvis Registry proxy"
 
@@ -189,43 +195,41 @@ class A2AAgentService:
         await validate_egress_url(base_url)
 
         timeout = a2a_http.Timeout(timeout_seconds)
-        last_404_error: Exception | None = None
-        first_non_404_http_error: Exception | None = None
-        first_transport_error: Exception | None = None
-        first_parse_error: Exception | None = None
+        first_http_error: str | None = None
+        first_transport_error: str | None = None
+        first_parse_error: str | None = None
         fetched_card: AgentCard | None = None
 
         well_known_paths = (".well-known/agent-card.json", ".well-known/agent.json", "")
 
         async with guarded_a2a_client(timeout=timeout) as client:
             for path in well_known_paths:
+                # SDK exceptions can include the card payload, so log a safe summary instead of the exception.
+                target = path or "<base url>"
                 try:
                     resolver = A2ACardResolver(
                         base_url=base_url,
                         httpx_client=client,
                         agent_card_path=path,
                     )
-                    agent_card = await resolver.get_agent_card()
-                    logger.info(f"Successfully fetched agent card from {base_url}/{path}: {agent_card.name}")
-                    fetched_card = agent_card
+                    fetched_card = await resolver.get_agent_card()
+                    logger.info("Fetched agent card from %s", target)
                     break
                 except A2AClientHTTPError as e:
                     if e.status_code == 404:
-                        logger.debug(f"Agent card not found at {base_url}/{path}, trying next path")
-                        last_404_error = e
+                        logger.debug("Agent card not found at %s", target)
                         continue
 
-                    logger.error(f"HTTP error (non-404) fetching from {base_url}/{path}: {e}")
-                    if first_non_404_http_error is None:
-                        first_non_404_http_error = e
+                    reason = describe_upstream_failure(e)
+                    first_http_error = first_http_error or reason
                 except (a2a_http.HTTPError, a2a_http.TimeoutException) as e:
-                    logger.error(f"Transport error fetching from {base_url}/{path}: {e}")
-                    if first_transport_error is None:
-                        first_transport_error = e
+                    reason = describe_upstream_failure(e)
+                    first_transport_error = first_transport_error or reason
                 except Exception as e:
-                    logger.error(f"Error parsing or validating card from {base_url}/{path}: {e}")
-                    if first_parse_error is None:
-                        first_parse_error = e
+                    reason = describe_upstream_failure(e)
+                    first_parse_error = first_parse_error or reason
+                # %r escapes newlines: a base URL taken from a stored card is not validated.
+                logger.error("Failed to fetch agent card from %r at %s (%s)", base_url, target, reason)
 
         if fetched_card is not None:
             if fetched_card.url:
@@ -235,26 +239,15 @@ class A2AAgentService:
                     await validate_egress_url(str(interface.url))
             return fetched_card
 
-        if first_non_404_http_error is not None:
-            raise A2AAgentCardUpstreamException(
-                f"Failed to fetch agent card from {base_url}: {describe_upstream_failure(first_non_404_http_error)}"
-            )
+        if first_http_error:
+            raise A2AAgentCardUpstreamException(f"Failed to fetch agent card: {first_http_error}")
+        if first_transport_error:
+            raise A2AAgentCardTransportException(f"Failed to fetch agent card: {first_transport_error}")
+        if first_parse_error:
+            raise A2AAgentCardParseException(f"Failed to parse agent card: {first_parse_error}")
 
-        if first_transport_error is not None:
-            raise A2AAgentCardTransportException(
-                f"Failed to fetch agent card from {base_url}: {describe_upstream_failure(first_transport_error)}"
-            )
-
-        if first_parse_error is not None:
-            raise A2AAgentCardParseException(
-                f"Failed to parse agent card from {base_url}: {describe_upstream_failure(first_parse_error)}"
-            )
-
-        if last_404_error is not None:
-            tried = ", ".join(p if p else "<base url>" for p in well_known_paths)
-            raise A2AAgentCardNotFoundException(f"Agent card not found at {base_url} (tried: {tried})")
-
-        raise A2AAgentCardUpstreamException(f"Failed to fetch agent card from {base_url} for unknown reason")
+        tried = ", ".join(path or "<base url>" for path in well_known_paths)
+        raise A2AAgentCardNotFoundException(f"Agent card not found (tried: {tried})")
 
     async def _fetch_agent_card_from_url(self, url: str) -> AgentCard:
         """
@@ -273,21 +266,13 @@ class A2AAgentService:
             A2AAgentCardParseException: If payload cannot be parsed/validated
         """
         try:
-            logger.info(f"Fetching agent card from {url} using SDK")
             return await self._resolve_agent_card_with_fallback(base_url=url, timeout_seconds=15.0)
-        except (
-            A2AAgentCardNotFoundException,
-            A2AAgentCardTransportException,
-            A2AAgentCardUpstreamException,
-            A2AAgentCardParseException,
-            EgressDeniedError,
-        ):
+        except (*AGENT_CARD_ERRORS, EgressDeniedError):
             raise
         except Exception as e:
-            logger.error(f"Unexpected error fetching agent card from {url}: {e}", exc_info=True)
-            raise A2AAgentCardUpstreamException(
-                f"Failed to fetch agent card from {url}: {describe_upstream_failure(e)}"
-            )
+            reason = describe_upstream_failure(e)
+            logger.exception("Unexpected error fetching agent card from %r", url)
+            raise A2AAgentCardUpstreamException(f"Failed to fetch agent card: {reason}") from e
 
     @staticmethod
     def _resolve_current_agent_url(agent: A2AAgent) -> str | None:
@@ -532,8 +517,6 @@ class A2AAgentService:
             # so config.url has a stable invariant and discovery always starts from the root.
             discovery_url = _normalize_config_url(str(data.url))
 
-            # Fetch agent card from URL using SDK - KEEP ORIGINAL DATA
-            logger.info(f"Fetching agent card from URL for new agent: {discovery_url}")
             agent_card = await self._fetch_agent_card_from_url(discovery_url)
 
             # DO NOT modify the agent_card - store it as-is
@@ -567,9 +550,7 @@ class A2AAgentService:
             )
             marker = self._mark_vector_sync_pending(agent)
             await agent.insert(session=session)
-            logger.info(
-                f"Created agent: {agent.config.title} (ID: {agent.id}, path: {agent.path}) with wellKnown sync enabled"
-            )
+            logger.info("Created agent %s with well-known sync enabled", agent.id)
 
             # New agent: full sync. Scheduled by the route after the transaction commits (see note on
             # update_agent's return), so the immediate task never lands before the marker it clears.
@@ -644,7 +625,7 @@ class A2AAgentService:
                 current_url_normalized = current_url.rstrip("/") if current_url else None
 
                 if new_url_normalized != current_url_normalized:
-                    logger.info(f"URL changed from {current_url} to {new_url}, fetching new agent card")
+                    logger.info("URL changed for agent %s, fetching new card", agent_id)
 
                     agent_card = await self._fetch_agent_card_from_url(new_url)
 
@@ -681,13 +662,12 @@ class A2AAgentService:
                         agent.wellKnown.lastSyncStatus = "success"
                         agent.wellKnown.lastSyncVersion = agent_card.version
                 else:
-                    logger.debug(f"URL unchanged ({new_url}), skipping agent card fetch")
+                    logger.debug("URL unchanged for agent %s, skipping card fetch", agent_id)
                     # Only re-normalize an already-set config.url (e.g. trailing-slash
                     # formatting drift). Never backfill from None — for AgentCore-federated
                     # agents, config.url is intentionally unset, and card.url (kept fresh by
                     # federation resync) must remain the sole source of truth for discovery.
                     if agent.config and agent.config.url and str(agent.config.url) != new_url:
-                        logger.debug(f"Normalizing stored config.url from {agent.config.url!r} to {new_url!r}")
                         agent.config.url = new_url
 
             # Update config fields (title, description, type)
@@ -733,7 +713,7 @@ class A2AAgentService:
                 raise ConcurrentModificationException(
                     "This agent was modified or deleted during update; reload and retry"
                 )
-            logger.info(f"Updated agent: {agent.config.title} (ID: {agent_id})")
+            logger.info("Updated agent %s", agent_id)
 
             # The update hook recomputes the hash before the write.
             # Scheduled by the route after the transaction commits, so the immediate task never lands
@@ -914,12 +894,8 @@ class A2AAgentService:
             if agent_url is None:
                 raise ValueError("Agent URL is not configured")
             if not (agent.config and agent.config.url):
-                logger.warning(
-                    f"Agent {agent_id} missing config.url, falling back to card.url for discovery "
-                    f"(normalized to {agent_url!r}). Consider updating the agent to set config.url."
-                )
+                logger.warning("Agent %s missing config.url, falling back to card.url for discovery", agent_id)
 
-            logger.info(f"Fetching agent card from {agent_url} using SDK")
             updated_card = await self._resolve_agent_card_with_fallback(base_url=agent_url, timeout_seconds=10.0)
 
             changes = []
@@ -959,12 +935,17 @@ class A2AAgentService:
         except (ValueError, FederatedResourceReadOnlyException, ConcurrentModificationException):
             raise
         except Exception as e:
-            message = f"HTTP error: {e}" if isinstance(e, A2AAgentCardTransportException) else str(e)
+            if isinstance(e, A2AAgentCardTransportException):
+                message = f"HTTP error: {e}"
+            elif isinstance(e, AGENT_CARD_ERRORS):
+                message = str(e)
+            else:
+                message = f"Well-known sync failed ({type(e).__name__})"
             await self._record_wellknown_failure(agent, original_card, snapshot, message, session)
             logger.exception("Error syncing agent %s from well-known", agent_id)
             raise
 
-        logger.info("Successfully synced agent %s from well-known: %d changes", agent.card.name, len(changes))
+        logger.info("Successfully synced agent %s from well-known: %d changes", agent_id, len(changes))
         self.schedule_vector_sync(VectorSyncPlan(doc=agent, marker=marker, full_resync=True))
         return {
             "message": "Well-known configuration synced successfully",
