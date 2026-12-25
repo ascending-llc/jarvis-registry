@@ -53,6 +53,9 @@ LOGIN_TOKEN_COMMIT_MAX_ATTEMPTS = 3
 
 INVALID_CLIENT_ERROR = "invalid_client"
 
+# Only these errors invalidate the refresh token itself. A client secret can be fixed independently.
+_DEAD_REFRESH_TOKEN_ERRORS = frozenset({"invalid_grant", "bad_refresh_token"})
+
 # AS metadata endpoints whose change means the server's OAuth configuration moved: a stored DCR client
 # doesn't survive it, and a 401 recovery treats it as changed discovery.
 _DISCOVERY_IDENTITY_FIELDS = ("authorization_endpoint", "token_endpoint", "registration_endpoint")
@@ -1037,6 +1040,11 @@ class MCPOAuthService:
         if not self._binding_matches(refresh_doc.metadata, binding, static):
             return False, "Refresh token is bound to a different OAuth client or authorization server"
 
+        async def has_fresh_access_token() -> bool:
+            return await self._fresh_access_token_available(
+                user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
+            )
+
         # 3./4. Serialize refreshes for this user and server across pods.
         async with AsyncExitStack() as stack:
             try:
@@ -1044,18 +1052,14 @@ class MCPOAuthService:
                     self._refresh_lock(user_id, str(server.id), wait_for_result=True)
                 )
             except OAuthCoordinationError:
-                if await self._fresh_access_token_available(
-                    user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
-                ):
+                if await has_fresh_access_token():
                     return True, None
                 raise
             except RedisError as e:
                 logger.warning(f"Refresh lock unavailable for {user_id}/{server_name}: {e}")
                 raise OAuthCoordinationError("OAuth coordination unavailable; retry") from e
 
-            if await self._fresh_access_token_available(
-                user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
-            ):
+            if await has_fresh_access_token():
                 logger.info(f"Another refresh already stored a new access token for {user_id}/{server_name}")
                 return True, None
 
@@ -1081,6 +1085,19 @@ class MCPOAuthService:
             except OAuthTokenEndpointError as e:
                 if e.error_code == INVALID_CLIENT_ERROR and not static:
                     await self.invalidate_registry_oauth_client(server, oauth_config["client_id"])
+                elif e.error_code in _DEAD_REFRESH_TOKEN_ERRORS:
+                    # A new lease owner may have rotated the token but not yet committed its replacement.
+                    try:
+                        await lease.ensure_owned()
+                    except OAuthCoordinationError:
+                        if await has_fresh_access_token():
+                            return True, None
+                        raise
+
+                    # A login can replace both credentials while the refresh request is in flight.
+                    deleted = await self.token_service.delete_refresh_token_if_unchanged(server_name, snapshot)
+                    if not deleted and await has_fresh_access_token():
+                        return True, None
                 return False, (
                     f"Token refresh failed: {e.error_code}"
                     if e.error_code
@@ -1093,9 +1110,7 @@ class MCPOAuthService:
             try:
                 await self.token_service.commit_oauth_tokens(server_name, new_tokens, binding, snapshot)
             except OAuthCoordinationError:
-                if await self._fresh_access_token_available(
-                    user_id, server_name, rejected_access_token, state, static, endpoint_binding=fp
-                ):
+                if await has_fresh_access_token():
                     return True, None
                 raise
             return True, None

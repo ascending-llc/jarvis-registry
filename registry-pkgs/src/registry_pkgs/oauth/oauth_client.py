@@ -3,6 +3,7 @@
 import logging
 import re
 import secrets
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -28,24 +29,40 @@ logger = logging.getLogger(__name__)
 _RFC6749_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
-def _raise_for_token_endpoint_4xx(resp: httpx2.Response) -> httpx2.Response:
-    """Authlib compliance hook: turn a token-endpoint 4xx into OAuthTokenEndpointError with its error code."""
-    if 400 <= resp.status_code < 500:
-        error_code: str | None = None
-        try:
-            body = resp.json()
-        except ValueError:
-            body = None
-        if isinstance(body, dict) and isinstance(body.get("error"), str):
-            raw_error = body["error"]
-            if _RFC6749_ERROR_CODE_RE.fullmatch(raw_error):
-                error_code = raw_error
-        raise OAuthTokenEndpointError(
-            f"Token endpoint returned {resp.status_code} ({error_code or 'no error code'})",
-            error_code=error_code,
-            status_code=resp.status_code,
-        )
-    return resp
+def _token_response_hook(*request_secrets: str | None) -> Callable[[httpx2.Response], httpx2.Response]:
+    """Bind credentials to this request without exposing them in the callback's repr."""
+    return lambda resp: _raise_for_token_endpoint_error(resp, request_secrets)
+
+
+def _raise_for_token_endpoint_error(
+    resp: httpx2.Response, request_secrets: tuple[str | None, ...] = ()
+) -> httpx2.Response:
+    """Raise on a 4xx or a 2xx carrying an OAuth error without an access token."""
+    if not (resp.is_success or resp.is_client_error):
+        return resp
+
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+
+    payload = body if isinstance(body, dict) else {}
+    raw_error = payload.get("error")
+    error = raw_error if isinstance(raw_error, str) else ""
+
+    # A provider returning both fields may already have rotated the credentials.
+    has_access_token = payload.get("access_token") not in (None, "")
+    if resp.is_success and (not error or has_access_token):
+        return resp
+
+    # A provider may echo a credential that also looks like a valid error code.
+    credentials = (*request_secrets, payload.get("access_token"), payload.get("refresh_token"), payload.get("id_token"))
+    error_code = error if _RFC6749_ERROR_CODE_RE.fullmatch(error) and error not in credentials else None
+    raise OAuthTokenEndpointError(
+        f"Token endpoint returned {resp.status_code} ({error_code or 'no error code'})",
+        error_code=error_code,
+        status_code=resp.status_code,
+    )
 
 
 class OAuthClient:
@@ -185,10 +202,10 @@ class OAuthClient:
             authorization_code: Authorization code from OAuth provider
 
         Returns:
-            OAuthTokens if successful, None on a non-4xx failure
+            OAuthTokens on success, or None if the exchange failed without a clear rejection.
 
         Raises:
-            OAuthTokenEndpointError: The token endpoint answered with an HTTP 4xx.
+            OAuthTokenEndpointError: The endpoint returned a 4xx or a 2xx with an error and no access token.
         """
         if not flow_metadata.metadata or not flow_metadata.client_info:
             logger.error("Missing metadata or client info for token exchange")
@@ -203,7 +220,12 @@ class OAuthClient:
 
         # Create client with code_verifier for PKCE
         client = self._get_client(flow_metadata, flow_metadata.code_verifier)
-        client.register_compliance_hook("access_token_response", _raise_for_token_endpoint_4xx)
+        client.register_compliance_hook(
+            "access_token_response",
+            _token_response_hook(
+                authorization_code, flow_metadata.code_verifier, flow_metadata.client_info.client_secret
+            ),
+        )
         try:
             # Additional parameters from config
             extra_params = {}
@@ -258,10 +280,10 @@ class OAuthClient:
             resource: RFC 8707 resource indicator, sent when not None
 
         Returns:
-            New OAuthTokens if successful, None on a non-4xx failure
+            New OAuthTokens on success, or None if the refresh failed without a clear rejection.
 
         Raises:
-            OAuthTokenEndpointError: The token endpoint answered with an HTTP 4xx.
+            OAuthTokenEndpointError: The endpoint returned a 4xx or a 2xx with an error and no access token.
         """
         token_url = oauth_config.get("token_url")
         if not token_url:
@@ -282,7 +304,9 @@ class OAuthClient:
             transport=guarded_httpx2_transport(),
             trust_env=False,
         )
-        client.register_compliance_hook("refresh_token_response", _raise_for_token_endpoint_4xx)
+        client.register_compliance_hook(
+            "refresh_token_response", _token_response_hook(refresh_token, oauth_config.get("client_secret"))
+        )
         try:
             logger.debug(f"Refreshing tokens at {token_url}")
 

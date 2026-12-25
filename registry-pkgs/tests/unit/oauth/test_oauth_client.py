@@ -7,7 +7,7 @@ import httpx2
 import pytest
 
 from registry_pkgs.oauth.errors import OAuthTokenEndpointError
-from registry_pkgs.oauth.oauth_client import OAuthClient, _raise_for_token_endpoint_4xx
+from registry_pkgs.oauth.oauth_client import OAuthClient, _raise_for_token_endpoint_error
 from registry_pkgs.oauth.schemas import (
     MCPOAuthFlowMetadata,
     OAuthClientInformation,
@@ -882,7 +882,7 @@ class TestRefreshTokensRequestAndErrors:
 
     CONFIG = {
         "client_id": "client-1",
-        "client_secret": "secret-1",
+        "client_secret": "CANARY-SECRET",
         "token_url": "https://as.example.com/token",
         "scope": "read write",
         "token_endpoint_auth_methods_supported": ["client_secret_post"],
@@ -923,47 +923,75 @@ class TestRefreshTokensRequestAndErrors:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("status", "body", "code"),
+        ("status", "payload", "code"),
         [
-            (400, {"error": "invalid_grant"}, "invalid_grant"),
-            (401, {"error": "invalid_client", "error_description": "gone"}, "invalid_client"),
+            (200, {"error": "bad_refresh_token"}, "bad_refresh_token"),
+            (200, {"error": "x\nCANARY-RAW"}, None),
+            (200, {"error": "CANARY-OLD"}, None),
+            (400, {"error": "CANARY-SECRET"}, None),
+            (200, {"error": "CANARY-NEW", "refresh_token": "CANARY-NEW"}, None),
+            (200, {"error": "CANARY-ID", "id_token": "CANARY-ID"}, None),
+            (400, {"error": "CANARY-ACCESS", "access_token": "CANARY-ACCESS"}, None),
+            (400, {"error": "invalid_grant", "refresh_token": "CANARY-NEW"}, "invalid_grant"),
+            (401, {"error": "invalid_client"}, "invalid_client"),
             (400, None, None),
         ],
     )
-    async def test_refresh_4xx_raises_token_endpoint_error(self, oauth_client, status, body, code):
+    async def test_refresh_rejection_is_sanitized(
+        self,
+        oauth_client: OAuthClient,
+        status: int,
+        payload: dict[str, str] | None,
+        code: str | None,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         def handler(request: httpx2.Request) -> httpx2.Response:
-            if body is None:
-                return httpx2.Response(status, content=b"<html>bad</html>")
-            return httpx2.Response(status, json=body)
+            if payload is None:
+                return httpx2.Response(status, text="<html>CANARY-BODY</html>")
+            return httpx2.Response(status, json={**payload, "error_description": "CANARY-DESC"})
 
+        caplog.set_level("DEBUG", logger="registry_pkgs.oauth.oauth_client")
         with _mock_token_endpoint(handler), pytest.raises(OAuthTokenEndpointError) as exc_info:
-            await oauth_client.refresh_tokens(self.CONFIG, "refresh-1")
+            await oauth_client.refresh_tokens(self.CONFIG, "CANARY-OLD")
 
         assert exc_info.value.error_code == code
+        assert exc_info.value.status_code == status
+        assert "CANARY" not in str(exc_info.value)
+        assert "CANARY" not in caplog.text
 
     @pytest.mark.asyncio
-    async def test_refresh_5xx_returns_none(self, oauth_client):
-        def handler(request: httpx2.Request) -> httpx2.Response:
-            return httpx2.Response(503, json={"error": "temporarily_unavailable"})
-
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            httpx2.Response(200, json={"error": "bad_refresh_token", "access_token": "possibly-rotated"}),
+            httpx2.Response(200, text="not JSON"),
+            httpx2.Response(503, json={"error": "temporarily_unavailable"}),
+            httpx2.ReadTimeout("timeout"),
+        ],
+        ids=["ambiguous", "unparseable", "upstream-5xx", "timeout"],
+    )
+    async def test_unknown_refresh_outcome_returns_none(
+        self, oauth_client: OAuthClient, outcome: httpx2.Response | httpx2.ReadTimeout
+    ) -> None:
+        handler = Mock(side_effect=[outcome])
         with _mock_token_endpoint(handler):
             assert await oauth_client.refresh_tokens(self.CONFIG, "refresh-1") is None
+        handler.assert_called_once()
 
 
 class TestExchangeCodeTokenEndpointErrors:
-    @pytest.mark.asyncio
-    async def test_exchange_4xx_raises_with_error_code(self):
-        oauth_client = OAuthClient(registry_app_name="Test Registry")
-        flow_metadata = MCPOAuthFlowMetadata(
+    @pytest.fixture
+    def flow_metadata(self) -> MCPOAuthFlowMetadata:
+        return MCPOAuthFlowMetadata(
             server_name="atlassian",
             server_path="/atlassian",
             server_id="65f000000000000000000001",
             user_id="user-1",
             authorization_url="https://as.example.com/authorize",
             state="state",
-            code_verifier="verifier-verifier-verifier-verifier-verifier",
+            code_verifier="CANARY-verifier-verifier-verifier-verifier-verifier",
             client_info=OAuthClientInformation(
-                client_id="client-1", client_secret="s", redirect_uris=["https://registry.example.com/cb"]
+                client_id="client-1", client_secret="CANARY-SECRET", redirect_uris=["https://registry.example.com/cb"]
             ),
             metadata=OAuthMetadata(
                 authorization_endpoint="https://as.example.com/authorize",
@@ -972,55 +1000,100 @@ class TestExchangeCodeTokenEndpointErrors:
             ),
             resource_metadata=OAuthProtectedResourceMetadata(resource="https://mcp.example.com/mcp"),
         )
-        seen: list[dict[str, str]] = []
 
+    @pytest.mark.asyncio
+    async def test_exchange_success(self, flow_metadata: MCPOAuthFlowMetadata) -> None:
+        oauth_client = OAuthClient(registry_app_name="Test Registry")
+        handler = Mock(return_value=httpx2.Response(200, json={"access_token": "new", "token_type": "Bearer"}))
+        with _mock_token_endpoint(handler):
+            tokens = await oauth_client.exchange_code_for_tokens(flow_metadata, "code-1")
+
+        assert tokens is not None and tokens.access_token == "new"
+        assert _form(handler.call_args.args[0])["resource"] == "https://mcp.example.com/mcp"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "code", "echo_field"),
+        [
+            (200, "bad_verification_code", None),
+            (200, "invalid_client", None),
+            (401, "invalid_client", None),
+            (200, None, "code"),
+            (400, None, "client_secret"),
+            (200, None, "code_verifier"),
+        ],
+    )
+    async def test_exchange_rejection_is_sanitized(
+        self,
+        flow_metadata: MCPOAuthFlowMetadata,
+        status: int,
+        code: str | None,
+        echo_field: str | None,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         def handler(request: httpx2.Request) -> httpx2.Response:
-            seen.append(_form(request))
-            return httpx2.Response(401, json={"error": "invalid_client"})
+            error = _form(request)[echo_field] if echo_field else code
+            return httpx2.Response(status, json={"error": error, "error_description": "CANARY-DESC"})
 
-        from authlib.integrations.httpx_client import AsyncOAuth2Client as RealAsyncOAuth2Client
+        oauth_client = OAuthClient(registry_app_name="Test Registry")
+        caplog.set_level("DEBUG", logger="registry_pkgs.oauth.oauth_client")
+        with _mock_token_endpoint(handler), pytest.raises(OAuthTokenEndpointError) as exc_info:
+            await oauth_client.exchange_code_for_tokens(flow_metadata, "CANARY-CODE")
 
-        original_get_client = oauth_client._get_client
-
-        def get_client(flow, code_verifier=None):
-            client = original_get_client(flow, code_verifier)
-            real = RealAsyncOAuth2Client(
-                client_id=client.client_id,
-                client_secret=client.client_secret,
-                redirect_uri=client.redirect_uri,
-                token_endpoint_auth_method="client_secret_post",
-                code_challenge_method="S256",
-                transport=httpx2.MockTransport(handler),
-            )
-            return real
-
-        with patch.object(oauth_client, "_get_client", side_effect=get_client):
-            with pytest.raises(OAuthTokenEndpointError) as exc_info:
-                await oauth_client.exchange_code_for_tokens(flow_metadata, "code-1")
-
-        assert exc_info.value.error_code == "invalid_client"
-        assert seen[0]["resource"] == "https://mcp.example.com/mcp"
+        assert exc_info.value.error_code == code
+        assert exc_info.value.status_code == status
+        assert "CANARY" not in str(exc_info.value)
+        assert "CANARY" not in caplog.text
 
 
-class TestTokenEndpoint4xxHook:
-    @pytest.mark.parametrize("raw_error", ["x\nCANARY", "invalid_client\n", "has space", "a" * 65, ""])
-    def test_non_rfc6749_error_value_is_dropped(self, raw_error: str) -> None:
-        response = httpx2.Response(400, json={"error": raw_error})
+class TestTokenEndpointErrorHook:
+    @pytest.mark.parametrize("status", [200, 400])
+    @pytest.mark.parametrize("raw_error", ["x\nCANARY", "invalid_grant\n", "has space", "a" * 65])
+    def test_non_rfc6749_error_value_is_dropped(self, status: int, raw_error: str) -> None:
+        response = httpx2.Response(status, json={"error": raw_error})
 
         with pytest.raises(OAuthTokenEndpointError) as exc_info:
-            _raise_for_token_endpoint_4xx(response)
+            _raise_for_token_endpoint_error(response)
 
         assert exc_info.value.error_code is None
-        assert exc_info.value.status_code == 400
+        assert exc_info.value.status_code == status
+        assert raw_error not in str(exc_info.value)
 
-    def test_rfc6749_error_value_is_kept(self) -> None:
-        response = httpx2.Response(401, json={"error": "invalid_client"})
+    @pytest.mark.parametrize(
+        ("status", "body", "code"),
+        [
+            (200, {"error": "bad_refresh_token"}, "bad_refresh_token"),
+            (201, {"error": "invalid_refresh_token", "access_token": ""}, "invalid_refresh_token"),
+            (200, {"error": "internal_error", "access_token": None}, "internal_error"),
+            (400, {"error": ""}, None),
+            (401, {"error": "invalid_client", "access_token": "unused"}, "invalid_client"),
+        ],
+    )
+    def test_explicit_rejection(self, status: int, body: dict[str, str | None], code: str | None) -> None:
+        response = httpx2.Response(status, json=body)
 
         with pytest.raises(OAuthTokenEndpointError) as exc_info:
-            _raise_for_token_endpoint_4xx(response)
+            _raise_for_token_endpoint_error(response)
 
-        assert exc_info.value.error_code == "invalid_client"
-        assert exc_info.value.status_code == 401
+        assert exc_info.value.error_code == code
+        assert exc_info.value.status_code == status
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            httpx2.Response(200, json={"access_token": "new"}),
+            httpx2.Response(200, json={"error": "invalid_grant", "access_token": "new"}),
+            httpx2.Response(200, json={}),
+            httpx2.Response(200, json={"error": ""}),
+            httpx2.Response(200, json={"error": 123}),
+            httpx2.Response(200, json=["invalid_grant"]),
+            httpx2.Response(200, text="not JSON"),
+            httpx2.Response(302, json={"error": "invalid_grant"}),
+            httpx2.Response(503, json={"error": "invalid_grant"}),
+        ],
+    )
+    def test_other_responses_pass_through(self, response: httpx2.Response) -> None:
+        assert _raise_for_token_endpoint_error(response) is response
 
 
 class TestDcrErrorSanitization:
