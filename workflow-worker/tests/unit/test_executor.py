@@ -917,6 +917,7 @@ async def test_prepare_scheduled_run_skips_occurrence_on_transient_access_outage
         load_claim=AsyncMock(return_value=claimed),
         disable_claim=AsyncMock(),
         skip_occurrence=AsyncMock(return_value=True),
+        release_claim=AsyncMock(),
         advance_and_insert_run=AsyncMock(),
     )
     monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
@@ -931,7 +932,58 @@ async def test_prepare_scheduled_run_skips_occurrence_on_transient_access_outage
     result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
 
     assert result is None
-    repository.skip_occurrence.assert_awaited_once_with(claimed.id, claimed.lease_token, next_run_at)
+    repository.skip_occurrence.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        next_run_at,
+        extra_filter={
+            "cron_expression": claimed.cron_expression,
+            "timezone": claimed.timezone,
+        },
+    )
+    repository.release_claim.assert_not_awaited()
+    repository.disable_claim.assert_not_awaited()
+    repository.advance_and_insert_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_scheduled_run_releases_claim_when_skip_fencing_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schedule = SimpleNamespace(id=PydanticObjectId(), lease_token="lease-1")
+    claimed = _claimed_schedule(workflow_version=2)
+    definition = _definition(version=2)
+    prepared = _prepared(definition)
+    next_run_at = datetime.now(UTC) + timedelta(minutes=30)
+    repository = SimpleNamespace(
+        load_claim=AsyncMock(return_value=claimed),
+        disable_claim=AsyncMock(),
+        skip_occurrence=AsyncMock(return_value=False),
+        release_claim=AsyncMock(return_value=True),
+        advance_and_insert_run=AsyncMock(),
+    )
+    monkeypatch.setattr(executor.WorkflowDefinition, "get", AsyncMock(return_value=definition))
+    monkeypatch.setattr(executor, "resolve_workflow_version", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(
+        executor,
+        "check_run_principal_access",
+        AsyncMock(side_effect=RuntimeError("ACL outage")),
+    )
+    monkeypatch.setattr(executor, "calculate_next_run_at", lambda cron, tz: next_run_at)
+
+    result = await executor._prepare_scheduled_run(schedule, repository, "owner-1")
+
+    assert result is None
+    repository.skip_occurrence.assert_awaited_once_with(
+        claimed.id,
+        claimed.lease_token,
+        next_run_at,
+        extra_filter={
+            "cron_expression": claimed.cron_expression,
+            "timezone": claimed.timezone,
+        },
+    )
+    repository.release_claim.assert_awaited_once_with(claimed.id, claimed.lease_token)
     repository.disable_claim.assert_not_awaited()
     repository.advance_and_insert_run.assert_not_awaited()
 

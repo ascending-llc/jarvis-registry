@@ -68,6 +68,8 @@ from ..core.telemetry_decorators import track_tool_discovery
 from ..schemas.server_api_schemas import (
     ServerCreateRequest,
     ServerUpdateRequest,
+    flatten_custom_headers,
+    mask_custom_headers,
     validate_static_client_oauth_endpoints,
 )
 from ..utils.crypto_utils import encrypt_auth_fields
@@ -279,7 +281,11 @@ def _build_config_from_request(data: ServerCreateRequest, server_name: str = Non
 
 
 def _update_config_from_request(
-    config: dict[str, Any], data: ServerUpdateRequest, server_name: str = None
+    config: dict[str, Any],
+    data: ServerUpdateRequest,
+    server_name: str | None = None,
+    *,
+    keep_stored_headers: bool = False,
 ) -> dict[str, Any]:
     """
     Update config dictionary from ServerUpdateRequest
@@ -340,7 +346,9 @@ def _update_config_from_request(
                 else:
                     config["apiKey"] = apikey_update
 
-    if "headers" in update_dict:
+    if keep_stored_headers:
+        update_dict.pop("headers", None)
+    elif "headers" in update_dict:
         headers_update = update_dict.pop("headers")
         if headers_update:
             config["headers"] = headers_update
@@ -899,10 +907,9 @@ class ServerServiceV1:
                 "This MCP server is managed by its federation and cannot be updated"
             )
 
-        # Get current config
-        config = server.config or {}
-        previous_url = config.get("url")
-        previous_type = config.get("type", "streamable-http")
+        previous_config = server.config or {}
+        previous_url = previous_config.get("url")
+        previous_type = previous_config.get("type", "streamable-http")
 
         # Check for duplicate tags if tags are being updated
         if data.tags is not None:
@@ -916,13 +923,24 @@ class ServerServiceV1:
         if data.tags is not None:
             server.tags = [tag.lower() for tag in data.tags]
 
-        # Work on a deep copy so previous_config (and server.config on rejection) stays untouched.
-        previous_config = config
-        updated_config = _update_config_from_request(copy.deepcopy(config), data, server_name=server.serverName)
+        headers_changed = False
+        if not can_change_endpoints and "headers" in data.model_fields_set:
+            # Accept only the masked view: accepting the real values would confirm an editor's guesses.
+            masked = mask_custom_headers(previous_config.get("headers")) or {}
+            headers_changed = flatten_custom_headers(data.headers) != masked
+
+        # Merging even a masked echo would invalidate the resource capture before permission checks.
+        updated_config = _update_config_from_request(
+            copy.deepcopy(previous_config),
+            data,
+            server_name=server.serverName,
+            keep_stored_headers=not can_change_endpoints,
+        )
         changed = endpoint_fields_changed(previous_config, updated_config)
 
-        if changed and not can_change_endpoints:
-            raise EndpointChangeForbiddenException(changed)
+        forbidden = changed + (["headers"] if headers_changed else [])
+        if forbidden and not can_change_endpoints:
+            raise EndpointChangeForbiddenException(forbidden)
 
         # Check the merged config so a partial oauth update cannot clear a stored endpoint, while a body
         # that omits endpoints already stored still passes. Untouched oauth configs are not re-checked.

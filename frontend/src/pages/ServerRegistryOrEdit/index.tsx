@@ -49,6 +49,7 @@ const processDataByAuthType = (
   data: ServerConfig,
   originalData: ServerConfig | null,
   dirtySecrets: { key: boolean; clientSecret: boolean },
+  canChangeEndpoints: boolean,
 ): Record<string, unknown> => {
   const baseData: Partial<Server> = {
     title: data.title,
@@ -57,8 +58,10 @@ const processDataByAuthType = (
     url: data.url,
     tags: data.tags,
     type: data.type,
-    headers: data.headers && Object.keys(data.headers).length === 0 ? null : data.headers,
   };
+  if (canChangeEndpoints) {
+    baseData.headers = data.headers && Object.keys(data.headers).length === 0 ? null : data.headers;
+  }
   switch (data.authConfig.type) {
     case 'auto':
       return { ...baseData, apiKey: null, oauth: null, requiresOauth: false };
@@ -231,7 +234,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     }
 
     // Headers Validation
-    if (formData.headers && Object.keys(formData.headers).length > 0) {
+    if (canChangeEndpoints && formData.headers) {
       const hasEmptyHeader = Object.entries(formData.headers).some(
         ([key, val]) => !key.trim() || !String(val ?? '').trim(),
       );
@@ -314,7 +317,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
     if (!validate()) return;
 
     setLoading(true);
-    const data: any = processDataByAuthType(formData, originalData, dirtySecrets);
+    const data: any = processDataByAuthType(formData, originalData, dirtySecrets, canChangeEndpoints);
     try {
       if (isEditMode) {
         const result = await SERVICES.SERVER.updateServer(id, data);

@@ -15,6 +15,7 @@ from pydantic import ConfigDict, Field, field_validator, model_serializer
 from registry_pkgs.models.mcp_resource_capture import resource_capture_revision
 from registry_pkgs.oauth.endpoint_binding import RESERVED_AUTHORIZATION_PARAMS
 
+from ..constants import MASKED_HEADER_VALUE
 from ..core.mcp_config import MCPTransport
 from ..schemas.acl_schema import ResourcePermissions
 from ..schemas.case_conversion import APIBaseModel
@@ -453,6 +454,29 @@ def _mask_apikey(apikey_config: dict[str, Any] | None) -> dict[str, Any] | None:
     return masked_apikey
 
 
+def flatten_custom_headers(headers: Any) -> dict[str, Any]:
+    """Merge federated header lists in order, preserving list-valued entries for comparison."""
+    if isinstance(headers, dict):
+        return headers
+
+    flattened: dict[str, Any] = {}
+    if isinstance(headers, list):
+        for item in headers:
+            if isinstance(item, dict):
+                flattened.update(item)
+    return flattened
+
+
+def mask_custom_headers(headers: Any) -> dict[str, str] | None:
+    return dict.fromkeys(flatten_custom_headers(headers), MASKED_HEADER_VALUE) or None
+
+
+def _headers_for_response(headers: Any, permissions: ResourcePermissions | None) -> dict[str, Any] | None:
+    if permissions is not None and permissions.SHARE:
+        return flatten_custom_headers(headers) or None
+    return mask_custom_headers(headers)
+
+
 def _registry_oauth_metadata(server) -> dict[str, Any] | None:
     """Discovered OAuth metadata for API responses, built from ``registryOAuth``.
 
@@ -496,7 +520,7 @@ def convert_to_list_item(
         url=config.get("url"),
         apiKey=apikey_config,
         oauth=oauth_config,
-        headers=config.get("headers"),
+        headers=_headers_for_response(config.get("headers"), acl_permission),
         requiresOauth=config.get("requiresOAuth", False),
         capabilities=capabilities_str,
         oauthMetadata=_registry_oauth_metadata(server),
@@ -554,7 +578,7 @@ def convert_to_detail(
         url=config.get("url"),
         apiKey=apikey_config,
         oauth=oauth_config,
-        headers=config.get("headers"),
+        headers=_headers_for_response(config.get("headers"), acl_permission),
         requiresOauth=config.get("requiresOAuth", False),
         capabilities=capabilities_str,
         oauthMetadata=_registry_oauth_metadata(server),

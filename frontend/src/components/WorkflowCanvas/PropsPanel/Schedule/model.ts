@@ -352,7 +352,7 @@ export const getScheduleDisabledReasonMessage = (
   const actor = runAsDisplay?.trim() || 'the run-as user';
   switch (reason) {
     case 'WORKFLOW_UNAVAILABLE':
-      return 'Disabled because this workflow is disabled or no longer available.';
+      return 'Disabled because this workflow was disabled or unavailable when the schedule fired.';
     case 'VERSION_NOT_PINNED':
       return 'Select a workflow version and re-enable.';
     case 'VERSION_NOT_FOUND':
@@ -362,7 +362,7 @@ export const getScheduleDisabledReasonMessage = (
     case 'WORKFLOW_ACCESS_REVOKED':
       return `Disabled because ${actor} lost access to this workflow.`;
     case 'EXECUTOR_ACCESS_REVOKED':
-      return `Disabled because ${actor} lost access to one of this workflow's tools.`;
+      return `Disabled because one of this workflow's tools is unavailable, or ${actor} lost access to it.`;
     case 'USER_OFFBOARDED':
       return 'Disabled because the user this schedule ran as was offboarded. Re-enable it to run it as you.';
   }

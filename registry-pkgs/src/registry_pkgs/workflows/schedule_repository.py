@@ -154,18 +154,25 @@ class WorkflowScheduleRepository:
         schedule_id: PydanticObjectId,
         lease_token: str,
         next_run_at: datetime,
+        *,
+        extra_filter: dict[str, Any] | None = None,
     ) -> bool:
         """Advance ``next_run_at`` and release the claim without inserting a run.
 
         Used when a transient lookup outage prevents preflight authorization: the
         schedule stays enabled, skips this due occurrence, and will not be
-        re-claimed in a tight loop.
+        re-claimed in a tight loop. Optional ``extra_filter`` fences against
+        concurrent schedule edits (e.g. cron/timezone changes) so a stale
+        ``next_run_at`` never overwrites a freshly recalculated deadline.
         """
+        query: dict[str, Any] = {
+            **_lease_filter(schedule_id, lease_token),
+            "enabled": True,
+        }
+        if extra_filter:
+            query.update(extra_filter)
         result = await self._collection.update_one(
-            {
-                **_lease_filter(schedule_id, lease_token),
-                "enabled": True,
-            },
+            query,
             {
                 "$set": {
                     "next_run_at": next_run_at,

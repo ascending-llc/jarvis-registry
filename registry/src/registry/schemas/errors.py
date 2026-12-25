@@ -163,7 +163,7 @@ def concurrent_modification_error(exc: ConcurrentModificationException) -> HTTPE
 
 
 def endpoint_change_forbidden_error(exc: EndpointChangeForbiddenException) -> HTTPException:
-    """Build the 403 returned when a non-owner tries to change a server's URL or OAuth endpoints."""
+    """Build the 403 for a non-owner changing a server's URL, OAuth endpoints or custom headers."""
     detail = create_error_detail(ErrorCode.INSUFFICIENT_PERMISSIONS, str(exc))
     # exc.fields holds stored snake_case paths; report them by their camelCase API names.
     detail["fields"] = [".".join(to_camel_case(part) for part in path.split(".")) for path in exc.fields]

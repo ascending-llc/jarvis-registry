@@ -196,14 +196,16 @@ const MainConfigForm: React.FC<MainConfigFormProps> = ({
             const newHeaders = Object.fromEntries(val.map(v => [v.key, v.value]));
             handleUpdateField('headers', newHeaders);
           }}
-          disabled={isReadOnly}
+          disabled={endpointsDisabled}
           maxItems={5}
           className='mt-2'
           validateEmpty={!!errors?.headers}
         />
+        {showOwnerOnlyEndpointHint && (
+          <p className='mt-1 text-xs text-[var(--jarvis-muted)]'>Only owners can change custom headers.</p>
+        )}
         <p className='mt-2 text-xs text-[var(--jarvis-muted)]'>
-          Don&apos;t put credentials in custom headers. They are stored and shown unencrypted to everyone who can view
-          this server.
+          Don&apos;t put credentials in custom headers. They are stored unencrypted. Only owners can see or change them.
         </p>
       </section>
 

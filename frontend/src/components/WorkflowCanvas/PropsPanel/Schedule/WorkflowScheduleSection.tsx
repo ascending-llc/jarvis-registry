@@ -259,7 +259,7 @@ const WorkflowScheduleSection: React.FC<WorkflowScheduleSectionProps> = ({ contr
                 </p>
               )}
 
-              {schedule && !schedule.enabled && schedule.disabledReason && (
+              {schedule && !schedule.enabled && schedule.disabledReason && controller.parentEnabled && (
                 <div
                   role='alert'
                   className='rounded-md border border-[var(--jarvis-warning)]/40 bg-[var(--jarvis-warning-soft)] px-3 py-2 text-xs leading-relaxed text-[var(--jarvis-warning-text)]'

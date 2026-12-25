@@ -23,6 +23,12 @@ from registry.services.server_service import ServerServiceV1
 from registry.utils.crypto_utils import encrypt_auth_fields
 from registry_pkgs.core.exceptions import ConcurrentModificationException, EmbeddingReindexInProgressException
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
+from registry_pkgs.models.mcp_resource_capture import (
+    RESOURCE_CAPTURE_KEY,
+    create_resource_capture,
+    resource_capture_revision,
+)
+from registry_pkgs.oauth.endpoint_binding import endpoint_binding
 
 
 def _captured(
@@ -153,8 +159,6 @@ class TestFetchRegistrationCapabilities:
             "resourceTemplates": [],
         }
         if resources is not None:
-            from registry_pkgs.models.mcp_resource_capture import resource_capture_revision
-
             assert resource_capture_revision(server.config)
             expected_config.update(resources=resources, resourceCapture=server.config["resourceCapture"])
         if prompts is not None:
@@ -2259,7 +2263,7 @@ class TestListPromptCatalog:
 @pytest.mark.servers
 @pytest.mark.asyncio
 class TestUpdateServerEndpointProtection:
-    """Owner gate, credential re-entry, and registryOAuth unset on endpoint edits (AS-2079)."""
+    """Owner-only fields, credential re-entry and OAuth binding on server edits."""
 
     def _make_service(self) -> ServerServiceV1:
         return ServerServiceV1(user_service=Mock(), token_service=Mock(), oauth_service=Mock(), mcp_server_repo=None)
@@ -2283,24 +2287,35 @@ class TestUpdateServerEndpointProtection:
         return server
 
     @pytest.mark.parametrize(
-        ("update_kwargs", "expected_field"),
+        ("update_kwargs", "expected_fields"),
         [
-            ({"url": "https://evil.example/mcp"}, "url"),
-            ({"oauth": {"authorizationUrl": "https://evil.example/auth"}}, "oauth.authorization_url"),
-            ({"oauth": {"tokenUrl": "https://evil.example/token"}}, "oauth.token_url"),
-            ({"oauth": {"issuer": "https://evil.example"}}, "oauth.issuer"),
-            ({"oauth": {"resource": "https://evil.example/mcp"}}, "oauth.resource"),
-            ({"oauth": {"additionalParams": {"prompt": "login"}}}, "oauth.additional_params"),
+            ({"url": "https://evil.example/mcp"}, ["url"]),
+            ({"oauth": {"authorizationUrl": "https://evil.example/auth"}}, ["oauth.authorization_url"]),
+            ({"oauth": {"tokenUrl": "https://evil.example/token"}}, ["oauth.token_url"]),
+            ({"oauth": {"issuer": "https://evil.example"}}, ["oauth.issuer"]),
+            ({"oauth": {"resource": "https://evil.example/mcp"}}, ["oauth.resource"]),
+            ({"oauth": {"additionalParams": {"prompt": "login"}}}, ["oauth.additional_params"]),
+            ({"headers": {"X-A": "a", "X-B": "b", "X-C": "c"}}, ["headers"]),
+            ({"headers": {"X-A": "a"}}, ["headers"]),
+            ({"headers": {"X-A": "a", "X-B": "b"}}, ["headers"]),
+            ({"headers": {"X-A": "a", "X-C": "b"}}, ["headers"]),
+            ({"headers": {"X-A": "changed", "X-B": "b"}}, ["headers"]),
+            ({"headers": {"X-A": "a", "X-B": "********"}}, ["headers"]),
+            ({"headers": {}}, ["headers"]),
+            ({"headers": None}, ["headers"]),
+            ({"url": "https://other.example/mcp", "headers": None}, ["url", "headers"]),
+            ({"oauth": {"tokenUrl": "https://other.example/token"}, "headers": {}}, ["oauth.token_url", "headers"]),
         ],
     )
-    async def test_non_owner_cannot_change_endpoint_fields(
-        self, guarded_write: AsyncMock, update_kwargs: dict, expected_field: str
+    async def test_non_owner_cannot_change_protected_fields(
+        self, guarded_write: AsyncMock, update_kwargs: dict, expected_fields: list[str]
     ) -> None:
         from registry_pkgs.core.exceptions import EndpointChangeForbiddenException
 
         service = self._make_service()
         original_config = {
             "url": "https://real.example/mcp",
+            "headers": {"X-A": "a", "X-B": "b"},
             "requiresOAuth": True,
             "oauth": {
                 "authorization_url": "https://auth.example/authorize",
@@ -2311,7 +2326,7 @@ class TestUpdateServerEndpointProtection:
                 "client_secret": "enc-secret",
             },
         }
-        server = self._make_server(original_config)
+        server = self._make_server(copy.deepcopy(original_config))
         collection = Mock(update_one=AsyncMock())
 
         with (
@@ -2326,11 +2341,91 @@ class TestUpdateServerEndpointProtection:
                 can_change_endpoints=False,
             )
 
-        assert excinfo.value.fields == [expected_field]
+        assert excinfo.value.fields == expected_fields
         guarded_write.assert_not_awaited()
         validate_url.assert_not_awaited()
         collection.update_one.assert_not_awaited()
         assert server.config == original_config
+
+    @pytest.mark.parametrize(
+        ("stored", "patch_data"),
+        [
+            ({"headers": {"X-A": "a"}}, {}),
+            ({"headers": {"X-A": "a"}}, {"headers": {"X-A": "********"}}),
+            ({"headers": [{"X-A": ["a", "b"]}, {"X-B": "c"}]}, {"headers": {"X-A": "********", "X-B": "********"}}),
+            ({}, {"headers": None}),
+            ({"headers": {}}, {"headers": {}}),
+        ],
+        ids=["omitted", "masked", "masked-list", "absent", "empty"],
+    )
+    async def test_non_owner_save_preserves_headers_and_capture(
+        self, guarded_write: AsyncMock, stored: dict, patch_data: dict
+    ) -> None:
+        service = self._make_service()
+        config = {**stored, "resources": [{"uri": "test://resource"}]}
+        config[RESOURCE_CAPTURE_KEY] = create_resource_capture(config, config["resources"])
+        revision = resource_capture_revision(config)
+        assert revision
+        server = self._make_server(copy.deepcopy(config))
+
+        with (
+            patch.object(service, "get_server_by_id", return_value=server),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", return_value=Mock(update_one=AsyncMock())),
+        ):
+            updated, _ = await service.update_server(
+                str(server.id), ServerUpdateRequest(title="New", **patch_data), can_change_endpoints=False
+            )
+
+        guarded_write.assert_awaited_once()
+        assert updated.config == {**config, "title": "New"}
+        assert resource_capture_revision(updated.config) == revision
+
+    @pytest.mark.parametrize("headers", [{"X-A": ["new", "values"]}, {"X-A": "********"}, None, {}])
+    async def test_owner_header_edit_preserves_oauth_binding(
+        self, guarded_write: AsyncMock, headers: dict | None
+    ) -> None:
+        service = self._make_service()
+        server = self._static_client_server()
+        server.config["oauth"]["client_secret"] = "encrypted-secret"
+        server.config["headers"] = {"X-A": "original"}
+        binding = endpoint_binding(server)
+        original_oauth = server.registryOAuth
+
+        with (
+            patch.object(service, "get_server_by_id", return_value=server),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection") as collection,
+        ):
+            updated, _ = await service.update_server(
+                str(server.id), ServerUpdateRequest(headers=headers), can_change_endpoints=True
+            )
+
+        guarded_write.assert_awaited_once()
+        collection.assert_not_called()
+        assert updated.config.get("headers") == (headers or None)
+        assert updated.config["oauth"]["client_secret"] == "encrypted-secret"
+        assert updated.registryOAuth is original_oauth
+        assert endpoint_binding(updated) == binding
+
+    async def test_owner_header_edit_keeps_api_key_and_invalidates_capture(self, guarded_write: AsyncMock) -> None:
+        service = self._make_service()
+        config = {"apiKey": {"key": "encrypted-key"}, "resources": [{"uri": "test://resource"}]}
+        config[RESOURCE_CAPTURE_KEY] = create_resource_capture(config, config["resources"])
+        assert resource_capture_revision(config)
+        server = self._make_server(config)
+
+        with (
+            patch.object(service, "get_server_by_id", return_value=server),
+            patch.object(ExtendedMCPServer, "get_pymongo_collection", return_value=Mock(update_one=AsyncMock())),
+        ):
+            updated, _ = await service.update_server(
+                str(server.id), ServerUpdateRequest(headers={"X-A": "new"}), can_change_endpoints=True
+            )
+
+        guarded_write.assert_awaited_once()
+        assert updated.config["headers"] == {"X-A": "new"}
+        assert updated.config["apiKey"]["key"] == "encrypted-key"
+        assert updated.config["resources"] == []
+        assert RESOURCE_CAPTURE_KEY not in updated.config
 
     async def test_non_owner_frontend_shaped_noop_save_succeeds_and_preserves_secrets(
         self, guarded_write: AsyncMock
