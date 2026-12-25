@@ -75,6 +75,7 @@ All schedule endpoints are nested under their parent workflow.
   "timezone": "Asia/Shanghai",
   "initial_input": { "env": "production" },
   "enabled": false,
+  "disabled_reason": null,
   "next_run_at": null,
   "last_run_at": null,
   "last_run_id": null,
@@ -295,6 +296,7 @@ MongoDB collection: `workflow_schedules`
 | `timezone` | string | IANA timezone name (default: `"UTC"`) |
 | `initial_input` | object \| null | Payload passed to the workflow run |
 | `enabled` | bool | Whether the schedule is active (default: `false`) |
+| `disabled_reason` | ScheduleDisabledReason \| null | Reason the schedule was automatically disabled; `null` for user-initiated disables or enabled schedules |
 | `next_run_at` | datetime \| null | Next UTC fire time (calculated from CRON + timezone) |
 | `locked_until` | datetime \| null | Lease expiry — worker holds the schedule until this time |
 | `lease_token` | string \| null | UUID fencing token to prevent ABA problems during lease |
@@ -347,6 +349,7 @@ class ScheduleResponse(BaseModel):
     timezone: str
     initial_input: dict[str, Any] | None
     enabled: bool
+    disabled_reason: str | None = None
     next_run_at: datetime | None
     last_run_at: datetime | None
     last_run_id: str | None
@@ -356,6 +359,18 @@ class ScheduleResponse(BaseModel):
     updated_at: datetime
     permissions: ResourcePermissions
 ```
+
+**`ScheduleDisabledReason` values** (`disabled_reason`, wire format `snake_case`):
+
+| Value | Meaning |
+|---|---|
+| `WORKFLOW_UNAVAILABLE` | Parent workflow is missing or disabled when the worker fires |
+| `VERSION_NOT_PINNED` | Schedule has no pinned `workflow_version` or `run_as_user_id` (fail-closed) |
+| `VERSION_NOT_FOUND` | Pinned `WorkflowVersion` no longer exists |
+| `RUN_AS_USER_NOT_FOUND` | `run_as_user_id` has no `User` document |
+| `WORKFLOW_ACCESS_REVOKED` | `run_as_user_id` no longer holds `VIEW` permission on the workflow |
+| `EXECUTOR_ACCESS_REVOKED` | `run_as_user_id` no longer holds `VIEW` on an executor or enabled A2A pool member of the pinned version |
+| `USER_OFFBOARDED` | Reserved for admin user offboarding (AS-2097) |
 
 **ScheduleListResponse**:
 ```python
@@ -382,11 +397,13 @@ class ScheduleListResponse(BaseModel):
 
 **State fields when enabled**:
 - `enabled = true`
+- `disabled_reason = null`
 - `next_run_at` = calculated from CRON + timezone
 - `locked_until = null`, `lease_token = null`
 
 **State fields when disabled**:
 - `enabled = false`
+- `disabled_reason` = `null` on user toggle or workflow cascade disable; set to a `ScheduleDisabledReason` value on automatic disable by the worker (or offboarding)
 - `next_run_at = null`, `locked_until = null`, `lease_token = null`
 
 ### Cascade Disable (Workflow → Schedule)
@@ -395,7 +412,7 @@ When a workflow is disabled (via `toggle_workflow_status` or `update_workflow` w
 
 The cascade operation:
 1. Runs `update_many` with filter `{workflow_definition_id: ..., enabled: true}`.
-2. Sets `enabled=false`, `next_run_at=null`, `locked_until=null`, `lease_token=null`.
+2. Sets `enabled=false`, `disabled_reason=null`, `next_run_at=null`, `locked_until=null`, `lease_token=null`.
 3. Is naturally idempotent — a second cascade matches zero documents.
 
 This ensures no orphaned schedules fire after their parent workflow is disabled.
@@ -418,7 +435,13 @@ The `workflow-worker` service polls for due schedules and claims them atomically
 
 3. **Fencing**: The `lease_token` UUID prevents ABA problems — if a worker's lease expires and another worker claims the schedule, the original worker's heartbeat will fail the token check and stop. Before inserting a run, `advance_and_insert_run` also fences on `enabled`, `cron_expression`, `timezone`, `workflow_version`, `run_as_user_id`, and `initial_input` so concurrent schedule edits skip the stale cycle.
 
-4. **Fail-closed version & identity check**: Before creating a run, the worker verifies the live workflow is enabled, `workflow_version` and `run_as_user_id` are non-null, and the pinned version exists. If any of these fail (for example, an unpinned schedule written by a previous-release pod during rollout, or a missing version), the worker calls `disable_claim` and never runs it.
+4. **Fail-closed version, identity & fire-time preflight**: Before creating a `WorkflowRun`, the worker verifies:
+   - the live workflow exists and is enabled (otherwise `disable_claim(..., WORKFLOW_UNAVAILABLE)`);
+   - `workflow_version` and `run_as_user_id` are non-null (otherwise `disable_claim(..., VERSION_NOT_PINNED)`);
+   - the pinned version exists (otherwise `disable_claim(..., VERSION_NOT_FOUND)`);
+   - `check_run_principal_access(str(run_as_user_id), prepared.definition, workflow_permission="VIEW")` succeeds: the run-as `User` document exists, holds workflow `VIEW` (the manual-run bar; group membership is resolved at check time), and holds `VIEW` on every non-built-in executor and enabled A2A pool member of the pinned version.
+   - On `RunAccessDeniedError`, the worker calls `disable_claim` with the mapped `ScheduleDisabledReason` (`RUN_AS_USER_NOT_FOUND`, `WORKFLOW_ACCESS_REVOKED`, or `EXECUTOR_ACCESS_REVOKED`) and inserts no run.
+   - On transient lookup outage (`RuntimeError` from user, executor, or ACL queries), the worker fails closed for this occurrence without disabling: it calls `skip_occurrence` to advance `next_run_at` and clear the lease so the schedule is not re-claimed in a tight loop.
 
 5. **Execution & completion**: The worker executes the pinned version's `definition_snapshot` as `run_as_user_id` (`triggering_user_id = str(run_as_user_id)` and `auth_context.user_id = str(run_as_user_id)`). After the run finishes, the schedule is updated with `last_run_at`, `last_run_id`, `last_run_status`, and `locked_until`/`lease_token` are cleared.
 

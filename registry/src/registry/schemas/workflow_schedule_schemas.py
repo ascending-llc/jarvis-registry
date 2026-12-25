@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from registry_pkgs.models import WorkflowSchedule
+from registry_pkgs.models import ScheduleDisabledReason, WorkflowSchedule
 
 from .acl_schema import ResourcePermissions
 
@@ -40,6 +40,7 @@ class ScheduleResponse(BaseModel):
     timezone: str
     initial_input: dict[str, Any] | None
     enabled: bool
+    disabled_reason: str | None = None
     next_run_at: datetime | None
     last_run_at: datetime | None
     last_run_id: str | None
@@ -72,6 +73,11 @@ def convert_to_schedule_response(
         timezone=schedule.timezone,
         initial_input=schedule.initial_input,
         enabled=schedule.enabled,
+        disabled_reason=(
+            schedule.disabled_reason.value
+            if isinstance(schedule.disabled_reason, ScheduleDisabledReason)
+            else schedule.disabled_reason
+        ),
         next_run_at=schedule.next_run_at,
         last_run_at=schedule.last_run_at,
         last_run_id=str(schedule.last_run_id) if schedule.last_run_id else None,

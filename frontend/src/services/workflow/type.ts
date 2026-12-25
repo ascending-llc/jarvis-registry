@@ -158,6 +158,21 @@ export interface GetWorkflowVersionsResponse {
   versions: WorkflowVersionItem[];
 }
 
+export const SCHEDULE_DISABLED_REASONS = [
+  'WORKFLOW_UNAVAILABLE',
+  'VERSION_NOT_PINNED',
+  'VERSION_NOT_FOUND',
+  'RUN_AS_USER_NOT_FOUND',
+  'WORKFLOW_ACCESS_REVOKED',
+  'EXECUTOR_ACCESS_REVOKED',
+  'USER_OFFBOARDED',
+] as const;
+
+export type ScheduleDisabledReason = (typeof SCHEDULE_DISABLED_REASONS)[number];
+
+export const isScheduleDisabledReason = (value: unknown): value is ScheduleDisabledReason =>
+  typeof value === 'string' && (SCHEDULE_DISABLED_REASONS as readonly string[]).includes(value);
+
 export interface WorkflowSchedule {
   id: string;
   workflowDefinitionId: string;
@@ -168,6 +183,7 @@ export interface WorkflowSchedule {
   timezone: string;
   initialInput: WorkflowScheduleInitialInput | null;
   enabled: boolean;
+  disabledReason: ScheduleDisabledReason | null;
   nextRunAt: string | null;
   lastRunAt: string | null;
   lastRunId: string | null;

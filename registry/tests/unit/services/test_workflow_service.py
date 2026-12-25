@@ -1940,6 +1940,7 @@ async def test_cascade_disable_schedules_uses_guarded_bulk_update(monkeypatch: p
     flt, update = collection.update_many.await_args.args
     assert flt == {"workflow_definition_id": workflow_id, "enabled": True}
     assert update["$set"]["enabled"] is False
+    assert update["$set"]["disabled_reason"] is None
     assert update["$set"]["lease_token"] is None
     assert collection.update_many.await_args.kwargs["session"] is session
 

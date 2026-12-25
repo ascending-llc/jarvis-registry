@@ -21,6 +21,7 @@ from registry.schemas.workflow_schedule_schemas import (
     ScheduleUpdateRequest,
 )
 from registry.services.workflow_schedule_service import ScheduleAccess
+from registry_pkgs.models import ScheduleDisabledReason
 from registry_pkgs.models.enums import WorkflowRunStatus
 
 
@@ -51,6 +52,7 @@ def schedule() -> SimpleNamespace:
         timezone="UTC",
         initial_input={"message": "hello"},
         enabled=True,
+        disabled_reason=None,
         next_run_at=now,
         last_run_at=now,
         last_run_id=PydanticObjectId(),
@@ -126,6 +128,7 @@ async def test_schedule_routes_track_operations_and_convert_responses(
     assert created.workflow_version == 2
     assert created.run_as_user_id == str(schedule.run_as_user_id)
     assert created.run_as_username == "alice"
+    assert created.disabled_reason is None
     assert created.last_run_id == str(schedule.last_run_id)
     assert created.last_run_status == WorkflowRunStatus.COMPLETED.value
     assert created.permissions.DELETE is True
@@ -146,6 +149,27 @@ async def test_schedule_routes_track_operations_and_convert_responses(
     ]
     assert {call.kwargs["resource_type"] for call in record_operation.call_args_list} == {"workflowSchedule"}
     assert all(call.kwargs["success"] is True for call in record_operation.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_list_schedules_serializes_disabled_reason(
+    user_context: dict,
+    schedule: SimpleNamespace,
+    service: MagicMock,
+) -> None:
+    schedule.enabled = False
+    schedule.disabled_reason = ScheduleDisabledReason.WORKFLOW_ACCESS_REVOKED
+
+    with patch("registry.core.telemetry_decorators._record_registry_operation"):
+        listed = await list_schedules(
+            workflow_id=str(schedule.workflow_definition_id),
+            user_context=user_context,
+            service=service,
+        )
+
+    assert listed.total == 1
+    assert listed.items[0].enabled is False
+    assert listed.items[0].disabled_reason == ScheduleDisabledReason.WORKFLOW_ACCESS_REVOKED.value
 
 
 @pytest.mark.asyncio

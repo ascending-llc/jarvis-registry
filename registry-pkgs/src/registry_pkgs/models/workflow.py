@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -667,6 +668,18 @@ class WorkflowRun(LeasedDocumentMixin, Document):
         ]
 
 
+class ScheduleDisabledReason(StrEnum):
+    """Structured reason a workflow schedule was automatically disabled."""
+
+    WORKFLOW_UNAVAILABLE = "WORKFLOW_UNAVAILABLE"
+    VERSION_NOT_PINNED = "VERSION_NOT_PINNED"
+    VERSION_NOT_FOUND = "VERSION_NOT_FOUND"
+    RUN_AS_USER_NOT_FOUND = "RUN_AS_USER_NOT_FOUND"
+    WORKFLOW_ACCESS_REVOKED = "WORKFLOW_ACCESS_REVOKED"
+    EXECUTOR_ACCESS_REVOKED = "EXECUTOR_ACCESS_REVOKED"
+    USER_OFFBOARDED = "USER_OFFBOARDED"
+
+
 class WorkflowSchedule(Document):
     """Recurring CRON trigger for a WorkflowDefinition."""
 
@@ -677,6 +690,7 @@ class WorkflowSchedule(Document):
     timezone: str = "UTC"
     initial_input: dict[str, Any] | None = None
     enabled: bool = False
+    disabled_reason: ScheduleDisabledReason | None = None
 
     next_run_at: datetime | None = None
     locked_until: datetime | None = None
