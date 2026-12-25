@@ -305,3 +305,37 @@ async def test_resource_revoke_logs_client_id_on_one_line(
         await service.revoke_resources(USER_ID, client_id, [entry])
 
     assert caplog.messages == [f"Revoked resource consents user_id={USER_ID} client_id={client_id!r} fields_deleted=1"]
+
+
+async def test_purge_user_deletes_non_revocable_consents_and_all_client_info(
+    service: ConsentManagementService, stores: tuple[Mock, Mock, Mock]
+) -> None:
+    consents, registrations, info = stores
+    headless = settings.jwt_token_config.headless_agent_client_id
+    registry_app = settings.jwt_token_config.registry_client_id
+    all_client_ids = [headless, "mcp-client-a", registry_app]
+    info.delete_all_for_user.return_value = 5
+    consents.list_client_ids.return_value = all_client_ids
+    consents.delete_clients.return_value = dict.fromkeys(all_client_ids, True)
+
+    revoked = await service.purge_user(USER_ID)
+
+    assert revoked == 3
+    info.delete_all_for_user.assert_awaited_once_with(USER_ID)
+    consents.list_client_ids.assert_awaited_once_with(USER_ID)
+    consents.delete_clients.assert_awaited_once_with(USER_ID, all_client_ids)
+    assert not registrations.mock_calls
+
+
+async def test_purge_user_cleans_orphaned_client_info_even_without_consents(
+    service: ConsentManagementService, stores: tuple[Mock, Mock, Mock]
+) -> None:
+    consents, _, info = stores
+    info.delete_all_for_user.return_value = 2
+    consents.list_client_ids.return_value = []
+
+    revoked = await service.purge_user(USER_ID)
+
+    assert revoked == 0
+    info.delete_all_for_user.assert_awaited_once_with(USER_ID)
+    consents.delete_clients.assert_not_awaited()

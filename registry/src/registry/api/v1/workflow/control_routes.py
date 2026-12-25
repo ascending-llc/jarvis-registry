@@ -40,8 +40,15 @@ async def _require_workflow_view(
         workflow_oid = PydanticObjectId(workflow_id)
     except Exception as exc:
         raise HTTPException(status_code=404, detail=f"Workflow {workflow_id!r} not found") from exc
+    caller_user_id = user_context.get("user_id")
+    if not caller_user_id:
+        raise HTTPException(status_code=403, detail="User ID required")
+    try:
+        caller_oid = PydanticObjectId(caller_user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=403, detail="User ID required") from exc
     await acl_service.check_user_permission(
-        user_id=PydanticObjectId(user_context.get("user_id")),
+        user_id=caller_oid,
         resource_type=RegistryResourceType.WORKFLOW,
         resource_id=workflow_oid,
         required_permission="VIEW",

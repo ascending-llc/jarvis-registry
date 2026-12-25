@@ -177,7 +177,8 @@ All schedule endpoints are nested under their parent workflow.
 
 **Behavior**:
 - **Run-as rebinding**: If `workflow_version` is present and differs from the stored value, OR `initial_input` is present and differs from the stored value, the service resolves the target version (defaulting to the stored `workflow_version`), verifies the caller's executor `VIEW` permissions for that version (`403` on denial, `503` on ACL outage), and sets `run_as_user_id` to the caller.
-- Changing only `cron_expression` or `timezone` does **not** rebind `run_as_user_id`.
+- **Clearing `disabled_reason`**: The same `workflow_version` or `initial_input` change also sets `disabled_reason` to `null`, because the caller is now the run-as user and their access to the target version was just checked. `WORKFLOW_UNAVAILABLE` is kept, since the change does not affect it. The schedule stays disabled until it is toggled on.
+- Changing only `cron_expression` or `timezone` does **not** rebind `run_as_user_id` or clear `disabled_reason`.
 - Changing `initial_input` on an unpinned legacy schedule (`workflow_version` is `null`) without supplying a `workflow_version` returns `409 Conflict`.
 - If the schedule is **enabled** and `cron_expression` or `timezone` actually changed (compared to current values), `next_run_at` is automatically recalculated.
 - If neither `cron_expression` nor `timezone` changed (even if sent in the request), `next_run_at` is **not** recalculated (idempotent — M2).
@@ -370,7 +371,7 @@ class ScheduleResponse(BaseModel):
 | `RUN_AS_USER_NOT_FOUND` | `run_as_user_id` has no `User` document |
 | `WORKFLOW_ACCESS_REVOKED` | `run_as_user_id` no longer holds `VIEW` permission on the workflow |
 | `EXECUTOR_ACCESS_REVOKED` | `run_as_user_id` no longer holds `VIEW` on an executor or enabled A2A pool member of the pinned version |
-| `USER_OFFBOARDED` | Reserved for admin user offboarding (AS-2097) |
+| `USER_OFFBOARDED` | The user in `run_as_user_id` was offboarded via the [User Offboarding API](user-offboarding-api.md) |
 
 **ScheduleListResponse**:
 ```python
@@ -403,7 +404,7 @@ class ScheduleListResponse(BaseModel):
 
 **State fields when disabled**:
 - `enabled = false`
-- `disabled_reason` = `null` on user toggle or workflow cascade disable; set to a `ScheduleDisabledReason` value on automatic disable by the worker (or offboarding)
+- `disabled_reason` = `null` on user toggle or workflow cascade disable; set to a `ScheduleDisabledReason` value on automatic disable by the worker or by user offboarding. A later `workflow_version` or `initial_input` change clears any value except `WORKFLOW_UNAVAILABLE`
 - `next_run_at = null`, `locked_until = null`, `lease_token = null`
 
 ### Cascade Disable (Workflow → Schedule)

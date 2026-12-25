@@ -960,3 +960,15 @@ async def test_require_run_actor_never_matches_none_caller_to_none_triggering_us
         )
     assert directive_exc.value.status_code == 403
     mock_acl.check_user_permission.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_user_id", [None, "", "not-an-oid"])
+async def test_require_workflow_view_rejects_missing_or_invalid_user_id(wf_id, mock_acl, bad_user_id):
+    from registry.api.v1.workflow.control_routes import _require_workflow_view
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _require_workflow_view(mock_acl, {"user_id": bad_user_id}, wf_id)
+
+    assert exc_info.value.status_code == 403
+    mock_acl.check_user_permission.assert_not_awaited()

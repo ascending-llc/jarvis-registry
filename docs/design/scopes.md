@@ -57,6 +57,7 @@ Each scope maps to one or more API endpoints. `ScopePermissionMiddleware` compil
 | `acl-write` | Update resource permissions |
 | `user-read` | Auth info, tokens, search, MCP connection/OAuth management, and [listing and revoking your app consents](consent-management-api.md) |
 | `system-ops` | Admin stats, token admin, AgentCore runtime sync |
+| `users-admin` | Offboard users: delete a user and revoke all Registry-held runs, schedules, credentials, consents, and ACLs (admin only) |
 | `mcp-proxy-ops` | MCP proxy and session endpoints |
 
 ---
