@@ -928,10 +928,16 @@ class TestRefreshTokensRequestAndErrors:
             (200, {"error": "bad_refresh_token"}, "bad_refresh_token"),
             (200, {"error": "x\nCANARY-RAW"}, None),
             (200, {"error": "CANARY-OLD"}, None),
+            (200, {"error": "invalid_CANARY-OLD"}, None),
+            (400, {"error": "CANARY-OLD_expired"}, None),
             (400, {"error": "CANARY-SECRET"}, None),
+            (200, {"error": "xCANARY-SECRETy"}, None),
             (200, {"error": "CANARY-NEW", "refresh_token": "CANARY-NEW"}, None),
+            (200, {"error": "invalid_CANARY-NEW", "refresh_token": "CANARY-NEW"}, None),
             (200, {"error": "CANARY-ID", "id_token": "CANARY-ID"}, None),
+            (400, {"error": "CANARY-ID.expired", "id_token": "CANARY-ID"}, None),
             (400, {"error": "CANARY-ACCESS", "access_token": "CANARY-ACCESS"}, None),
+            (400, {"error": "invalid-CANARY-ACCESS", "access_token": "CANARY-ACCESS"}, None),
             (400, {"error": "invalid_grant", "refresh_token": "CANARY-NEW"}, "invalid_grant"),
             (401, {"error": "invalid_client"}, "invalid_client"),
             (400, None, None),
@@ -1013,26 +1019,30 @@ class TestExchangeCodeTokenEndpointErrors:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("status", "code", "echo_field"),
+        ("status", "error_template", "expected_code"),
         [
-            (200, "bad_verification_code", None),
-            (200, "invalid_client", None),
-            (401, "invalid_client", None),
-            (200, None, "code"),
-            (400, None, "client_secret"),
-            (200, None, "code_verifier"),
+            (200, "bad_verification_code", "bad_verification_code"),
+            (200, "invalid_client", "invalid_client"),
+            (401, "invalid_client", "invalid_client"),
+            (200, "{code}", None),
+            (200, "invalid_{code}", None),
+            (400, "{code}_expired", None),
+            (400, "{client_secret}", None),
+            (200, "invalid-{client_secret}", None),
+            (200, "{code_verifier}", None),
+            (400, "{code_verifier}.invalid", None),
         ],
     )
     async def test_exchange_rejection_is_sanitized(
         self,
         flow_metadata: MCPOAuthFlowMetadata,
         status: int,
-        code: str | None,
-        echo_field: str | None,
+        error_template: str,
+        expected_code: str | None,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         def handler(request: httpx2.Request) -> httpx2.Response:
-            error = _form(request)[echo_field] if echo_field else code
+            error = error_template.format_map(_form(request))
             return httpx2.Response(status, json={"error": error, "error_description": "CANARY-DESC"})
 
         oauth_client = OAuthClient(registry_app_name="Test Registry")
@@ -1040,13 +1050,31 @@ class TestExchangeCodeTokenEndpointErrors:
         with _mock_token_endpoint(handler), pytest.raises(OAuthTokenEndpointError) as exc_info:
             await oauth_client.exchange_code_for_tokens(flow_metadata, "CANARY-CODE")
 
-        assert exc_info.value.error_code == code
+        assert exc_info.value.error_code == expected_code
         assert exc_info.value.status_code == status
         assert "CANARY" not in str(exc_info.value)
         assert "CANARY" not in caplog.text
 
 
 class TestTokenEndpointErrorHook:
+    @pytest.mark.parametrize(
+        ("error", "credential", "expected_code"),
+        [
+            ("invalid_grant", "grant", "invalid_grant"),
+            ("bad_refresh_token", "token", "bad_refresh_token"),
+            ("invalid_client", "client", "invalid_client"),
+            ("invalid_grant", "invalid_grant", None),
+            ("invalid_r1", "r1", None),
+            ("vendor_error", "", "vendor_error"),
+        ],
+    )
+    def test_credential_overlap(self, error: str, credential: str, expected_code: str | None) -> None:
+        response = httpx2.Response(200, json={"error": error, "refresh_token": [], "id_token": 123})
+        with pytest.raises(OAuthTokenEndpointError) as exc_info:
+            _raise_for_token_endpoint_error(response, (credential, None))
+
+        assert exc_info.value.error_code == expected_code
+
     @pytest.mark.parametrize("status", [200, 400])
     @pytest.mark.parametrize("raw_error", ["x\nCANARY", "invalid_grant\n", "has space", "a" * 65])
     def test_non_rfc6749_error_value_is_dropped(self, status: int, raw_error: str) -> None:

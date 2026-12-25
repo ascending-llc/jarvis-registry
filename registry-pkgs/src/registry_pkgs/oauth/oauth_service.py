@@ -29,7 +29,7 @@ from .errors import (
     RegistryOAuthStateConflictError,
 )
 from .flow_state_manager import FlowStateManager
-from .oauth_client import OAuthClient
+from .oauth_client import BAD_REFRESH_TOKEN_ERROR, INVALID_CLIENT_ERROR, INVALID_GRANT_ERROR, OAuthClient
 from .oauth_utils import get_default_redirect_uri
 from .refresh_lock import REFRESH_IN_PROGRESS_MESSAGE, refresh_lock
 from .schemas import (
@@ -51,10 +51,8 @@ ENSURE_STATE_MAX_ATTEMPTS = 3
 # Concurrent token writes tolerated by one login-callback commit before the login fails.
 LOGIN_TOKEN_COMMIT_MAX_ATTEMPTS = 3
 
-INVALID_CLIENT_ERROR = "invalid_client"
-
 # Only these errors invalidate the refresh token itself. A client secret can be fixed independently.
-_DEAD_REFRESH_TOKEN_ERRORS = frozenset({"invalid_grant", "bad_refresh_token"})
+_DEAD_REFRESH_TOKEN_ERRORS = frozenset({INVALID_GRANT_ERROR, BAD_REFRESH_TOKEN_ERROR})
 
 # AS metadata endpoints whose change means the server's OAuth configuration moved: a stored DCR client
 # doesn't survive it, and a 401 recovery treats it as changed discovery.
