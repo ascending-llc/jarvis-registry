@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from beanie import PydanticObjectId
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from registry_pkgs.core.crypto_utils import decrypt_value, encrypt_value
 from registry_pkgs.models import Token, TokenType
@@ -834,7 +834,7 @@ class _FakeTokenCollection:
             doc.update(copy.deepcopy(update["$set"]))
         return SimpleNamespace(matched_count=int(doc is not None))
 
-    async def delete_one(self, query: dict[str, Any], *, session: Any) -> SimpleNamespace:
+    async def delete_one(self, query: dict[str, Any], *, session: Any = None) -> SimpleNamespace:
         doc = self._first(query)
         if doc is not None:
             del self.docs[doc["_id"]]
@@ -915,6 +915,62 @@ class TestConditionalCommit:
 
         with pytest.raises(OAuthCoordinationError, match="Duplicate"):
             await service.token_write_snapshot("u", "atlassian")
+
+    @pytest.mark.asyncio
+    async def test_delete_rejected_refresh_preserves_access(
+        self, collection: _FakeTokenCollection, service: TokenService
+    ) -> None:
+        access_id = collection.put(_ACCESS, _ACCESS_TYPE, "a1", _BINDING)
+        collection.put(_REFRESH, _REFRESH_TYPE, "r1", _BINDING)
+        snapshot = await service.token_write_snapshot("u", "atlassian")
+
+        assert await service.delete_refresh_token_if_unchanged("atlassian", snapshot)
+        assert collection.docs == {access_id: snapshot["rows"][_ACCESS]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["_id", "token", "metadata"])
+    async def test_delete_skips_changed_refresh(
+        self, collection: _FakeTokenCollection, service: TokenService, field: str
+    ) -> None:
+        refresh_id = collection.put(_REFRESH, _REFRESH_TYPE, "r1", {"endpointBinding": "old"})
+        snapshot = await service.token_write_snapshot("u", "atlassian")
+        row = collection.docs.pop(refresh_id)
+        if field == "_id":
+            row["_id"] = PydanticObjectId()
+        elif field == "token":
+            row["token"] = encrypt_value("r1", encryption_key=_TEST_ENCRYPTION_KEY)
+        else:
+            row["metadata"]["endpointBinding"] = "new"
+        collection.docs[row["_id"]] = row
+        before = copy.deepcopy(collection.docs)
+
+        assert not await service.delete_refresh_token_if_unchanged("atlassian", snapshot)
+        assert collection.docs == before
+
+    @pytest.mark.asyncio
+    async def test_delete_skips_refresh_missing_from_snapshot(
+        self, collection: _FakeTokenCollection, service: TokenService
+    ) -> None:
+        collection.put(_ACCESS, _ACCESS_TYPE, "a1")
+        snapshot = await service.token_write_snapshot("u", "atlassian")
+        collection.put(_REFRESH, _REFRESH_TYPE, "new-login")
+        before = copy.deepcopy(collection.docs)
+
+        assert not await service.delete_refresh_token_if_unchanged("atlassian", snapshot)
+        assert collection.docs == before
+
+    @pytest.mark.asyncio
+    async def test_delete_refresh_propagates_database_error(
+        self, collection: _FakeTokenCollection, service: TokenService
+    ) -> None:
+        collection.put(_REFRESH, _REFRESH_TYPE, "r1")
+        snapshot = await service.token_write_snapshot("u", "atlassian")
+
+        with (
+            patch.object(collection, "delete_one", side_effect=OperationFailure("delete failed")),
+            pytest.raises(OperationFailure, match="delete failed"),
+        ):
+            await service.delete_refresh_token_if_unchanged("atlassian", snapshot)
 
     @pytest.mark.asyncio
     async def test_first_commit_inserts_with_deterministic_ids(self, collection, service) -> None:

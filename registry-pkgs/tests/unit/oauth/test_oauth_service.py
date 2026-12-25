@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx2
 import pytest
+import pytest_asyncio
 from beanie import PydanticObjectId
 from fakeredis import FakeAsyncRedis
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -45,7 +46,7 @@ from registry_pkgs.oauth.oauth_service import (
     MCPOAuthService,
 )
 from registry_pkgs.oauth.oauth_utils import get_default_redirect_uri
-from registry_pkgs.oauth.refresh_lock import refresh_lock
+from registry_pkgs.oauth.refresh_lock import refresh_lock, refresh_lock_key
 from registry_pkgs.oauth.schemas import (
     OAuthClientInformation,
     OAuthFlowStatus,
@@ -198,6 +199,13 @@ class FakeTokenService:
 
     def snapshot_matches_refresh(self, snapshot, service_name, token):
         return snapshot["refresh"] is not None and snapshot["refresh"].token == token
+
+    async def delete_refresh_token_if_unchanged(self, service_name: str, snapshot: dict[str, Any]) -> bool:
+        key = (snapshot["key"][0], service_name)
+        if snapshot["refresh"] is None or self.refresh.get(key) != snapshot["refresh"]:
+            return False
+        del self.refresh[key]
+        return True
 
     async def commit_oauth_tokens(self, service_name, tokens, metadata, snapshot):
         key = snapshot["key"]
@@ -854,6 +862,57 @@ class TestHasUsableStoredAuthorization:
 # ----------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+class TestDeadRefreshToken:
+    @pytest_asyncio.fixture(
+        autouse=True,
+        params=[(status, code) for status in (200, 400) for code in ("bad_refresh_token", "invalid_grant")],
+    )
+    async def reject_refresh(self, h: Harness, request: pytest.FixtureRequest) -> None:
+        status, code = request.param
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", access="old", refresh="r1", metadata=h.dcr_binding(state), access_expired=True)
+        h.refresh.side_effect = OAuthTokenEndpointError("rejected", error_code=code, status_code=status)
+
+    async def test_interactive_login_restores_bound_tokens(self, h: Harness) -> None:
+        server = h.server()
+        key = (USER, server.serverName)
+        token, url, error = await h.service.get_valid_access_token(USER, server)
+
+        assert token is None and url and error is None
+        assert key not in h.tokens.refresh
+        assert h.tokens.access[key].token == "old"
+        [flow] = await h.flow_manager.get_user_flows(USER, str(SERVER_ID))
+        state = parse_qs(urlparse(url).query)["state"][0]
+        h.service.oauth_client.exchange_code_for_tokens = AsyncMock(
+            return_value=OAuthTokens(access_token="new-access", refresh_token="new-refresh")
+        )
+        assert await h.service.complete_oauth_flow(flow.flow_id, "code", state, user_id=USER) == (True, None)
+
+        assert h.tokens.refresh[key].token == "new-refresh"
+        assert h.tokens.refresh[key].metadata["endpointBinding"] == endpoint_binding(server)
+        assert h.tokens.access[key].metadata == h.tokens.refresh[key].metadata
+        assert await h.service.get_valid_access_token(USER, server) == ("new-access", None, None)
+        h.refresh.assert_awaited_once()
+
+    async def test_non_interactive_requires_login_without_retrying_dead_token(self, h: Harness) -> None:
+        for _ in range(2):
+            with pytest.raises(OAuthReAuthRequiredError) as exc:
+                await h.service.get_valid_access_token(USER, h.server(), interactive=False)
+            assert exc.value.auth_url is None
+
+        assert not h.tokens.refresh
+        assert await h.flow_manager.get_user_flows(USER, str(SERVER_ID)) == []
+        h.refresh.assert_awaited_once()
+
+    async def test_reinitialize_requires_oauth(self, h: Harness) -> None:
+        connected, response = await h.service.handle_reinitialize_auth(USER, h.server())
+
+        assert not connected and response["oauth_required"] is True
+        assert not h.tokens.refresh
+        h.refresh.assert_awaited_once()
+
+
 class TestRefresh:
     @pytest.mark.asyncio
     async def test_dcr_expired_access_refreshes_without_login(self, h: Harness) -> None:
@@ -928,6 +987,33 @@ class TestRefresh:
         assert await h.service._refresh_with_lock(USER, h.server()) == (False, "down")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "code", ["incorrect_client_credentials", "invalid_client", "invalid_refresh_token", "internal_error", None]
+    )
+    async def test_other_rejections_keep_refresh_token(self, h: Harness, code: str | None) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", refresh="r1", metadata=h.dcr_binding(state))
+        h.refresh.side_effect = OAuthTokenEndpointError("rejected", error_code=code, status_code=200)
+
+        success, _ = await h.service.validate_and_refresh_tokens(USER, h.server())
+
+        assert not success
+        assert h.tokens.refresh[(USER, "atlassian")].token == "r1"
+
+    @pytest.mark.asyncio
+    async def test_unknown_refresh_outcome_keeps_token_without_login(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", refresh="r1", metadata=h.dcr_binding(state))
+        h.refresh.side_effect = None
+        h.refresh.return_value = None
+
+        with pytest.raises(OAuthCoordinationError, match="outcome unknown"):
+            await h.service.get_valid_access_token(USER, h.server())
+
+        assert h.tokens.refresh[(USER, "atlassian")].token == "r1"
+        assert await h.flow_manager.get_user_flows(USER, str(SERVER_ID)) == []
+
+    @pytest.mark.asyncio
     async def test_invalid_client_at_refresh_clears_only_that_client(self, h: Harness) -> None:
         state = await h.bound_dcr_state()
         h.tokens.put("atlassian", refresh="r1", metadata=h.dcr_binding(state))
@@ -961,16 +1047,25 @@ class TestRefresh:
         assert stored is not None and stored.client is not None and stored.client.clientId == "client-B"
 
     @pytest.mark.asyncio
-    async def test_login_during_inflight_refresh_keeps_login_tokens(self, h: Harness) -> None:
+    @pytest.mark.parametrize(
+        ("error_code", "lost_lease"),
+        [(None, False), ("bad_refresh_token", False), ("invalid_grant", False), ("bad_refresh_token", True)],
+    )
+    async def test_login_during_inflight_refresh_keeps_login_tokens(
+        self, h: Harness, redis_client: FakeAsyncRedis, error_code: str | None, lost_lease: bool
+    ) -> None:
         state = await h.bound_dcr_state()
         binding = h.dcr_binding(state)
         h.tokens.put("atlassian", refresh="r1", metadata=binding)
 
         async def slow_refresh(*args: Any, **kwargs: Any) -> OAuthTokens:
-            # The lock expired mid-call and a login stored its tokens.
+            if lost_lease:
+                await redis_client.delete(refresh_lock_key("test", USER, str(SERVER_ID)))
             await h.tokens.store_oauth_tokens(
                 USER, "atlassian", OAuthTokens(access_token="login-access", refresh_token="login-r"), binding
             )
+            if error_code:
+                raise OAuthTokenEndpointError("rejected", error_code=error_code)
             return OAuthTokens(access_token="stale-refresh-access", refresh_token="r1-r")
 
         h.refresh.side_effect = slow_refresh
@@ -980,6 +1075,56 @@ class TestRefresh:
         token, _, _ = await h.service.get_valid_access_token(USER, h.server())
         assert token == "login-access"
         assert h.tokens.refresh[(USER, "atlassian")].token == "login-r"
+
+    @pytest.mark.asyncio
+    async def test_rejection_after_lease_loss_preserves_pending_refresh(
+        self, h: Harness, redis_client: FakeAsyncRedis
+    ) -> None:
+        state = await h.bound_dcr_state()
+        h.tokens.put("atlassian", refresh="r1", metadata=h.dcr_binding(state))
+        started, rotated, commit = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def refresh(*args: Any, **kwargs: Any) -> OAuthTokens:
+            if not started.is_set():
+                started.set()
+                await rotated.wait()
+                raise OAuthTokenEndpointError("rejected", error_code="invalid_grant")
+            # The new owner has rotated r1 at the provider but has not committed r2 yet.
+            rotated.set()
+            await commit.wait()
+            return OAuthTokens(access_token="fresh", refresh_token="r2")
+
+        async def stale_request() -> None:
+            with pytest.raises(OAuthCoordinationError, match="lease lost"):
+                await h.service.validate_and_refresh_tokens(USER, h.server())
+            assert h.tokens.refresh[(USER, "atlassian")].token == "r1"
+            commit.set()
+
+        h.refresh.side_effect = refresh
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(stale_request())
+            await started.wait()
+            await redis_client.delete(refresh_lock_key("test", USER, str(SERVER_ID)))
+            assert await h.service.validate_and_refresh_tokens(USER, h.server()) == (True, None)
+
+        assert h.tokens.access[(USER, "atlassian")].token == "fresh"
+        assert h.tokens.refresh[(USER, "atlassian")].token == "r2"
+
+    @pytest.mark.asyncio
+    async def test_rejection_after_refresh_changed_without_new_access_still_fails(self, h: Harness) -> None:
+        state = await h.bound_dcr_state()
+        binding = h.dcr_binding(state)
+        h.tokens.put("atlassian", refresh="r1", metadata=binding)
+
+        async def change_binding_then_reject(*args: Any, **kwargs: Any) -> None:
+            h.tokens.refresh[(USER, "atlassian")].metadata["endpointBinding"] = "changed"
+            raise OAuthTokenEndpointError("rejected", error_code="invalid_grant")
+
+        h.refresh.side_effect = change_binding_then_reject
+        success, error = await h.service.validate_and_refresh_tokens(USER, h.server())
+
+        assert not success and error == "Token refresh failed: invalid_grant"
+        assert h.tokens.refresh[(USER, "atlassian")].metadata["endpointBinding"] == "changed"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("rotates", [True, False])

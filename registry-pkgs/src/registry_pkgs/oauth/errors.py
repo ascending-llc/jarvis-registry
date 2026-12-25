@@ -88,11 +88,12 @@ class OAuthDiscoveryError(AuthenticationError):
 
 class OAuthTokenEndpointError(AuthenticationError):
     """
-    The token endpoint answered a refresh or code exchange with an HTTP 4xx.
+    The token endpoint rejected a refresh or code exchange with a 4xx or a 2xx
+    carrying an OAuth error without an access token.
 
     Attributes:
-        error_code: The RFC 6749 §5.2 ``error`` value (e.g. ``invalid_client``, ``invalid_grant``),
-            or None when the response carried none.
+        error_code: An RFC 6749 §5.2 error (e.g. ``invalid_grant``) or a provider-specific code
+            (e.g. ``bad_refresh_token``), or None if absent or unsafe to log.
         status_code: The HTTP status the token endpoint answered with, when known.
     """
 
