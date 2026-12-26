@@ -135,3 +135,27 @@ async def test_smoke_test_embedding_model_propagates_failure(monkeypatch):
 
     with pytest.raises(RuntimeError, match="bad credentials"):
         await vector_backend.smoke_test_embedding_model(SimpleNamespace(), SimpleNamespace(), encryption_key=b"key")
+
+
+def test_settings_projects_weaviate_grpc_tls_and_timeout_fields(monkeypatch):
+    from registry.core.config import Settings
+
+    monkeypatch.setenv("WEAVIATE_HOST", "wv.internal")
+    monkeypatch.setenv("WEAVIATE_PORT", "8443")
+    monkeypatch.setenv("WEAVIATE_GRPC_PORT", "50443")
+    monkeypatch.setenv("WEAVIATE_HTTP_SECURE", "true")
+    monkeypatch.setenv("WEAVIATE_GRPC_SECURE", "true")
+    monkeypatch.setenv("WEAVIATE_INIT_TIMEOUT", "15")
+    monkeypatch.setenv("WEAVIATE_QUERY_TIMEOUT", "45")
+    monkeypatch.setenv("WEAVIATE_INSERT_TIMEOUT", "180")
+
+    s = Settings()
+    vc = s.vector_config
+    assert vc.weaviate_host == "wv.internal"
+    assert vc.weaviate_port == 8443
+    assert vc.weaviate_grpc_port == 50443
+    assert vc.weaviate_http_secure is True
+    assert vc.weaviate_grpc_secure is True
+    assert vc.weaviate_init_timeout == 15
+    assert vc.weaviate_query_timeout == 45
+    assert vc.weaviate_insert_timeout == 180

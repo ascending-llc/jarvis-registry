@@ -199,6 +199,24 @@ async def test_retired_adapter_closed_only_after_grace(monkeypatch) -> None:
     assert [a for a, _ in watcher._retired] == [fresh]  # in-flight-safe one is kept
 
 
+async def test_retired_adapter_grace_tracks_weaviate_query_timeout_plus_headroom(monkeypatch) -> None:
+    closed: list[object] = []
+    monkeypatch.setattr(watcher_mod, "_close_adapter", lambda a: closed.append(a))
+    # Fixed synthetic clock anchor (avoid offsetting real time.monotonic).
+    now = 10_000.0
+    monkeypatch.setattr(watcher_mod.time, "monotonic", lambda: now)
+
+    watcher = EmbeddingMaintenanceWatcher(settings=SimpleNamespace(weaviate_query_timeout=400))
+    # Expected grace = max(300, 400 + 30) = 430s
+    still_in_flight, expired = object(), object()
+    watcher._retired = [(still_in_flight, now - 410.0), (expired, now - 431.0)]
+
+    await watcher._close_expired_adapters()
+
+    assert closed == [expired]
+    assert [a for a, _ in watcher._retired] == [still_in_flight]
+
+
 async def test_shutdown_closes_all_retired_adapters(monkeypatch) -> None:
     closed: list[object] = []
     monkeypatch.setattr(watcher_mod, "_close_adapter", lambda a: closed.append(a))

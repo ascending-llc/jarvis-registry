@@ -121,37 +121,45 @@ class WeaviateConfig(VectorStoreConfig):
 
     host: str = Field(description="Weaviate host")
     port: int = Field(description="Weaviate port")
+    grpc_port: int = Field(default=50051, description="Weaviate gRPC port")
+    http_secure: bool = Field(default=False, description="Use HTTPS for Weaviate HTTP connections")
+    grpc_secure: bool = Field(default=False, description="Use TLS for Weaviate gRPC connections")
+    init_timeout: int = Field(default=100, gt=0, description="Weaviate client init timeout in seconds")
+    query_timeout: int = Field(default=300, gt=0, description="Weaviate query timeout in seconds")
+    insert_timeout: int = Field(default=200, gt=0, description="Weaviate insert/batch timeout in seconds")
     api_key: str | None = Field(default=None, description="API key")
-    collection_prefix: str | None = Field(default=None, description="Collection prefix")
 
     @classmethod
     def from_vector_config(cls, config: VectorConfig) -> "WeaviateConfig":
         """Create Weaviate config from explicit vector config."""
         host = config.weaviate_host
         port = config.weaviate_port
-        collection_prefix = config.weaviate_collection_prefix
+        grpc_port = config.weaviate_grpc_port
 
-        # Required validation
-        if not host:
+        if not host or not host.strip():
             raise ValueError("weaviate_host must be set in the supplied vector config")
         if not port:
             raise ValueError("weaviate_port must be set in the supplied vector config")
 
-        # Type validation
         port_int = int(port)
         if port_int <= 0 or port_int > 65535:
             raise ValueError(f"WEAVIATE_PORT must be between 1-65535, got: {port_int}")
 
-        # Host validation
-        if not host or host.strip() == "":
-            raise ValueError("WEAVIATE_HOST cannot be empty")
+        grpc_port_int = int(grpc_port)
+        if grpc_port_int <= 0 or grpc_port_int > 65535:
+            raise ValueError(f"WEAVIATE_GRPC_PORT must be between 1-65535, got: {grpc_port_int}")
 
         return cls(
             type=VectorStoreType.WEAVIATE,
             host=host.strip(),
             port=port_int,
+            grpc_port=grpc_port_int,
+            http_secure=config.weaviate_http_secure,
+            grpc_secure=config.weaviate_grpc_secure,
+            init_timeout=config.weaviate_init_timeout,
+            query_timeout=config.weaviate_query_timeout,
+            insert_timeout=config.weaviate_insert_timeout,
             api_key=config.weaviate_api_key,
-            collection_prefix=collection_prefix,
         )
 
 
@@ -169,15 +177,9 @@ class OpenAIEmbeddingConfig(EmbeddingModelConfig):
         api_key = config.openai_api_key
         model = config.openai_model
 
-        # Required validation
         if not api_key or api_key.strip() == "":
             raise ValueError("openai_api_key must be set in the supplied vector config")
 
-        # API key format validation
-        if not api_key.startswith("sk-"):
-            raise ValueError("OPENAI_API_KEY must start with 'sk-'")
-
-        # Model validation (basic)
         if not model or model.strip() == "":
             model = "text-embedding-3-small"
 
@@ -200,21 +202,11 @@ class BedrockEmbeddingConfig(EmbeddingModelConfig):
         region = config.aws_region
         model = config.embedding_model
 
-        # Required validation
         if not region or region.strip() == "":
             raise ValueError("aws_region must be set in the supplied vector config")
 
-        # Strip whitespace before validation
         region = region.strip()
 
-        # Region format validation
-        valid_regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1", "ap-northeast-1"]
-        if region not in valid_regions:
-            raise ValueError(
-                f"AWS_REGION '{region}' may not support Bedrock. Common regions: {', '.join(valid_regions)}"
-            )
-
-        # Model validation
         if not model or model.strip() == "":
             model = "amazon.titan-embed-text-v2:0"
 

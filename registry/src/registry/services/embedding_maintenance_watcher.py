@@ -27,10 +27,9 @@ _POLL_INTERVAL_SECONDS = 1.0
 # Startup GC already runs once at boot; this reclaims generations that pile up between restarts when
 # the model is switched repeatedly on a long-lived cluster. It no-ops while a reindex is active.
 _GC_INTERVAL_SECONDS = 1800.0
-# A swapped-out adapter is closed only after this long, so a slow search still running on it in a
-# to_thread worker is never cut off. It is comfortably above Weaviate's own query timeout, so no
-# in-flight read can outlive it; the cost is holding a few idle connections briefly after a rare swap.
+# Minimum grace window before closing a retired adapter (scaled above weaviate_query_timeout when wired).
 _RETIRED_ADAPTER_GRACE_SECONDS = 300.0
+_RETIRED_ADAPTER_GRACE_HEADROOM_SECONDS = 30.0
 # A just-superseded generation is kept this long after its switch COMPLETED, so a pod that has not
 # swapped yet can still read it during the grace period. Far longer than the real swap window.
 _PREVIOUS_GENERATION_RETENTION = timedelta(minutes=10)
@@ -112,14 +111,22 @@ class EmbeddingMaintenanceWatcher:
                 logger.exception("Embedding maintenance watcher poll failed")
             await interruptible_sleep(self._stop_event, _POLL_INTERVAL_SECONDS)
 
+    def _retired_adapter_grace_seconds(self) -> float:
+        """Keep retired adapters open past Weaviate's query timeout plus safety headroom."""
+        query_timeout = getattr(self._settings, "weaviate_query_timeout", None)
+        if isinstance(query_timeout, (int, float)) and not isinstance(query_timeout, bool):
+            return max(_RETIRED_ADAPTER_GRACE_SECONDS, float(query_timeout) + _RETIRED_ADAPTER_GRACE_HEADROOM_SECONDS)
+        return _RETIRED_ADAPTER_GRACE_SECONDS
+
     async def _close_expired_adapters(self) -> None:
         """Close adapters retired more than the grace window ago; keep the rest for in-flight reads."""
         if not self._retired:
             return
+        grace = self._retired_adapter_grace_seconds()
         now = time.monotonic()
         keep: list[tuple[object, float]] = []
         for adapter, retired_at in self._retired:
-            if now - retired_at >= _RETIRED_ADAPTER_GRACE_SECONDS:
+            if now - retired_at >= grace:
                 await asyncio.to_thread(_close_adapter, adapter)
             else:
                 keep.append((adapter, retired_at))

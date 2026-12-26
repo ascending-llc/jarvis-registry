@@ -76,8 +76,13 @@ class Settings(JarvisBaseSettings):
     embedding_provider: str = "aws_bedrock"
     weaviate_host: str = "127.0.0.1"
     weaviate_port: int = 8080
+    weaviate_grpc_port: int = 50051
+    weaviate_http_secure: bool = False
+    weaviate_grpc_secure: bool = False
+    weaviate_init_timeout: int = Field(default=100, gt=0)
+    weaviate_query_timeout: int = Field(default=300, gt=0)
+    weaviate_insert_timeout: int = Field(default=200, gt=0)
     weaviate_api_key: str = ""
-    weaviate_collection_prefix: str = ""
     openai_api_key: str | None = None
     openai_model: str = "text-embedding-3-small"
     rerank_enabled: bool = True
@@ -234,8 +239,13 @@ class Settings(JarvisBaseSettings):
             embedding_provider=self.embedding_provider,
             weaviate_host=self.weaviate_host,
             weaviate_port=self.weaviate_port,
+            weaviate_grpc_port=self.weaviate_grpc_port,
+            weaviate_http_secure=self.weaviate_http_secure,
+            weaviate_grpc_secure=self.weaviate_grpc_secure,
+            weaviate_init_timeout=self.weaviate_init_timeout,
+            weaviate_query_timeout=self.weaviate_query_timeout,
+            weaviate_insert_timeout=self.weaviate_insert_timeout,
             weaviate_api_key=self.weaviate_api_key,
-            weaviate_collection_prefix=self.weaviate_collection_prefix,
             openai_api_key=self.openai_api_key,
             openai_model=self.openai_model,
             rerank_enabled=self.rerank_enabled,
