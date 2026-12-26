@@ -1,6 +1,6 @@
 # Vector Database Package
 
-Unified interface for vector databases with multiple embedding providers (OpenAI, AWS Bedrock).
+Unified interface for vector databases with multiple embedding providers (OpenAI, AWS Bedrock, Azure OpenAI).
 
 Built on [LangChain Vector Stores](https://docs.langchain.com/oss/python/integrations/vectorstores), providing a unified abstraction layer that supports any LangChain-compatible vector store. Currently implemented with Weaviate.
 
@@ -15,9 +15,11 @@ BaseVectorSyncRepository                                           ← Shared sy
     ↓
 Generic Repository[T]                                              ← CRUD, Search, Bulk ops
     ↓
-VectorStoreAdapter (Unified Interface)                            ← Database abstraction
-    ↓
-LangChain VectorStore (Weaviate)                                  ← Native DB operations
+VectorStoreAdapter (Composed LangChain Gateway)
+    ├── LangChain VectorStore (WeaviateVectorStore / Qdrant / ...) ← Standard CRUD & search
+    ├── VectorCollectionAdmin                                      ← Schema, metadata patch, cursor
+    ├── FilterTranslator (shared fail-closed AST)                  ← Unified filter DSL -> native
+    └── RerankService (BedrockRerank / BaseDocumentCompressor)     ← Backend-agnostic reranking
 ```
 
 ## Sync Design
@@ -109,7 +111,7 @@ result = await repo.sync_to_vector_db(server, is_delete=True)
 
 #### `delete_by_server_id(server_id, server_name?) -> int`
 
-Remove all Weaviate docs for an MCP server (iterates over all `ServerEntityType` values).
+Remove all Weaviate docs for an MCP server by ``server_id``.
 
 ```python
 count = await repo.delete_by_server_id("507f1f77bcf86cd799439011", "github")
@@ -165,10 +167,6 @@ deleted = await repo.delete_by_runtime_identity("fed-1", "arn:aws:lambda:us-east
 #### `has_runtime_identity(federation_id, runtime_arn) -> bool`
 
 Return True if any Weaviate doc exists for the given federation identity.
-
-#### `get_all_docs_by_server_id(server_id) -> dict`
-
-Return all Weaviate docs grouped by entity type: `{"tools": [...], "resources": [...], "prompts": [...]}`.
 
 ---
 
@@ -234,7 +232,6 @@ class VectorSyncResult:
 | `delete_by_filter(filters)` / `adelete_by_filter` | Delete matching docs |
 | `search(query, ...)` / `asearch` | Semantic / BM25 / hybrid search |
 | `filter(filters, limit)` / `afilter` | Metadata-only filter |
-| `search_with_rerank(...)` / `asearch_with_rerank` | Search + FlashRank reranking |
+| `search_with_rerank(...)` / `asearch_with_rerank` | Search + Bedrock Cohere reranking (via shared `RerankService`) |
 | `bulk_save(instances)` / `abulk_save` | Batch vectorize |
-| `get_retriever(...)` | LangChain `AdapterRetriever` |
-| `get_compression_retriever(...)` | LangChain `ContextualCompressionRetriever` |
+| `adapter.as_retriever(...)` | Native LangChain `VectorStoreRetriever` |

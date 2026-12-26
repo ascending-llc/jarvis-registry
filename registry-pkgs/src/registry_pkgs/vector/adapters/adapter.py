@@ -1,350 +1,350 @@
+"""LangChain-backed vector store gateway."""
+
+from __future__ import annotations
+
 import logging
-from abc import ABC, abstractmethod
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from langchain_core.documents import Document
-from langchain_core.vectorstores import VectorStore
+from langchain_core.embeddings import Embeddings
+from langchain_core.vectorstores import VectorStore, VectorStoreRetriever
 
+from ..config.config import RerankConfig
+from ..core.filters import normalize_filter
+from ..core.protocols import FilterTranslator, KeywordSearchable, NearTextSearchable, VectorCollectionAdmin
+from ..core.reranker import RerankService
 from ..enum.enums import SearchType
 
 logger = logging.getLogger(__name__)
 
+_SENSITIVE_CONFIG_TOKENS = ("key", "secret", "password", "token", "credential")
 
-class VectorStoreAdapter(ABC):
-    """
-    Vector Store Adapter
 
-    Design Pattern: Adapter Pattern
+def _normalize_doc(doc: Document, score: float | None = None) -> Document:
+    """Promote `metadata["uuid"]` to `Document.id` and optionally attach `_score`."""
+    metadata = dict(doc.metadata) if doc.metadata else {}
+    uuid_val = metadata.pop("uuid", None)
+    doc_id = doc.id or (str(uuid_val) if uuid_val is not None else None)
+    if score is not None:
+        metadata.setdefault("_score", score)
+    return Document(page_content=doc.page_content, metadata=metadata, id=doc_id)
 
-    Responsibilities:
-    1. Adapt different VectorStore implementations (Weaviate)
-    2. Proxy standard VectorStore operations
-    3. Extend with database-specific features (get_by_id, list_collections, etc.)
-    4. Manage collections and connections
-    5. Provide unified interface for Repository
+
+def _finalize_scored_docs(docs_and_scores: list[tuple[Document, float]]) -> list[Document]:
+    """Convert `(Document, score)` pairs into normalized `Document` objects."""
+    return [_normalize_doc(doc, score) for doc, score in docs_and_scores]
+
+
+class VectorStoreAdapter:
+    """Vector store gateway composing a LangChain store, admin, filter translator, and reranker.
+
+    Provides a backend-agnostic interface over any LangChain `VectorStore`
+    implementation while delegating schema management, metadata patching, and
+    native filter translation to pluggable helpers.
     """
 
     def __init__(
         self,
-        embedding,
+        embedding: Embeddings | None,
         config: dict[str, Any],
-        embedding_config: dict[str, Any] = None,
-        rerank_config: dict[str, Any] = None,
+        embedding_config: dict[str, Any] | None = None,
+        rerank_config: RerankConfig | dict[str, Any] | None = None,
+        *,
+        store_factory: Callable[[str], VectorStore] | None = None,
+        admin: VectorCollectionAdmin | None = None,
+        filter_translator: FilterTranslator | None = None,
+        rerank_service: RerankService | None = None,
+        filter_kwarg: str = "filter",
     ):
-        """
-        Initialize adapter with embedding and config.
+        """Initialize the vector store adapter.
 
         Args:
-            embedding: LangChain embedding instance
-            config: Database configuration
-            embedding_config: Optional embedding-specific config
-            rerank_config: Optional rerank config (enabled, model_id)
+            embedding: LangChain `Embeddings` instance for client-side vectorization,
+                or `None` for metadata-only usage.
+            config: Backend connection and collection configuration dictionary.
+            embedding_config: Optional metadata describing the active embedding model.
+            rerank_config: Optional typed `RerankConfig` or dict for `RerankService`.
+            store_factory: Factory callable taking a collection name and returning a
+                LangChain `VectorStore`.
+            admin: Optional `VectorCollectionAdmin` handling schema, batch patches,
+                and lifecycle operations.
+            filter_translator: Optional `FilterTranslator` converting dict filters
+                into native backend filters.
+            rerank_service: Optional preconfigured `RerankService` instance.
+            filter_kwarg: Keyword argument name used to pass native filters to the
+                underlying LangChain `VectorStore` search methods.
         """
         self.embedding = embedding
         self.config = config
         self.embedding_config = embedding_config or {}
-        self.rerank_config = rerank_config or {}
 
-        # Collection management
         self._default_collection = config.get("collection_name", "Default")
-        self._stores: dict[str, VectorStore] = {}  # collection_name -> LangChain VectorStore
+        self._stores: dict[str, VectorStore] = {}
+        self._stores_lock = threading.Lock()
 
-    def build_bedrock_rerank_kwargs(self, top_n: int) -> dict[str, Any]:
-        """Build kwargs for ``create_reranker`` from the rerank config.
+        self._store_factory = store_factory
+        self._admin = admin
+        self._filter_translator = filter_translator
+        self._rerank_service = rerank_service or RerankService(rerank_config)
+        self._filter_kwarg = filter_kwarg
 
-        Region, credentials and model ID all come from the rerank config, which is
-        independent of the embedding provider.
-        """
-        return {
-            "region": self.rerank_config.get("region"),
-            "model_id": self.rerank_config.get("model_id"),
-            "access_key_id": self.rerank_config.get("access_key_id"),
-            "secret_access_key": self.rerank_config.get("secret_access_key"),
-            "session_token": self.rerank_config.get("session_token"),
-            "top_n": top_n,
-        }
+    @property
+    def supports_admin(self) -> bool:
+        """Whether a `VectorCollectionAdmin` is wired for schema and metadata operations."""
+        return self._admin is not None
+
+    @property
+    def rerank_service(self) -> RerankService:
+        """Backend-agnostic reranking service composed into this adapter."""
+        return self._rerank_service
+
+    @property
+    def rerank_config(self) -> dict[str, Any]:
+        """Rerank configuration owned by `RerankService`."""
+        return self._rerank_service.config
+
+    @rerank_config.setter
+    def rerank_config(self, value: RerankConfig | dict[str, Any] | None) -> None:
+        self._rerank_service.update_config(value)
 
     @property
     def rerank_enabled(self) -> bool:
         """Whether reranking is enabled (defaults to True when unset)."""
-        return self.rerank_config.get("enabled", True)
+        return self._rerank_service.enabled
 
     def __enter__(self):
-        """Enter context manager."""
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Exit context manager, close connections."""
         self.close()
 
-    # ========================================
-    # Abstract methods - Subclasses must implement
-    # ========================================
+    def _resolve_collection(self, collection_name: str | None) -> str:
+        name = collection_name or self._default_collection
+        if not name:
+            raise ValueError(
+                "collection_name is required but was not provided. "
+                "This usually means the adapter was not properly initialized with a collection name."
+            )
+        return name
 
-    @abstractmethod
     def _create_vector_store(self, collection_name: str) -> VectorStore:
-        """
-        Create LangChain VectorStore instance for collection.
+        """Create a LangChain `VectorStore` for `collection_name`."""
+        if self._store_factory is not None:
+            return self._store_factory(collection_name)
+        raise NotImplementedError(
+            f"{self.__class__.__name__} must supply store_factory or override _create_vector_store()."
+        )
 
-        Args:
-            collection_name: Name of the collection
-
-        Returns:
-            LangChain VectorStore instance (WeaviateVectorStore, etc.)
-        """
-        pass
-
-    @abstractmethod
-    def close(self):
-        """Close all connections and clean up resources."""
-        pass
-
-    # ========================================
-    # Collection management
-    # ========================================
+    def _default_search_kwargs(self) -> dict[str, Any]:
+        """Return backend kwargs appended to LangChain search calls."""
+        return {}
 
     def get_vector_store(self, collection_name: str | None = None) -> VectorStore:
-        """
-        Get or create LangChain VectorStore for collection.
+        """Return the cached LangChain `VectorStore` for `collection_name`.
 
         Args:
-            collection_name: Collection name (uses default if None)
+            collection_name: Target collection name; defaults to the adapter default.
 
         Returns:
-            LangChain VectorStore instance
+            Cached or newly created LangChain `VectorStore` instance.
         """
-        name = collection_name or self._default_collection
+        name = self._resolve_collection(collection_name)
+        store = self._stores.get(name)
+        if store is not None:
+            return store
+        with self._stores_lock:
+            store = self._stores.get(name)
+            if store is None:
+                store = self._create_vector_store(name)
+                self._stores[name] = store
+            return store
 
-        if name not in self._stores:
-            self._stores[name] = self._create_vector_store(name)
-
-        return self._stores[name]
-
-    # ========================================
-    # Standard VectorStore operations (Proxy)
-    # These directly use LangChain VectorStore methods
-    # ========================================
-
-    def similarity_search(
-        self, query: str, k: int = 10, filters: Any = None, collection_name: str | None = None, **kwargs
-    ) -> list[Document]:
-        """
-        Proxy to VectorStore.similarity_search() with smart filter handling.
-
-        Automatically converts dict filters to native format.
+    def as_retriever(self, collection_name: str | None = None, **kwargs: Any) -> VectorStoreRetriever:
+        """Return a LangChain `VectorStoreRetriever` for `collection_name`.
 
         Args:
-            query: Search query text
-            k: Number of results
-            filters: Filter object (auto-converted if dict)
-                - Native format (Filter object) → used directly
-                - Dict format → converted to native
-                - None → no filtering
-            collection_name: Target collection
-            **kwargs: Additional parameters
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Forwarded to `VectorStore.as_retriever` (e.g. `search_type`,
+                `search_kwargs`).
 
         Returns:
-            List of LangChain Document objects
+            LangChain `VectorStoreRetriever` compatible with LCEL chains.
 
+        Examples:
+            >>> retriever = adapter.as_retriever("MCP_Servers", search_kwargs={"k": 5})
+            >>> docs = retriever.invoke("weather tool")
         """
-        store = self.get_vector_store(collection_name)
+        return self.get_vector_store(collection_name).as_retriever(**kwargs)
 
-        # Smart filter normalization
-        native_filters = self.normalize_filters(filters)
-
-        return store.similarity_search(query, k=k, filters=native_filters, **kwargs)
+    def close(self) -> None:
+        """Close backend connections and clear cached stores."""
+        with self._stores_lock:
+            self._stores.clear()
+        if self._admin is not None:
+            self._admin.close()
+        self._rerank_service.close()
 
     def normalize_filters(self, filters: Any) -> Any:
-        """
-        Normalize filters to native format.
-
-        Handles both native and dict formats automatically.
+        """Translate a filter dict into a backend-native filter (fail-closed).
 
         Args:
-            filters: Any filter format
+            filters: `None`, an empty dict, a Mongo-style filter dict, or an
+                already-native backend filter object.
 
         Returns:
-            Native filter format for the database
+            Backend-native filter object, or `None` when `filters` is empty.
+
+        Raises:
+            ValueError: If the filter type or an operator is unsupported.
+            NotImplementedError: If a non-empty filter is supplied without a
+                configured `FilterTranslator`.
         """
-        if filters is None:
+        if self._filter_translator is not None:
+            return normalize_filter(filters, self._filter_translator)
+        if filters is None or (isinstance(filters, dict) and not filters):
             return None
-
-        # If already native format, use directly
-        if self._is_native_filter(filters):
-            return filters
-
-        # If dict, convert to native format
         if isinstance(filters, dict):
-            return self._dict_to_native_filter(filters)
+            raise NotImplementedError(f"{self.__class__.__name__} must supply filter_translator to normalize dicts.")
+        raise ValueError(f"Unsupported filter type: {type(filters).__name__}")
 
-        # Unknown format, pass through (let database handle/error)
-        logger.warning(f"Unknown filter format: {type(filters)}, passing through")
-        return filters
-
-    @abstractmethod
-    def _is_native_filter(self, filters: Any) -> bool:
-        """
-        Check if filters is already in native format.
+    def add_documents(self, documents: list[Document], collection_name: str | None = None, **kwargs: Any) -> list[str]:
+        """Insert documents via the LangChain `VectorStore` and verify write errors.
 
         Args:
-            filters: Filter object to check
+            documents: LangChain `Document` objects to index.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Backend-specific write arguments (e.g. `ids`).
 
         Returns:
-            True if native format
+            List of written document IDs.
         """
-        pass
+        if not documents:
+            return []
+        name = self._resolve_collection(collection_name)
+        store = self.get_vector_store(name)
+        ids = store.add_documents(documents, **kwargs)
+        if self._admin is not None:
+            self._admin.check_write_errors(name)
+        return ids
 
-    @abstractmethod
-    def _dict_to_native_filter(self, filters: dict[str, Any]) -> Any:
-        """
-        Convert dict to native filter format.
-
-        Handles basic conversions:
-        - Simple equality: {"key": "value"}
-        - Operators: {"key": {"$gt": 100}}
-        - Combining with $and, $or
+    def delete(self, ids: list[str], collection_name: str | None = None, **kwargs: Any) -> bool | None:
+        """Delete documents by ID without creating missing collections.
 
         Args:
-            filters: Dict filters
+            ids: Document IDs to remove.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra backend-specific delete options.
 
         Returns:
-            Native filter object
+            True if the delete succeeded (or collection did not exist), False on error.
         """
-        pass
-
-    def add_documents(self, documents: list[Document], collection_name: str | None = None, **kwargs) -> list[str]:
-        """
-        Proxy to VectorStore.add_documents()
-
-        Args:
-            documents: List of LangChain Document objects
-            collection_name: Target collection
-            **kwargs: Additional parameters
-
-        Returns:
-            List of assigned document IDs
-        """
-        store = self.get_vector_store(collection_name)
-        return store.add_documents(documents, **kwargs)
-
-    def delete(self, ids: list[str], collection_name: str | None = None, **kwargs) -> bool | None:
-        """
-        Proxy to VectorStore.delete()
-
-        Args:
-            ids: List of document IDs to delete
-            collection_name: Target collection
-            **kwargs: Additional parameters
-
-        Returns:
-            True if successful, False/None otherwise
-        """
-        store = self.get_vector_store(collection_name)
+        if not ids:
+            return True
+        name = self._resolve_collection(collection_name)
         try:
-            return store.delete(ids, **kwargs)
+            if name not in self._stores and self._admin is not None and not self._admin.collection_exists(name):
+                return True
+            store = self.get_vector_store(name)
+            result = store.delete(ids, **kwargs)
+            return True if result is None else bool(result)
         except Exception as e:
-            logger.error(f"Failed to delete documents: {e}")
+            logger.error("Failed to delete documents: %s", e)
             return False
 
-    # ========================================
-    # Extended functionality - Not in base VectorStore
-    # Subclasses should implement these
-    # ========================================
-
-    def iter_property_values(self, property_name: str, collection_name: str | None = None) -> Iterator[str]:
-        """
-        Extended feature: Yield each object's value of a single property, cursor-based.
-
-        Used to enumerate stored entity ids without the offset-pagination cap. Skips objects whose
-        value is None, and yields nothing for a collection that does not exist yet (collections are
-        created lazily). Backend failures propagate. Subclasses implement this with a database-specific
-        cursor iterator.
-
-        Args:
-            property_name: Property to read from every object
-            collection_name: Target collection
-
-        Yields:
-            The property value of each object (None values skipped)
-        """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} must implement iter_property_values(). "
-            "Use a database-specific cursor iterator to enumerate property values."
-        )
-
-    def get_by_id(self, doc_id: str, collection_name: str | None = None) -> Document | None:
-        """
-        Extended feature: Get document by ID
-
-        VectorStore doesn't provide this functionality.
-        Subclasses must implement using database-specific APIs.
-
-        Args:
-            doc_id: Document ID
-            collection_name: Target collection
-
-        Returns:
-            LangChain Document or None if not found
-        """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} must implement get_by_id(). "
-            "Use database-specific API to retrieve document by ID."
-        )
-
-    def get_by_ids(self, ids: list[str], collection_name: str | None = None) -> list[Document]:
-        """
-        Extended feature: Get multiple documents by IDs
-
-        Args:
-            ids: List of document IDs
-            collection_name: Target collection
-
-        Returns:
-            List of LangChain Documents (may be less than requested if some IDs not found)
-        """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} must implement get_by_ids(). "
-            "Use database-specific API to retrieve documents by IDs."
-        )
-
-    @abstractmethod
-    def filter_by_metadata(
+    def similarity_search(
         self,
-        filters: Any,
-        limit: int,
+        query: str,
+        k: int = 10,
+        filters: Any = None,
         collection_name: str | None = None,
-        *,
-        raise_on_error: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> list[Document]:
-        """
-        Extended feature: Filter documents by metadata only (no vector search)
-
-        Automatically converts dict filters to native format.
+        """Run similarity search without creating missing collections.
 
         Args:
-            filters: Filter object (auto-converted if dict)
-            limit: Maximum number of results
-            collection_name: Target collection
-            raise_on_error: Propagate query errors instead of returning an empty list
+            query: Search query text.
+            k: Maximum number of results to return.
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra arguments forwarded to `VectorStore.similarity_search`.
 
         Returns:
-            List of matching LangChain Documents
-
+            Normalized LangChain `Document` objects with `id` populated, or `[]`
+            if the target collection does not exist.
         """
-        raise NotImplementedError()
+        name = self._resolve_collection(collection_name)
+        native_filters = self.normalize_filters(filters)
+        if name not in self._stores and self._admin is not None and not self._admin.collection_exists(name):
+            return []
+        store = self.get_vector_store(name)
+        search_kwargs = (
+            ({self._filter_kwarg: native_filters} if native_filters is not None else {})
+            | kwargs
+            | self._default_search_kwargs()
+        )
+        return [_normalize_doc(doc) for doc in store.similarity_search(query, k=k, **search_kwargs)]
 
-    @abstractmethod
-    def bm25_search(
-        self, query: str, k: int = 10, filters: Any = None, collection_name: str | None = None, **kwargs
+    def _scored_search_native(
+        self,
+        query: str,
+        k: int,
+        native_filters: Any,
+        collection_name: str | None,
+        extra_kwargs: dict[str, Any],
     ) -> list[Document]:
-        """
-        Extended feature: BM25 search (Keyword search)
-        """
-        raise NotImplementedError()
+        """Run scored search with normalized `[0.0, 1.0]` relevance scores.
 
-    @abstractmethod
+        Uses LangChain's `similarity_search_with_relevance_scores` so backend
+        `relevance_score_fn` normalizers run consistently across stores; falls
+        back to `similarity_search_with_score` for minimal stores (such as
+        `InMemoryVectorStore`) that do not implement `_select_relevance_score_fn`.
+        """
+        name = self._resolve_collection(collection_name)
+        if name not in self._stores and self._admin is not None and not self._admin.collection_exists(name):
+            return []
+        store = self.get_vector_store(name)
+        search_kwargs = (
+            ({self._filter_kwarg: native_filters} if native_filters is not None else {})
+            | extra_kwargs
+            | self._default_search_kwargs()
+        )
+        try:
+            docs_and_scores = store.similarity_search_with_relevance_scores(query, k=k, **search_kwargs)
+        except NotImplementedError:
+            docs_and_scores = store.similarity_search_with_score(query, k=k, **search_kwargs)
+        return _finalize_scored_docs(docs_and_scores)
+
+    def near_vector(
+        self,
+        query: str,
+        k: int = 10,
+        filters: Any = None,
+        collection_name: str | None = None,
+        **kwargs: Any,
+    ) -> list[Document]:
+        """Run vector similarity search with client-side embeddings.
+
+        Args:
+            query: Search query text.
+            k: Maximum number of results to return.
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra arguments forwarded to the backend vector search.
+
+        Returns:
+            Matching `Document` objects with `metadata["_score"]`, or `[]` on error.
+        """
+        native_filters = self.normalize_filters(filters)
+        try:
+            return self._scored_search_native(
+                query, k=k, native_filters=native_filters, collection_name=collection_name, extra_kwargs=kwargs
+            )
+        except Exception as e:
+            logger.error("Near vector search failed: %s", e)
+            return []
+
     def hybrid_search(
         self,
         query: str,
@@ -352,14 +352,56 @@ class VectorStoreAdapter(ABC):
         alpha: float = 0.5,
         filters: Any = None,
         collection_name: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> list[Document]:
-        """
-        Extended feature: Hybrid search
-        """
-        raise NotImplementedError()
+        """Run hybrid search, falling back to `near_vector` on backend error.
 
-    @abstractmethod
+        Args:
+            query: Search query text.
+            k: Maximum number of results to return.
+            alpha: Hybrid weighting factor (`0.0` keyword to `1.0` vector).
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra backend search arguments.
+
+        Returns:
+            Matching `Document` objects with `metadata["_score"]`.
+        """
+        native_filters = self.normalize_filters(filters)
+        try:
+            return self._scored_search_native(
+                query, k=k, native_filters=native_filters, collection_name=collection_name, extra_kwargs=kwargs
+            )
+        except Exception as e:
+            logger.error("Hybrid search failed: %s; falling back to vector search", e)
+            return self.near_vector(query=query, k=k, filters=native_filters, collection_name=collection_name, **kwargs)
+
+    def bm25_search(
+        self,
+        query: str,
+        k: int = 10,
+        filters: Any = None,
+        collection_name: str | None = None,
+        **kwargs: Any,
+    ) -> list[Document]:
+        """Run BM25 keyword search via `admin.bm25_search`, falling back to `near_vector`.
+
+        Args:
+            query: Keyword query text.
+            k: Maximum number of results to return.
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra backend search arguments.
+
+        Returns:
+            Matching `Document` objects.
+        """
+        name = self._resolve_collection(collection_name)
+        native_filters = self.normalize_filters(filters)
+        if isinstance(self._admin, KeywordSearchable):
+            return self._admin.bm25_search(name, query=query, k=k, native_filters=native_filters, **kwargs)
+        return self.near_vector(query=query, k=k, filters=native_filters, collection_name=name, **kwargs)
+
     def near_text(
         self,
         query: str,
@@ -367,28 +409,63 @@ class VectorStoreAdapter(ABC):
         alpha: float = 0.5,
         filters: Any = None,
         collection_name: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> list[Document]:
-        """
-        Extended feature: Near text
-        find objects with the nearest vector to an input text
-        """
-        raise NotImplementedError()
+        """Run text semantic search via `NearTextSearchable`, falling back to `near_vector`.
 
-    @abstractmethod
+        Args:
+            query: Search query text.
+            k: Maximum number of results to return.
+            alpha: Unused in default fallback; kept for API symmetry with `hybrid_search`.
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra backend search arguments.
+
+        Returns:
+            Matching `Document` objects.
+        """
+        name = self._resolve_collection(collection_name)
+        native_filters = self.normalize_filters(filters)
+        if isinstance(self._admin, NearTextSearchable):
+            return self._admin.near_text_search(name, query=query, k=k, native_filters=native_filters, **kwargs)
+        return self.near_vector(query=query, k=k, filters=native_filters, collection_name=name, **kwargs)
+
     def search(
         self,
         query: str,
-        search_type: SearchType = SearchType.NEAR_TEXT,
+        search_type: SearchType = SearchType.HYBRID,
         k: int = 10,
         filters: Any = None,
         collection_name: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> list[Document]:
+        """Dispatch search across configured `SearchType` strategies.
+
+        Args:
+            query: Search query text.
+            search_type: Strategy enum (`HYBRID`, `BM25`, `NEAR_TEXT`, `NEAR_VECTOR`,
+                or `SIMILARITY_STORE`).
+            k: Maximum number of results to return.
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra arguments forwarded to the chosen search method.
+
+        Returns:
+            Matching `Document` objects.
+
+        Raises:
+            ValueError: If `search_type` is not recognized.
         """
-        Extended feature: Search by search type
-        """
-        raise NotImplementedError()
+        if search_type == SearchType.BM25:
+            return self.bm25_search(query=query, k=k, filters=filters, collection_name=collection_name, **kwargs)
+        if search_type == SearchType.HYBRID:
+            return self.hybrid_search(query=query, k=k, filters=filters, collection_name=collection_name, **kwargs)
+        if search_type == SearchType.NEAR_TEXT:
+            return self.near_text(query=query, k=k, filters=filters, collection_name=collection_name, **kwargs)
+        if search_type in (SearchType.NEAR_VECTOR, SearchType.SIMILARITY_STORE):
+            return self.near_vector(query=query, k=k, filters=filters, collection_name=collection_name, **kwargs)
+        logger.error("Unknown search type: %s", search_type)
+        raise ValueError(f"Unknown search type: {search_type}")
 
     def search_with_rerank(
         self,
@@ -400,126 +477,212 @@ class VectorStoreAdapter(ABC):
         reranker_type: str = "bedrock_cohere",
         reranker_kwargs: dict[str, Any] | None = None,
         collection_name: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> list[Document]:
-        """
-        Extended feature: Search with reranking for improved relevance.
+        """Retrieve candidates and rerank them via `RerankService`.
 
-        Fetches candidate_k results, reranks them, returns top k.
+        When reranking is disabled, delegates directly to `search()` with `k`.
 
         Args:
-            query: Search query
-            k: Final number of results
-            candidate_k: Number of candidates for reranking (default: k*3)
-            search_type: Type of search
-            filters: Filter conditions
-            reranker_type: Reranker to use
-            reranker_kwargs: Additional reranker parameters
-            collection_name: Target collection
+            query: Search query text.
+            k: Number of final reranked documents to return.
+            candidate_k: Candidate pool size fetched before reranking; defaults to
+                `min(k * 3, 100)`.
+            search_type: Initial retrieval strategy.
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            reranker_type: Reranker implementation key passed to `create_reranker`.
+            reranker_kwargs: Optional overrides merged into reranker config.
+            collection_name: Target collection name; defaults to the adapter default.
+            **kwargs: Extra arguments forwarded to the initial search call.
 
         Returns:
-            List of reranked Documents
+            Top `k` reranked `Document` objects (or top `k` candidates if reranking fails).
         """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} must implement search_with_rerank(). "
-            "Use search() + reranker to implement this functionality."
+        if not self.rerank_enabled:
+            logger.debug("Reranking disabled; running plain search")
+            return self.search(
+                query=query,
+                search_type=search_type,
+                k=k,
+                filters=filters,
+                collection_name=collection_name,
+                **kwargs,
+            )
+
+        normalized_filters = self.normalize_filters(filters)
+        if candidate_k is None:
+            candidate_k = min(k * 3, 100)
+
+        logger.debug("Fetching %d candidates for reranking", candidate_k)
+        candidates = self.search(
+            query=query,
+            search_type=search_type,
+            k=candidate_k,
+            filters=normalized_filters,
+            collection_name=collection_name,
+            **kwargs,
+        )
+        if not candidates:
+            logger.warning("No candidates found for reranking")
+            return []
+
+        return self._rerank_service.rerank(
+            query=query,
+            candidates=candidates,
+            k=k,
+            reranker_type=reranker_type,
+            reranker_kwargs=reranker_kwargs,
         )
 
-    def list_collections(self) -> list[str]:
-        """
-        Extended feature: List all collections
+    def _require_admin(self, op_name: str) -> VectorCollectionAdmin:
+        if self._admin is None:
+            raise NotImplementedError(f"{self.__class__.__name__} does not have an admin configured for {op_name}().")
+        return self._admin
 
-        VectorStore doesn't provide this functionality.
-        Subclasses should implement using database-specific APIs.
+    def is_ready(self) -> bool:
+        if self._admin is not None:
+            return self._admin.is_ready()
+        return True
 
-        Returns:
-            List of collection names
-        """
-        # Default implementation: return initialized collections
-        return list(self._stores.keys())
-
-    def collection_exists(self, collection_name: str) -> bool:
-        """
-        Extended feature: Check if collection exists
+    def ensure_collection(self, collection_name: str | None = None) -> None:
+        """Create the collection if it does not already exist.
 
         Args:
-            collection_name: Collection name to check
-
-        Returns:
-            True if collection exists
+            collection_name: Target collection name; defaults to the adapter default.
         """
-        return collection_name in self.list_collections()
+        name = self._resolve_collection(collection_name)
+        self._require_admin("ensure_collection").ensure_collection(name)
+
+    def collection_exists(self, collection_name: str | None = None) -> bool:
+        name = self._resolve_collection(collection_name)
+        if self._admin is not None:
+            return self._admin.collection_exists(name)
+        return name in self._stores
+
+    def list_collections(self) -> list[str]:
+        if self._admin is not None:
+            return self._admin.list_collections()
+        with self._stores_lock:
+            return list(self._stores.keys())
+
+    def drop_collection(self, collection_name: str) -> None:
+        self._require_admin("drop_collection").drop_collection(collection_name)
+        with self._stores_lock:
+            self._stores.pop(collection_name, None)
 
     def has_property(self, collection_name: str, property_name: str) -> bool:
-        """
-        Check whether a metadata/property field exists in collection schema.
-
-        Default adapter behavior is permissive (True). Backends with explicit schema
-        constraints (e.g., Weaviate) should override this.
-        """
+        if self._admin is not None:
+            return self._admin.has_property(collection_name, property_name)
         return True
 
     def ensure_filterable_properties(self, collection_name: str, property_names: dict[str, str] | list[str]) -> None:
-        """Ensure the given property names are declared in the collection schema so they can be filtered on.
+        if self._admin is not None:
+            self._admin.ensure_filterable_properties(collection_name, property_names)
+        else:
+            logger.debug("ensure_filterable_properties: no-op for %s", self.__class__.__name__)
 
-        Default is a no-op — adapters without strict schema constraints (e.g., in-memory, ChromaDB)
-        don't need this. Weaviate overrides it to add missing properties with the correct data type.
-        """
-        logger.debug("ensure_filterable_properties: no-op for %s", self.__class__.__name__)
+    def iter_property_values(self, property_name: str, collection_name: str | None = None) -> Iterator[str]:
+        name = self._resolve_collection(collection_name)
+        return self._require_admin("iter_property_values").iter_property_values(name, property_name)
 
-    def update_metadata(self, doc_id: str, metadata: dict[str, Any], collection_name: str | None = None) -> bool:
-        """
-        Update metadata fields only without re-vectorization.
+    def get_by_id(self, doc_id: str, collection_name: str | None = None) -> Document | None:
+        docs = self.get_by_ids([doc_id], collection_name=collection_name)
+        return docs[0] if docs else None
 
-        This is an optimization for updating non-content fields
-        like tags, status, scope, etc.
+    def get_by_ids(self, ids: list[str], collection_name: str | None = None) -> list[Document]:
+        if not ids:
+            return []
+        name = self._resolve_collection(collection_name)
+        if self._admin is not None:
+            return self._admin.get_by_ids(name, ids)
+        store = self.get_vector_store(name)
+        return list(store.get_by_ids(ids))
+
+    def filter_by_metadata(
+        self,
+        filters: Any,
+        limit: int = 100,
+        collection_name: str | None = None,
+        *,
+        raise_on_error: bool = False,
+        **kwargs: Any,
+    ) -> list[Document]:
+        """Fetch documents matching metadata filters without semantic search.
 
         Args:
-            doc_id: Document ID
-            metadata: Metadata fields to update
-            collection_name: Target collection
+            filters: Mongo-style filter dict, native backend filter, or `None`.
+            limit: Maximum number of documents to return.
+            collection_name: Target collection name; defaults to the adapter default.
+            raise_on_error: If True, propagate backend query errors instead of
+                returning an empty list.
+            **kwargs: Extra arguments forwarded to the backend admin query.
 
         Returns:
-            True if updated successfully
+            Matching `Document` objects.
         """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not implement update_metadata(). "
-            "Falling back to full update with re-vectorization."
+        name = self._resolve_collection(collection_name)
+        native_filters = self.normalize_filters(filters)
+        return self._require_admin("filter_by_metadata").filter_by_metadata(
+            name,
+            native_filters,
+            limit=limit,
+            raise_on_error=raise_on_error,
+            **kwargs,
         )
 
     def delete_by_filter(self, filters: Any, collection_name: str | None = None) -> int:
-        """
-        Extended feature: Delete documents by filter conditions
-
-        Automatically converts dict filters to native format before deletion.
+        """Delete documents matching metadata filters.
 
         Args:
-            filters: Filter object (auto-converted if dict)
-                - Dict: {"field": "value"} or {"field": {"$in": ["val1", "val2"]}}
-                - Native format: Database-specific filter object
-            collection_name: Target collection
+            filters: Mongo-style filter dict or native backend filter.
+            collection_name: Target collection name; defaults to the adapter default.
 
         Returns:
-            Number of deleted documents
+            Number of deleted documents.
         """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} must implement delete_by_filter(). "
-            "Use database-specific API to delete documents by filter."
+        name = self._resolve_collection(collection_name)
+        native_filters = self.normalize_filters(filters)
+        return self._require_admin("delete_by_filter").delete_by_filter(name, native_filters)
+
+    def update_metadata(self, doc_id: str, metadata: dict[str, Any], collection_name: str | None = None) -> bool:
+        """Patch metadata on a single document without re-embedding.
+
+        Args:
+            doc_id: Target document ID.
+            metadata: Metadata fields to update.
+            collection_name: Target collection name; defaults to the adapter default.
+
+        Returns:
+            True if the metadata update succeeded, False otherwise.
+        """
+        name = self._resolve_collection(collection_name)
+        return self._require_admin("update_metadata").update_metadata(name, doc_id, metadata)
+
+    def batch_update_properties(self, doc_ids: list[str], update_data: dict[str, Any], collection_name: str) -> int:
+        """Patch metadata across multiple documents without re-embedding.
+
+        Args:
+            doc_ids: Target document IDs.
+            update_data: Metadata fields to apply to each document.
+            collection_name: Target collection name.
+
+        Returns:
+            Number of documents successfully updated.
+        """
+        return self._require_admin("batch_update_properties").batch_update_properties(
+            collection_name, doc_ids, update_data
         )
 
-    # ========================================
-    # Utility methods
-    # ========================================
-
-    def get_default_collection(self) -> str:
-        """Get default collection name."""
-        return self._default_collection
-
     def describe(self) -> dict[str, Any]:
-        """Get adapter description and status."""
+        """Return adapter metadata and sanitized config."""
+        with self._stores_lock:
+            initialized = list(self._stores.keys())
+        sanitized_config = {
+            k: v for k, v in self.config.items() if not any(tok in k.lower() for tok in _SENSITIVE_CONFIG_TOKENS)
+        }
         return {
             "type": type(self).__name__,
             "default_collection": self._default_collection,
-            "initialized_collections": list(self._stores.keys()),
-            "config": {k: v for k, v in self.config.items() if k not in ["api_key", "password"]},
+            "initialized_collections": initialized,
+            "config": sanitized_config,
         }

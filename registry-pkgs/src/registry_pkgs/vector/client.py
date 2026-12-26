@@ -43,7 +43,6 @@ class DatabaseClient:
         # new generation's collection name (repository ops run in to_thread workers, off the loop).
         self._live: tuple[VectorStoreAdapter, BackendConfig] | None = None
         self._initialized = False
-        self._repositories = {}
         self._reindex_active_check: Callable[[], bool] | None = None
 
     def set_reindex_active_check(self, check: Callable[[], bool] | None) -> None:
@@ -91,9 +90,10 @@ class DatabaseClient:
             logger.info("Initializing database client...")
 
             # Create adapter through factory
-            self._adapter = VectorStoreFactory.create_adapter(config)
+            adapter = VectorStoreFactory.create_adapter(config)
+            self._adapter = adapter
             self._config = config
-            self._live = (self._adapter, config)
+            self._live = (adapter, config)
             self._initialized = True
 
             logger.info(f"Database client initialized with {type(self._adapter).__name__}")
@@ -110,28 +110,28 @@ class DatabaseClient:
         try:
             logger.info("Closing database client...")
 
-            if hasattr(self._adapter, "close"):
-                self._adapter.close()
-            elif hasattr(self._adapter, "__exit__"):
-                self._adapter.__exit__(None, None, None)
+            if self._adapter is not None:
+                if hasattr(self._adapter, "close"):
+                    self._adapter.close()
+                elif hasattr(self._adapter, "__exit__"):
+                    self._adapter.__exit__(None, None, None)
 
             self._adapter = None
             self._live = None
             self._initialized = False
-            self._repositories.clear()
 
             logger.info("Database client closed")
 
         except Exception as e:
             logger.error(f"Error closing database client: {e}")
 
-    def swap_adapter(self, new_adapter: VectorStoreAdapter, new_config: BackendConfig) -> VectorStoreAdapter:
+    def swap_adapter(self, new_adapter: VectorStoreAdapter, new_config: BackendConfig) -> VectorStoreAdapter | None:
         """Replace the live adapter+config in place; return the old adapter for the caller to close.
 
-        The ``(adapter, config)`` pair is published as one field (``_live``) in a single store, so an
-        embedding search that reads it via :meth:`snapshot` always gets a consistent pair — it can
+        The `(adapter, config)` pair is published as one field (`_live`) in a single store, so an
+        embedding search that reads it via `snapshot` always gets a consistent pair — it can
         never embed with the old model against the new generation's collection. The separate
-        ``_adapter`` / ``_config`` fields are kept in sync for the other, generation-insensitive
+        `_adapter` / `_config` fields are kept in sync for the other, generation-insensitive
         accessors (filter/get, lifecycle).
         """
         old_adapter = self._adapter
@@ -141,9 +141,11 @@ class DatabaseClient:
         return old_adapter
 
     def snapshot(self) -> tuple[VectorStoreAdapter, BackendConfig]:
-        """Atomically read the live ``(adapter, config)`` pair. Use this wherever the adapter's
+        """Atomically read the live `(adapter, config)` pair. Use this wherever the adapter's
         embedding model and the collection name must agree (near-text / hybrid search)."""
         self._ensure_initialized()
+        if self._live is None:
+            raise RuntimeError("Database client not initialized. Call initialize() first.")
         return self._live
 
     def is_initialized(self) -> bool:
@@ -153,8 +155,10 @@ class DatabaseClient:
     @property
     def adapter(self) -> VectorStoreAdapter:
         """Read adapter — NOT reindex-gated, so searches stay available during a reindex.
-        Mutating ops must go through ``write_adapter``."""
+        Mutating ops must go through `write_adapter`."""
         self._ensure_initialized()
+        if self._adapter is None:
+            raise RuntimeError("Database client not initialized. Call initialize() first.")
         return self._adapter
 
     @property
@@ -162,6 +166,8 @@ class DatabaseClient:
         """Write adapter — the single chokepoint that raises while a reindex is active, so no write
         lands in a generation about to be superseded."""
         self._ensure_initialized()
+        if self._adapter is None:
+            raise RuntimeError("Database client not initialized. Call initialize() first.")
         if self._reindex_active_check is not None and self._reindex_active_check():
             raise EmbeddingReindexInProgressException("An embedding-model reindex is in progress")
         return self._adapter
@@ -176,7 +182,7 @@ class DatabaseClient:
         if not self._initialized:
             return {"initialized": False}
 
-        info = {
+        info: dict[str, Any] = {
             "initialized": True,
             "adapter_type": type(self._adapter).__name__,
             "default_collection": getattr(self._adapter, "_default_collection", "unknown"),

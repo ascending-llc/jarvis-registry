@@ -1,6 +1,7 @@
 import importlib
 import logging
 from collections.abc import Callable
+from typing import NoReturn
 
 from ..config.config import BackendConfig
 from ..enum.enums import EmbeddingProvider, VectorStoreType
@@ -66,7 +67,7 @@ class VectorStoreFactory:
     """Factory class for creating vector store adapters using registry pattern."""
 
     @classmethod
-    def create_adapter(cls, config: BackendConfig) -> VectorStoreAdapter | None:
+    def create_adapter(cls, config: BackendConfig) -> VectorStoreAdapter:
         """Create vector store adapter.
 
         Args:
@@ -107,7 +108,7 @@ class VectorStoreFactory:
         return creator(config)
 
     @classmethod
-    def _handle_import_error(cls, config: BackendConfig, error: ImportError) -> None:
+    def _handle_import_error(cls, config: BackendConfig, error: ImportError) -> NoReturn:
         """Handle import errors with helpful installation guidance."""
         missing_packages = []
 
@@ -142,7 +143,7 @@ class VectorStoreFactory:
                 packages_str, f"Required packages not installed: {packages_str}. Install with: {install_cmd}"
             )
         else:
-            raise DependencyMissingError("unknown", str(error))
+            raise DependencyMissingError("unknown", str(error)) from error
 
     @classmethod
     def get_supported_vector_stores(cls) -> list:
