@@ -1,10 +1,9 @@
 import asyncio
 import logging
+import threading
 from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import Any, TypeVar
-
-from langchain_core.documents import Document
 
 from .batch_result import BatchResult
 from .client import DatabaseClient, collection_name_for
@@ -14,56 +13,29 @@ from .protocols import VectorStorable
 
 logger = logging.getLogger(__name__)
 
-# Type variables
 T = TypeVar("T", bound=VectorStorable)
-P = TypeVar("P")
-R = TypeVar("R")
 
 
 def async_wrapper[R](func: Callable[..., R]) -> Callable[..., Awaitable[R]]:
-    """
-    Decorator to auto-generate async version of sync method.
-
-    Eliminates boilerplate async methods that just wrap sync calls with asyncio.to_thread.
-
-    """
+    """Wrap a synchronous repository method with `asyncio.to_thread`."""
 
     @wraps(func)
     async def wrapper(*args, **kwargs) -> R:
         return await asyncio.to_thread(func, *args, **kwargs)
 
-    wrapper.__name__ = f"a{func.__name__}"  # asave, aget, etc.
-    wrapper.__doc__ = f"Async version of {func.__name__} (auto-generated)"
+    wrapper.__name__ = f"a{func.__name__}"
+    wrapper.__doc__ = f"Async wrapper for {func.__name__}."
     return wrapper
 
 
 class Repository[T: VectorStorable]:
-    """
-    Generic repository for vector database operations with smart update detection.
-
-    Type-safe, ORM-style API for model operations with automatic vectorization
-    and intelligent change detection to avoid unnecessary re-vectorization.
-
-    Type Parameters:
-        T: Model class implementing VectorStorable protocol
-    """
+    """Generic repository for vector database CRUD and search operations."""
 
     def __init__(self, db_client: DatabaseClient, model_class: type[T]):
-        """
-        Initialize repository with database client and model class.
-
-        Args:
-            model_class: Model class implementing VectorStorable protocol
-
-        Raises:
-            TypeError: If model_class doesn't implement VectorStorable
-        """
-        # Validate that model_class implements VectorStorable protocol
         if not isinstance(model_class, type):
             raise TypeError(f"model_class must be a class, got {type(model_class)}")
 
-        # Runtime check for VectorStorable protocol
-        required_attrs = ["COLLECTION_NAME", "from_document"]
+        required_attrs = ["COLLECTION_NAME", "from_document", "to_documents"]
         missing_attrs = [attr for attr in required_attrs if not hasattr(model_class, attr)]
         if missing_attrs:
             raise TypeError(
@@ -72,13 +44,19 @@ class Repository[T: VectorStorable]:
 
         self.db_client = db_client
         self.model_class = model_class
+        # Keyed per collection so swapping to a new generation cannot reuse stale schema state.
+        self._known_properties: dict[str, set[str]] = {}
+        self._known_properties_lock = threading.Lock()
 
-        logger.debug(f"Repository initialized for {model_class.__name__} -> {model_class.COLLECTION_NAME}")
+        logger.debug("Repository initialized for %s -> %s", model_class.__name__, model_class.COLLECTION_NAME)
 
     @property
     def collection(self) -> str:
-        """Physical collection name for the client's current generation, resolved on every call so a
-        ``swap_adapter`` is picked up without reconstructing the repository."""
+        """Physical collection name for the client's current generation.
+
+        Resolved on every call so a `swap_adapter` is picked up without
+        reconstructing the repository.
+        """
         return self.db_client.collection_name_for(self.model_class.COLLECTION_NAME)
 
     @property
@@ -92,21 +70,45 @@ class Repository[T: VectorStorable]:
         return self.db_client.write_adapter
 
     def _search_target(self) -> tuple[Any, str]:
-        """Return a consistent (adapter, collection_name) pair from one atomic snapshot.
+        """Return a consistent `(adapter, collection_name)` pair from one atomic snapshot.
 
         Use this for embedding (near-text / hybrid) search, where the adapter's model and the
-        collection generation must agree — reading ``self.adapter`` and ``self.collection`` separately
-        could straddle a ``swap_adapter`` and pair an old model with a new generation's collection.
+        collection generation must agree — reading `self.adapter` and `self.collection` separately
+        could straddle a `swap_adapter` and pair an old model with a new generation's collection.
         """
         adapter, config = self.db_client.snapshot()
         return adapter, collection_name_for(self.model_class.COLLECTION_NAME, config.collection_generation)
 
     def _collection_has_property(self, property_name: str) -> bool:
-        """Check whether the backing collection exposes a given metadata property."""
-        return self.adapter.has_property(self.collection, property_name)
+        """Check whether the backing collection exposes `property_name` (cached once confirmed)."""
+        collection = self.collection
+        with self._known_properties_lock:
+            if property_name in self._known_properties.get(collection, ()):
+                return True
+        if self.adapter.has_property(collection, property_name):
+            with self._known_properties_lock:
+                self._known_properties.setdefault(collection, set()).add(property_name)
+            return True
+        return False
 
-    async def _ensure_collection(self) -> bool:
-        """Ensure the backing vector collection exists before repository operations run."""
+    async def _acollection_has_property(self, property_name: str) -> bool:
+        """Async variant of `_collection_has_property`: fast-path cache hit, off-loop on miss."""
+        collection = self.collection
+        with self._known_properties_lock:
+            if property_name in self._known_properties.get(collection, ()):
+                return True
+        return await asyncio.to_thread(self._collection_has_property, property_name)
+
+    def _clear_known_properties(self, collection_name: str | None = None) -> None:
+        """Invalidate cached schema property knowledge (all collections or a single one)."""
+        with self._known_properties_lock:
+            if collection_name is None:
+                self._known_properties.clear()
+            else:
+                self._known_properties.pop(collection_name, None)
+
+    def _ensure_collection_sync(self) -> bool:
+        """Blocking core of `_ensure_collection`; must only run off the event loop."""
         try:
             if self.adapter.collection_exists(self.collection):
                 logger.info("Collection '%s' already exists", self.collection)
@@ -124,212 +126,188 @@ class Repository[T: VectorStorable]:
             logger.error("Error ensuring collection '%s': %s", self.collection, e, exc_info=True)
             raise
 
-    def _load_docs_by_metadata_paginated(
-        self,
-        *,
-        filters: dict[str, Any],
-        batch_size: int = 500,
-    ) -> list[Document]:
-        """Load all matching documents by metadata using offset-based pagination."""
-        docs: list[Document] = []
-        offset = 0
+    async def _ensure_collection(self) -> bool:
+        """Ensure the backing vector collection exists off the event loop."""
+        return await asyncio.to_thread(self._ensure_collection_sync)
 
-        while True:
-            batch = self.adapter.filter_by_metadata(
-                filters,
-                limit=batch_size,
-                offset=offset,
-                collection_name=self.collection,
-            )
-            if not batch:
-                break
-            docs.extend(batch)
-            if len(batch) < batch_size:
-                break
-            offset += batch_size
-
-        return docs
-
-    # ========================================
-    # CRUD Operations with Smart Update Detection
-    # ========================================
-
-    def save(self, instance: T) -> list[str] | None:
-        """
-        Save a model instance to vector database.
+    def save(self, instance: T) -> list[str]:
+        """Serialize and save a model instance into the vector store.
 
         Args:
-            instance: Model instance to save
+            instance: Domain model implementing `VectorStorable`.
 
         Returns:
-            Document ID if successful, None if failed
+            List of written document IDs.
 
         Raises:
-            RepositoryError: If save operation fails critically
+            RepositoryError: If serialization or backend write fails.
         """
         try:
-            # Generate documents from instance
             docs = instance.to_documents()
-            logger.debug(f"Generated {len(docs)} documents for saving")
+            logger.debug("Generated %d documents for saving", len(docs))
 
             doc_ids = self._write_adapter.add_documents(documents=docs, collection_name=self.collection)
 
-            if doc_ids and len(doc_ids) > 0:
+            if doc_ids:
                 logger.info(
-                    f"Saved {len(docs)} documents for {self.model_class.__name__} (IDs: {len(doc_ids)} returned)"
+                    "Saved %d documents for %s (IDs: %d returned)",
+                    len(docs),
+                    self.model_class.__name__,
+                    len(doc_ids),
                 )
                 return doc_ids
 
-            logger.warning(f"Save returned empty IDs for {self.model_class.__name__}")
-            return None
+            logger.warning("Save returned empty IDs for %s", self.model_class.__name__)
+            return []
 
         except Exception as e:
-            logger.error(f"Save failed for {self.model_class.__name__}: {e}", exc_info=True)
+            logger.error("Save failed for %s: %s", self.model_class.__name__, e, exc_info=True)
             raise RepositoryError(f"Failed to save {self.model_class.__name__}") from e
 
-    def get(self, doc_id: str) -> T | None:
-        """
-        Get a model instance by ID.
+    def get(self, doc_id: str) -> dict[str, Any] | None:
+        """Fetch a single document by ID and map it via `model_class.from_document`.
 
         Args:
-            doc_id: Document ID
+            doc_id: Vector document UUID.
 
         Returns:
-            Model instance if found, None otherwise
+            Mapped result dict, or `None` if not found or on error.
         """
         try:
             docs = self.adapter.get_by_ids(ids=[doc_id], collection_name=self.collection)
             if docs and len(docs) > 0:
                 data = self.model_class.from_document(docs[0])
-                logger.debug(f"Retrieved {self.model_class.__name__} with ID: {doc_id}")
+                logger.debug("Retrieved %s with ID: %s", self.model_class.__name__, doc_id)
                 return data
 
-            logger.debug(f"{self.model_class.__name__} not found: {doc_id}")
+            logger.debug("%s not found: %s", self.model_class.__name__, doc_id)
             return None
 
         except Exception as e:
-            logger.error(f"Get failed for ID {doc_id}: {e}")
+            logger.error("Get failed for ID %s: %s", doc_id, e)
             return None
 
-    def delete(self, doc_id: str, is_server_id: bool = True) -> bool:
-        """
-        Delete model instance by ID.
+    def delete(self, doc_id: str, is_server_id: bool = True, entity_id_field: str | None = None) -> bool:
+        """Delete documents by entity ID or by vector document UUID.
 
         Args:
-            doc_id: Document ID to delete
-            is_server_id: If True, doc_id is MongoDB server_id (delete all related docs)
-                          If False, doc_id is Weaviate UUID (delete single doc)
+            doc_id: Entity ID (when `is_server_id=True`) or vector document UUID.
+            is_server_id: If True, look up and delete all chunks matching the entity ID;
+                if False, delete the single document with UUID `doc_id`.
+            entity_id_field: Optional metadata field name for entity lookup; defaults
+                to `self.ENTITY_ID_PROPERTY` or `"server_id"`.
 
         Returns:
-            True if deleted successfully, False otherwise
+            True if documents were deleted, False if none were found or deletion failed.
         """
         try:
             if is_server_id:
-                # Delete all documents for this server
+                id_field = entity_id_field or getattr(self, "ENTITY_ID_PROPERTY", "server_id")
                 docs = self.adapter.filter_by_metadata(
-                    filters={"server_id": doc_id}, limit=1000, collection_name=self.collection
+                    filters={id_field: doc_id}, limit=1000, collection_name=self.collection
                 )
 
                 if not docs:
-                    logger.warning(f"No documents found for server_id: {doc_id}")
+                    logger.warning("No documents found for %s: %s", id_field, doc_id)
                     return False
 
-                doc_ids = [doc.id for doc in docs]
-                self._write_adapter.delete(ids=doc_ids, collection_name=self.collection)
-                logger.info(f"Deleted {len(doc_ids)} documents for server {doc_id}")
+                doc_ids = [doc.id for doc in docs if doc.id is not None]
+                if not doc_ids:
+                    logger.warning("No valid doc IDs (all None) for %s=%s", id_field, doc_id)
+                    return False
+                deleted = self._write_adapter.delete(ids=doc_ids, collection_name=self.collection)
+                if deleted is False:
+                    logger.warning("Backend delete returned False for %s=%s", id_field, doc_id)
+                    return False
+                logger.info("Deleted %d documents for %s=%s", len(doc_ids), id_field, doc_id)
                 return True
             else:
-                # Delete single document by Weaviate UUID
-                self._write_adapter.delete(ids=[doc_id], collection_name=self.collection)
-                logger.debug(f"Deleted single document: {doc_id}")
+                deleted = self._write_adapter.delete(ids=[doc_id], collection_name=self.collection)
+                if deleted is False:
+                    logger.warning("Backend delete returned False for doc_id=%s", doc_id)
+                    return False
+                logger.debug("Deleted single document: %s", doc_id)
                 return True
 
         except Exception as e:
-            logger.error(f"Delete failed for ID {doc_id}: {e}", exc_info=True)
+            logger.error("Delete failed for ID %s: %s", doc_id, e, exc_info=True)
             return False
 
-    # ========================================
-    # Bulk Operations
-    # ========================================
-
     def bulk_save(self, instances: list[T]) -> BatchResult:
-        """
-        Bulk save model instances for better performance.
+        """Bulk save multiple model instances and return document-level counts.
 
         Args:
-            instances: List of model instances
+            instances: Domain model instances to serialize and write in one batch.
 
         Returns:
-            BatchResult with success/failure counts
+            `BatchResult` reporting total, successful, and failed document counts.
         """
         if not instances:
             return BatchResult(total=0, successful=0, failed=0)
 
+        docs: list[Any] = []
         try:
-            # Generate documents from all instances
-            docs = []
             for inst in instances:
                 docs.extend(inst.to_documents())
 
             doc_ids = self._write_adapter.add_documents(documents=docs, collection_name=self.collection)
 
+            # Counts are document-level: one instance expands to many docs (chunks, tools).
             successful = len(doc_ids) if doc_ids else 0
-            total = len(instances)
+            total = len(docs)
             failed = total - successful
 
             logger.info(
-                f"Bulk saved {successful}/{total} {self.model_class.__name__} instances "
-                f"(success rate: {successful / total * 100:.1f}%)"
+                "Bulk saved %d/%d documents for %s instances (success rate: %.1f%%)",
+                successful,
+                total,
+                self.model_class.__name__,
+                successful / total * 100 if total else 0.0,
             )
 
             return BatchResult(total=total, successful=successful, failed=failed)
 
         except Exception as e:
-            logger.error(f"Bulk save failed: {e}", exc_info=True)
-            return BatchResult(total=len(instances), successful=0, failed=len(instances))
+            logger.error("Bulk save failed: %s", e, exc_info=True)
+            docs_failed = len(docs) if docs else len(instances)
+            return BatchResult(total=docs_failed, successful=0, failed=docs_failed)
 
-    def delete_by_filter(self, filters: Any) -> int | None:
-        """
-        Delete model instances by filter conditions.
+    def delete_by_filter(self, filters: Any) -> int:
+        """Delete documents matching `filters`.
 
         Args:
-            filters: Database-specific filter object or dict
-                - Dict: {"field": "value"} or {"field": {"$in": ["val1", "val2"]}}
-                - Weaviate: weaviate.classes.query.Filter object
+            filters: Mongo-style filter dict or native backend filter.
 
         Returns:
-            Number of deleted documents, or None if operation failed
+            Number of deleted documents (0 if unsupported by the adapter).
+
+        Raises:
+            RepositoryError: If the backend delete raises an unexpected error.
         """
         try:
-            if hasattr(self.adapter, "delete_by_filter"):
-                deleted = self._write_adapter.delete_by_filter(filters=filters, collection_name=self.collection)
-                logger.info(f"Deleted {deleted} {self.model_class.__name__} instances by filter")
-                return deleted
-            else:
-                logger.warning(f"Adapter {type(self.adapter).__name__} does not support delete_by_filter")
-                return 0
+            deleted = self._write_adapter.delete_by_filter(filters=filters, collection_name=self.collection)
+            logger.info("Deleted %d %s instances by filter", deleted, self.model_class.__name__)
+            return deleted
+        except NotImplementedError as e:
+            logger.warning("Adapter does not support delete_by_filter: %s", e)
+            return 0
         except Exception as e:
-            logger.error(f"Delete by filter failed: {e}", exc_info=True)
+            logger.error("Delete by filter failed: %s", e, exc_info=True)
             raise RepositoryError("Failed to delete by filter") from e
-
-    # ========================================
-    # Search Operations
-    # ========================================
 
     def search(
         self, query: str, search_type: SearchType = SearchType.HYBRID, k: int = 10, filters: Any | None = None
-    ) -> list[T]:
-        """
-        Search for model instances using natural language query.
+    ) -> list[dict[str, Any]]:
+        """Search for matching documents and map each hit via `model_class.from_document`.
 
         Args:
-            query: Search query text
-            search_type: Type of search (NEAR_TEXT, BM25, HYBRID)
-            k: Number of results to return
-            filters: Optional filter conditions
+            query: Search query text.
+            search_type: Retrieval strategy (`HYBRID`, `BM25`, `NEAR_TEXT`, `NEAR_VECTOR`).
+            k: Maximum number of results to return.
+            filters: Optional Mongo-style filter dict or native backend filter.
 
         Returns:
-            List of model instances ranked by relevance
+            Mapped search-result dicts, or `[]` on error.
         """
         try:
             adapter, collection = self._search_target()
@@ -343,25 +321,24 @@ class Repository[T: VectorStorable]:
                     data = self.model_class.from_document(doc)
                     instances.append(data)
                 except Exception as e:
-                    logger.warning(f"Failed to convert document to model: {e}")
+                    logger.warning("Failed to convert document to model: %s", e)
 
-            logger.info(f"Search returned {len(instances)} {self.model_class.__name__} instances")
+            logger.info("Search returned %d %s instances", len(instances), self.model_class.__name__)
             return instances
 
         except Exception as e:
-            logger.error(f"Search failed: {e}", exc_info=True)
+            logger.error("Search failed: %s", e, exc_info=True)
             return []
 
-    def filter(self, filters: Any, limit: int = 10) -> list[T]:
-        """
-        Filter model instances by metadata conditions (no semantic search).
+    def filter(self, filters: Any, limit: int = 10) -> list[dict[str, Any]]:
+        """Filter documents by metadata without semantic search.
 
         Args:
-            filters: Filter conditions (dict or native format)
-            limit: Maximum results to return
+            filters: Mongo-style filter dict or native backend filter.
+            limit: Maximum number of results to return.
 
         Returns:
-            List of matching model instances
+            Mapped result dicts, or `[]` on error.
         """
         try:
             results = self.adapter.filter_by_metadata(filters=filters, limit=limit, collection_name=self.collection)
@@ -372,13 +349,13 @@ class Repository[T: VectorStorable]:
                     data = self.model_class.from_document(doc)
                     instances.append(data)
                 except Exception as e:
-                    logger.warning(f"Failed to convert document: {e}")
+                    logger.warning("Failed to convert document: %s", e)
 
-            logger.debug(f"Filter returned {len(instances)} {self.model_class.__name__} instances")
+            logger.debug("Filter returned %d %s instances", len(instances), self.model_class.__name__)
             return instances
 
         except Exception as e:
-            logger.error(f"Filter failed: {e}")
+            logger.error("Filter failed: %s", e)
             return []
 
     def search_with_rerank(
@@ -390,23 +367,21 @@ class Repository[T: VectorStorable]:
         filters: Any | None = None,
         reranker_type: RerankerProvider = RerankerProvider.BEDROCK_COHERE,
         reranker_kwargs: dict[str, Any] | None = None,
-    ) -> list[T]:
-        """
-        Search with reranking for improved relevance.
-
-        Fetches candidate_k results, reranks them, returns top k.
+    ) -> list[dict[str, Any]]:
+        """Retrieve `candidate_k` hits, rerank them, and return the top `k` mapped results.
 
         Args:
-            query: Search query
-            k: Final number of results
-            candidate_k: Number of candidates for reranking (default: k*3)
-            search_type: Type of search
-            filters: Filter conditions
-            reranker_type: Reranker to use
-            reranker_kwargs: Additional reranker parameters
+            query: Search query text.
+            k: Maximum number of final reranked results to return.
+            candidate_k: Candidate pool size fetched before reranking; defaults to
+                `min(k * 3, 100)`.
+            search_type: Initial retrieval strategy.
+            filters: Optional Mongo-style filter dict or native backend filter.
+            reranker_type: Reranker provider enum.
+            reranker_kwargs: Optional overrides forwarded to the reranker.
 
         Returns:
-            List of reranked model instances
+            Mapped reranked result dicts, or `[]` on error.
         """
         try:
             if candidate_k is None:
@@ -430,18 +405,15 @@ class Repository[T: VectorStorable]:
                     data = self.model_class.from_document(doc)
                     instances.append(data)
                 except Exception as e:
-                    logger.warning(f"Failed to convert document: {e}")
+                    logger.warning("Failed to convert document: %s", e)
 
-            logger.info(f"Rerank search returned {len(instances)} {self.model_class.__name__} instances")
+            logger.info("Rerank search returned %d %s instances", len(instances), self.model_class.__name__)
             return instances
 
         except Exception as e:
-            logger.error(f"Rerank search failed: {e}", exc_info=True)
+            logger.error("Rerank search failed: %s", e, exc_info=True)
             return []
 
-    # ========================================
-    # Auto-generated Async Methods
-    # ========================================
     asave = async_wrapper(save)
     aget = async_wrapper(get)
     adelete = async_wrapper(delete)

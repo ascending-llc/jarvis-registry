@@ -16,14 +16,17 @@ from .sync_result import VectorSyncResult
 class _SyncEntity(VectorStorable, Protocol):
     vectorContentHash: str | None
 
-    def to_documents(self) -> list[Document]: ...
-
 
 T = TypeVar("T", bound=_SyncEntity)
 
 logger = logging.getLogger(__name__)
 
 _MAX_METADATA_DOCS = 10_000
+
+
+def _adapter_supports(adapter: Any, method_name: str) -> bool:
+    """Return True if `adapter` exposes `method_name` and has an admin wired when applicable."""
+    return bool(getattr(adapter, "supports_admin", True)) and hasattr(adapter, method_name)
 
 
 class BaseVectorSyncRepository(Repository[T], ABC):
@@ -57,20 +60,28 @@ class BaseVectorSyncRepository(Repository[T], ABC):
         result = await self._ensure_collection()
         filterable = getattr(self, "FILTERABLE_PROPERTIES", [])
         if filterable:
-            self._write_adapter.ensure_filterable_properties(self.collection, filterable)
+            collection = self.collection
+            write_adapter = self._write_adapter
+            await asyncio.to_thread(write_adapter.ensure_filterable_properties, collection, filterable)
         return result
 
     async def reset_collection(self) -> None:
         """Drop the backing collection and recreate it with all required filterable properties."""
-        if not hasattr(self.adapter, "drop_collection"):
+        if not _adapter_supports(self.adapter, "drop_collection"):
             raise RuntimeError(f"Adapter {type(self.adapter).__name__} does not support drop_collection")
-        self._write_adapter.drop_collection(self.collection)
+        collection = self.collection
+        write_adapter = self._write_adapter
+        await asyncio.to_thread(write_adapter.drop_collection, collection)
+        # Clear cached schema knowledge — the collection no longer exists.
+        self._clear_known_properties(collection)
         await self.ensure_collection()
-        logger.info("Reset collection '%s'", self.collection)
+        logger.info("Reset collection '%s'", collection)
 
     async def delete_by_runtime_identity(self, federation_id: str, runtime_arn: str) -> int:
         """Delete all docs matching a federation identity (used before reinserting updated docs)."""
-        if not self._collection_has_property("federation_id") or not self._collection_has_property("runtimeArn"):
+        if not await self._acollection_has_property("federation_id") or not await self._acollection_has_property(
+            "runtimeArn"
+        ):
             logger.info(
                 "Collection '%s' missing federation_id/runtimeArn property, skipping delete.",
                 self.collection,
@@ -108,7 +119,7 @@ class BaseVectorSyncRepository(Repository[T], ABC):
         if not await self.ensure_collection():
             raise RuntimeError(f"collection '{self.collection}' is not initialized")
         try:
-            if not hasattr(self.adapter, "update_metadata"):
+            if not _adapter_supports(self.adapter, "update_metadata"):
                 logger.warning(
                     "Adapter does not support update_metadata; metadata-only update skipped for %s.",
                     filters,
@@ -143,8 +154,10 @@ class BaseVectorSyncRepository(Repository[T], ABC):
     def _patch_docs(self, docs: list[Document], metadata: dict[str, Any], filters: dict[str, Any]) -> VectorSyncResult:
         result = VectorSyncResult()
         try:
-            doc_ids = [doc.id for doc in docs]
-            if hasattr(self.adapter, "batch_update_properties"):
+            doc_ids = [doc.id for doc in docs if doc.id is not None]
+            if not doc_ids:
+                return result
+            if _adapter_supports(self.adapter, "batch_update_properties"):
                 success = self._write_adapter.batch_update_properties(
                     doc_ids=doc_ids,
                     update_data=metadata,
@@ -193,7 +206,7 @@ class BaseVectorSyncRepository(Repository[T], ABC):
         """Patch matching docs, rebuilding the snapshot only when a successful lookup finds drift."""
         if not await self.ensure_collection():
             raise RuntimeError(f"collection '{self.collection}' is not initialized")
-        if not hasattr(self.adapter, "update_metadata"):
+        if not _adapter_supports(self.adapter, "update_metadata"):
             logger.warning("Adapter does not support update_metadata; metadata-only update skipped for %s.", filters)
             return self._result_dict(VectorSyncResult())
 

@@ -51,7 +51,7 @@ class A2AAgentRepository(BaseVectorSyncRepository[A2AAgent]):
 
             await self.ensure_collection()
 
-            if is_delete and self._collection_has_property("agent_id"):
+            if is_delete and await self._acollection_has_property("agent_id"):
                 # Do not cancel a thread-backed delete and then insert: the late delete could
                 # erase the replacement. Transport timeouts propagate as a failed sync below.
                 result.deleted = await self.adelete_by_filter({"agent_id": agent_id})
@@ -91,7 +91,7 @@ class A2AAgentRepository(BaseVectorSyncRepository[A2AAgent]):
                 result.failed = expected
                 result.error = (
                     f"asave returned {len(doc_ids)} UUIDs but fewer than {expected} docs are queryable "
-                    "in Weaviate (check langchain-weaviate ERROR logs for batch insert failures)"
+                    "in Weaviate (check vector backend insert logs for batch insert failures)"
                 )
                 logger.error(
                     "Vector sync verification failed for agent '%s' (agent_id=%s): expected %d docs",
@@ -108,7 +108,7 @@ class A2AAgentRepository(BaseVectorSyncRepository[A2AAgent]):
     async def delete_by_entity_id(self, entity_id: str, entity_name: str | None = None) -> int:
         """Remove all Weaviate docs for an A2A agent."""
         await self.ensure_collection()
-        if not self._collection_has_property("agent_id"):
+        if not await self._acollection_has_property("agent_id"):
             logger.info(
                 "Collection '%s' has no 'agent_id' property, skipping delete for agent %s.",
                 self.collection,
