@@ -2,13 +2,9 @@ from langchain_core.exceptions import LangChainException
 
 
 class DependencyMissingError(LangChainException):
-    """
-    Required dependency package is missing.
+    """Raised when a required backend dependency package is not installed."""
 
-    Provides clear installation instructions.
-    """
-
-    def __init__(self, package_name: str, message: str = None):
+    def __init__(self, package_name: str, message: str | None = None):
         if message is None:
             message = (
                 f"Required package '{package_name}' is not installed.\n"
@@ -20,13 +16,9 @@ class DependencyMissingError(LangChainException):
 
 
 class UnsupportedBackendError(LangChainException):
-    """
-    Unsupported database backend requested.
+    """Raised when an unsupported vector store or embedding backend is requested."""
 
-    Lists available backends for quick reference.
-    """
-
-    def __init__(self, backend_name: str, supported_backends: list = None):
+    def __init__(self, backend_name: str, supported_backends: list[str] | None = None):
         if supported_backends is None:
             from .enums import VectorStoreType
 
@@ -40,16 +32,3 @@ class UnsupportedBackendError(LangChainException):
         super().__init__(message)
         self.backend_name = backend_name
         self.supported_backends = supported_backends
-
-
-class ConfigurationError(LangChainException):
-    """
-    Configuration error with helpful context.
-    """
-
-    def __init__(self, message: str, hint: str = None):
-        full_message = f"Configuration error: {message}"
-        if hint:
-            full_message += f"\n{hint}"
-        super().__init__(full_message)
-        self.hint = hint

@@ -2,7 +2,7 @@ import logging
 from typing import Any
 
 from langchain_aws import BedrockRerank
-from langchain_classic.retrievers.document_compressors.base import BaseDocumentCompressor
+from langchain_core.documents.compressor import BaseDocumentCompressor
 from pydantic import SecretStr
 
 logger = logging.getLogger(__name__)

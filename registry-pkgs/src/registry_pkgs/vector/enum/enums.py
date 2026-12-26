@@ -28,17 +28,13 @@ class LLMProvider(StrEnum):
 
 
 class SearchType(Enum):
-    """Search type options for different search strategies"""
+    """Supported vector search strategies."""
 
-    NEAR_TEXT = "near_text"  # Semantic search using text
-    BM25 = "bm25"  # Keyword search (BM25F)
-    HYBRID = "hybrid"  # Hybrid search (BM25 + semantic)
-    SIMILARITY_STORE = "SIMILARITY_STORE"  # similarity_search store
-    NEAR_VECTOR = "near_vector"  # Semantic search using vector (external embeddings)
-
-
-#  NEAR_IMAGE = "near_image"  # Image similarity search
-#  FETCH_OBJECTS = "fetch_objects"  # Simple object fetch with filters
+    NEAR_TEXT = "near_text"
+    BM25 = "bm25"
+    HYBRID = "hybrid"
+    SIMILARITY_STORE = "similarity_store"
+    NEAR_VECTOR = "near_vector"
 
 
 class RerankerProvider(StrEnum):

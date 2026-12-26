@@ -1,38 +1,35 @@
-"""
-Batch result utilities for bulk operations.
-"""
+"""Batch operation result model."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
 @dataclass
 class BatchResult:
-    """
-    Result of a batch operation containing success/failure statistics and error details.
+    """Summary counts and error details for a bulk vector operation.
 
     Attributes:
-        total: Total number of items processed
-        successful: Number of successfully processed items
-        failed: Number of failed items
-        errors: List of error details with UUIDs and messages
+        total: Total number of documents processed.
+        successful: Number of documents written successfully.
+        failed: Number of documents that failed.
+        errors: Per-item error details recorded during the batch.
     """
 
     total: int
     successful: int
     failed: int
-    errors: list[dict[str, Any]]
+    errors: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def success_rate(self) -> float:
-        """Calculate success rate as a percentage."""
+        """Return the success percentage in `[0.0, 100.0]`."""
         if self.total == 0:
             return 0.0
         return (self.successful / self.total) * 100.0
 
     @property
     def has_errors(self) -> bool:
-        """Check if there are any errors."""
+        """Return True when any error entries were recorded."""
         return len(self.errors) > 0
 
     def __str__(self) -> str:

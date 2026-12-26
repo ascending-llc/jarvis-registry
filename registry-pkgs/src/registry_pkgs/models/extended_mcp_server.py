@@ -70,6 +70,7 @@ from .federation_metadata import AgentCoreMcpFederationMetadata, extract_runtime
 from .mcp_resource_capture import RESOURCE_CAPTURE_REVISION, RESOURCE_KIND, resource_capture_revision
 from .mcp_server_oauth import RegistryOAuthState
 from .vector_doc_ids import assign_deterministic_doc_ids
+from .vector_score import extract_relevance_score
 
 logger = logging.getLogger(__name__)
 
@@ -709,16 +710,9 @@ class ExtendedMCPServer(GuardedDocumentMixin, MCPServer):
 
     @classmethod
     def from_document(cls, document: LangChainDocument) -> dict:
-        """
-        Extract metadata from any document type.
+        """Extract search-result fields from a vector document."""
+        metadata = document.metadata or {}
 
-        Returns execution-ready fields for LLM consumption.
-        relevance_score is populated by the reranker (Bedrock rerank sets it in metadata);
-        None for filter-only results where no semantic score is available.
-        """
-        metadata = document.metadata
-
-        raw_score = metadata.get("relevance_score")
         result = {
             "server_id": metadata.get("server_id"),
             "server_name": metadata.get("server_name"),
@@ -726,7 +720,7 @@ class ExtendedMCPServer(GuardedDocumentMixin, MCPServer):
             "path": metadata.get("path"),
             "is_enabled": metadata.get("enabled", False),
             "tags": metadata.get("tags") or [],
-            "relevance_score": round(float(raw_score), 3) if raw_score is not None else None,
+            "relevance_score": extract_relevance_score(metadata),
             "description": document.page_content,
             "match_context": (document.page_content or "")[:200],
         }

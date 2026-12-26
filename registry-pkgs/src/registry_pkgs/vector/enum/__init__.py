@@ -1,5 +1,5 @@
 from .enums import EmbeddingProvider, LLMProvider, VectorStoreType
-from .exceptions import ConfigurationError, DependencyMissingError, UnsupportedBackendError
+from .exceptions import DependencyMissingError, UnsupportedBackendError
 
 __all__ = [
     "VectorStoreType",
@@ -7,5 +7,4 @@ __all__ = [
     "LLMProvider",
     "DependencyMissingError",
     "UnsupportedBackendError",
-    "ConfigurationError",
 ]

@@ -77,6 +77,7 @@ from .federation_metadata import (
     extract_runtime_version,
 )
 from .vector_doc_ids import assign_deterministic_doc_ids
+from .vector_score import extract_relevance_score
 
 logger = logging.getLogger(__name__)
 
@@ -518,7 +519,6 @@ class A2AAgent(GuardedDocumentMixin, Document):
     def from_document(cls, document: LangChainDocument) -> dict[str, Any]:
         """Extract metadata from vector document for chat-interface discovery."""
         metadata = document.metadata or {}
-        raw_score = metadata.get("relevance_score")
         result: dict[str, Any] = {
             "agent_id": metadata.get("agent_id"),
             "agent_name": metadata.get("agent_name"),
@@ -528,7 +528,7 @@ class A2AAgent(GuardedDocumentMixin, Document):
             "skill_name": metadata.get("skill_name"),
             "enabled": metadata.get("enabled"),
             "content": document.page_content,
-            "relevance_score": round(float(raw_score), 3) if raw_score is not None else None,
+            "relevance_score": extract_relevance_score(metadata),
             "description": document.page_content,
             "match_context": (document.page_content or "")[:200],
             "tags": metadata.get("tags") or [],
