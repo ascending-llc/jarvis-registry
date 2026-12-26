@@ -13,6 +13,9 @@ class _Model:
     def from_document(doc):  # required by the VectorStorable protocol check
         return doc
 
+    def to_documents(self):  # required by the VectorStorable protocol check
+        return []
+
 
 def _repo(generation):
     db = MagicMock()

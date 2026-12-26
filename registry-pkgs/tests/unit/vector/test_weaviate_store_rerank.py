@@ -23,9 +23,9 @@ def _make_store(*, enabled: bool) -> WeaviateStore:
     # Avoid touching a real Weaviate client / filter normalization.
     store.search = MagicMock(return_value=[MagicMock()])
     store.normalize_filters = MagicMock(side_effect=lambda f: f)
-    # Pre-seed the cached Bedrock client so _get_bedrock_client() returns it
+    # Pre-seed the cached Bedrock client so rerank_service.get_bedrock_client() returns it
     # without constructing a real boto3 client.
-    store._bedrock_client = MagicMock(name="bedrock_client")
+    store.rerank_service._bedrock_client = MagicMock(name="bedrock_client")
     return store
 
 
@@ -33,7 +33,7 @@ def test_search_with_rerank_disabled_skips_reranker():
     """When rerank is disabled, fall straight through to plain search."""
     store = _make_store(enabled=False)
 
-    with patch("registry_pkgs.vector.backends.weaviate_store.create_reranker") as mock_create:
+    with patch("registry_pkgs.vector.core.reranker.create_reranker") as mock_create:
         store.search_with_rerank(query="q", k=5)
 
     mock_create.assert_not_called()
@@ -48,13 +48,13 @@ def test_search_with_rerank_injects_bedrock_config():
     reranker = MagicMock()
     reranker.compress_documents.return_value = ["doc"]
 
-    with patch("registry_pkgs.vector.backends.weaviate_store.create_reranker", return_value=reranker) as mock_create:
+    with patch("registry_pkgs.vector.core.reranker.create_reranker", return_value=reranker) as mock_create:
         result = store.search_with_rerank(query="q", k=3)
 
     assert result == ["doc"]
     mock_create.assert_called_once_with(
         reranker_type="bedrock_cohere",
-        client=store._bedrock_client,
+        client=store.rerank_service._bedrock_client,
         region="us-east-1",
         model_id="cohere.rerank-v3-5:0",
         access_key_id="AKIA",
@@ -74,10 +74,8 @@ def test_search_with_rerank_caps_top_n_to_candidate_count(caplog):
     reranker = MagicMock()
     reranker.compress_documents.return_value = reranked
 
-    with caplog.at_level(logging.WARNING, logger="registry_pkgs.vector.backends.weaviate_store"):
-        with patch(
-            "registry_pkgs.vector.backends.weaviate_store.create_reranker", return_value=reranker
-        ) as mock_create:
+    with caplog.at_level(logging.WARNING, logger="registry_pkgs.vector.core.reranker"):
+        with patch("registry_pkgs.vector.core.reranker.create_reranker", return_value=reranker) as mock_create:
             result = store.search_with_rerank(query="q", k=5)
 
     assert result == reranked
@@ -95,7 +93,7 @@ def test_search_with_rerank_caps_reranker_kwargs_top_n():
     reranker = MagicMock()
     reranker.compress_documents.return_value = candidates
 
-    with patch("registry_pkgs.vector.backends.weaviate_store.create_reranker", return_value=reranker) as mock_create:
+    with patch("registry_pkgs.vector.core.reranker.create_reranker", return_value=reranker) as mock_create:
         result = store.search_with_rerank(query="q", k=5, reranker_kwargs={"top_n": 10})
 
     assert result == candidates
@@ -111,7 +109,7 @@ def test_search_with_rerank_returns_reranked_candidates():
     reranker = MagicMock()
     reranker.compress_documents.return_value = candidates[:3]
 
-    with patch("registry_pkgs.vector.backends.weaviate_store.create_reranker", return_value=reranker):
+    with patch("registry_pkgs.vector.core.reranker.create_reranker", return_value=reranker):
         result = store.search_with_rerank(query="q", k=3)
 
     assert result == candidates[:3]
@@ -129,7 +127,7 @@ def test_search_with_rerank_falls_back_to_candidates_on_failure():
     reranker = MagicMock()
     reranker.compress_documents.side_effect = RuntimeError("bedrock rerank exploded")
 
-    with patch("registry_pkgs.vector.backends.weaviate_store.create_reranker", return_value=reranker):
+    with patch("registry_pkgs.vector.core.reranker.create_reranker", return_value=reranker):
         result = store.search_with_rerank(query="q", k=3)
 
     assert result == candidates[:3]
@@ -141,7 +139,7 @@ def test_search_with_rerank_returns_empty_when_no_candidates():
     store = _make_store(enabled=True)
     store.search = MagicMock(return_value=[])
 
-    with patch("registry_pkgs.vector.backends.weaviate_store.create_reranker") as mock_create:
+    with patch("registry_pkgs.vector.core.reranker.create_reranker") as mock_create:
         result = store.search_with_rerank(query="q", k=3)
 
     assert result == []
@@ -151,14 +149,12 @@ def test_search_with_rerank_returns_empty_when_no_candidates():
 def test_get_bedrock_client_is_cached():
     """The Bedrock client is built once and reused across calls (singleton store)."""
     store = _make_store(enabled=True)
-    store._bedrock_client = None  # reset the pre-seeded sentinel
+    store.rerank_service._bedrock_client = None  # reset the pre-seeded sentinel
 
     fake_client = MagicMock(name="bedrock_client")
-    with patch(
-        "registry_pkgs.vector.backends.weaviate_store.create_aws_client", return_value=fake_client
-    ) as mock_create:
-        first = store._get_bedrock_client()
-        second = store._get_bedrock_client()
+    with patch("registry_pkgs.vector.core.reranker.create_aws_client", return_value=fake_client) as mock_create:
+        first = store.rerank_service.get_bedrock_client()
+        second = store.rerank_service.get_bedrock_client()
 
     assert first is fake_client
     assert second is fake_client
@@ -173,16 +169,26 @@ def test_get_bedrock_client_is_cached():
 def test_get_bedrock_client_omits_creds_when_absent():
     """Without static creds, no credential kwargs are passed (default chain / IRSA)."""
     store = _make_store(enabled=True)
-    store._bedrock_client = None
+    # Reassigning rerank_config must automatically invalidate the cached Bedrock client.
+    assert store.rerank_service._bedrock_client is not None
     store.rerank_config = {"enabled": True, "region": "us-west-2"}
+    assert store.rerank_service._bedrock_client is None
 
     fake_client = MagicMock(name="bedrock_client")
-    with patch(
-        "registry_pkgs.vector.backends.weaviate_store.create_aws_client", return_value=fake_client
-    ) as mock_create:
-        store._get_bedrock_client()
+    with patch("registry_pkgs.vector.core.reranker.create_aws_client", return_value=fake_client) as mock_create:
+        store.rerank_service.get_bedrock_client()
 
     mock_create.assert_called_once_with(
         service_name="bedrock-agent-runtime",
         region_name="us-west-2",
     )
+
+
+def test_rerank_config_defaults_apply_when_region_omitted_or_none():
+    """Empty or None-valued rerank_config falls back to RerankConfig defaults (region/model_id)."""
+    store = _make_store(enabled=True)
+    store.rerank_config = {"enabled": True, "region": None, "model_id": None}
+    kwargs = store.rerank_service.build_bedrock_rerank_kwargs(top_n=5)
+    assert kwargs["region"] == "us-east-1"
+    assert kwargs["model_id"] == "cohere.rerank-v3-5:0"
+    assert kwargs["top_n"] == 5

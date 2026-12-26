@@ -1128,3 +1128,53 @@ def test_old_writer_replacement_cannot_reuse_resource_capture_revision() -> None
     server.config[RESOURCE_CAPTURE_KEY] = create_resource_capture(server.config, server.config["resources"])
     new_doc = _resource_docs(server)[0]
     assert old_doc.metadata["resource_capture_revision"] != new_doc.metadata["resource_capture_revision"]
+
+
+class TestRelevanceScoreExtraction:
+    """Verify relevance score extraction, fallback, clamping, and filter-only None."""
+
+    def test_extract_relevance_score_edges(self) -> None:
+        from registry_pkgs.models.vector_score import extract_relevance_score
+
+        assert extract_relevance_score(None) is None
+        assert extract_relevance_score({}) is None
+        assert extract_relevance_score({"relevance_score": 0.4216, "_score": 0.9}) == 0.422
+        assert extract_relevance_score({"relevance_score": 0.0, "_score": 0.9}) == 0.0
+        assert extract_relevance_score({"_score": 0.6364}) == 0.636
+        assert extract_relevance_score({"_score": -0.25}) == 0.0
+        assert extract_relevance_score({"_score": 1.0004}) == 1.0
+        assert extract_relevance_score({"_score": float("nan")}) is None
+        assert extract_relevance_score({"_score": float("inf")}) is None
+        assert extract_relevance_score({"_score": True}) is None
+        assert extract_relevance_score({"_score": "not-a-number"}) is None
+
+    def test_from_document_falls_back_to_retrieval_score_for_mcp_and_a2a(self) -> None:
+        mcp_doc = LangChainDocument(
+            page_content="calc | add_numbers",
+            metadata={"server_id": "s1", "server_name": "calc", "entity_type": "tool", "_score": 0.7429},
+        )
+        assert ExtendedMCPServer.from_document(mcp_doc)["relevance_score"] == 0.743
+
+        mcp_filter_only = LangChainDocument(
+            page_content="calc | add_numbers",
+            metadata={"server_id": "s1", "server_name": "calc", "entity_type": "tool"},
+        )
+        assert ExtendedMCPServer.from_document(mcp_filter_only)["relevance_score"] is None
+
+        a2a_doc = LangChainDocument(
+            page_content="Calculator Agent",
+            metadata={"agent_id": "a1", "agent_name": "calc", "entity_type": "agent", "_score": 0.8123},
+        )
+        assert A2AAgent.from_document(a2a_doc)["relevance_score"] == 0.812
+
+        a2a_reranked = LangChainDocument(
+            page_content="Calculator Agent",
+            metadata={
+                "agent_id": "a1",
+                "agent_name": "calc",
+                "entity_type": "agent",
+                "relevance_score": 0.25,
+                "_score": 0.95,
+            },
+        )
+        assert A2AAgent.from_document(a2a_reranked)["relevance_score"] == 0.25
