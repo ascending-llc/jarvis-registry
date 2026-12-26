@@ -99,14 +99,15 @@ def _check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def _token() -> str:
+    user_id = str(PydanticObjectId())
     return mint_crud_session_token(
         settings.jwt_token_config,
-        subject="embedding-reindex-e2e",
-        token_type="access_token",
+        subject=user_id,
+        token_type="access_token",  # nosec B106 - OAuth token type label, not a password
         expires_in_seconds=3600,
         extra_claims={
             "scope": "models-read models-write user-read servers-read agents-read",
-            "user_id": str(PydanticObjectId()),
+            "user_id": user_id,
             "username": "embedding-reindex-e2e",
             "groups": ["jarvis-registry-admin"],
         },

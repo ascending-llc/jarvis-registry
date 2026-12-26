@@ -73,6 +73,17 @@ async def _cleanup_federation(federation: Federation) -> None:
         logger.warning("cleanup failed (leaving federation %s): %s", federation.id, exc)
 
 
+async def _open_write_gate(container: RegistryContainer) -> bool:
+    """Start the maintenance watcher and wait for the write gate to open (closed during a reindex)."""
+    watcher = container.embedding_maintenance_watcher
+    await watcher.start()
+    for _ in range(50):  # ~5s
+        if not watcher.is_active():
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
 async def main() -> None:
     load_dotenv()
     triggered_by = _require_env("TRIGGERED_BY_USER_ID")
@@ -95,6 +106,8 @@ async def main() -> None:
         resources.callback(db_client.close)
         container = RegistryContainer(settings=settings, db_client=db_client, redis_client=redis_client)
         resources.push_async_callback(container.shutdown)
+        if not await _open_write_gate(container):
+            raise SystemExit("Aborting: an embedding-model reindex is in progress.")
 
         crud = container.federation_crud_service
         sync = container.federation_sync_service

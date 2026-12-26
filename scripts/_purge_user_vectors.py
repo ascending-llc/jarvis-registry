@@ -43,6 +43,11 @@ class VectorSettings(JarvisEnvSettings):
     weaviate_host: str = Field(default="127.0.0.1", min_length=1)
     weaviate_port: int = Field(default=8080, ge=1, le=65535)
     weaviate_grpc_port: int = Field(default=50051, ge=1, le=65535)
+    weaviate_http_secure: bool = False
+    weaviate_grpc_secure: bool = False
+    weaviate_init_timeout: int = Field(default=100, gt=0)
+    weaviate_query_timeout: int = Field(default=300, gt=0)
+    weaviate_insert_timeout: int = Field(default=200, gt=0)
     weaviate_api_key: SecretStr | None = None
 
 
@@ -56,6 +61,11 @@ class StrictWeaviateStore(WeaviateStore):
                 "host": settings.weaviate_host,
                 "port": settings.weaviate_port,
                 "grpc_port": settings.weaviate_grpc_port,
+                "http_secure": settings.weaviate_http_secure,
+                "grpc_secure": settings.weaviate_grpc_secure,
+                "init_timeout": settings.weaviate_init_timeout,
+                "query_timeout": settings.weaviate_query_timeout,
+                "insert_timeout": settings.weaviate_insert_timeout,
                 "api_key": settings.weaviate_api_key.get_secret_value() if settings.weaviate_api_key else None,
             },
         )

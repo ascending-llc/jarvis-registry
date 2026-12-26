@@ -135,6 +135,33 @@ async def test_connection_settings_are_loaded_without_application_secrets(weavia
     assert weaviate.connect.call_args.kwargs["auth_credentials"] is not None
 
 
+async def test_tls_connection_settings_route_to_connect_to_custom(monkeypatch):
+    client = Mock()
+    collection = client.collections.get.return_value
+    client.collections.exists.return_value = True
+    collection.config.get.return_value = SimpleNamespace(properties=[SimpleNamespace(name="server_id")])
+    collection.data.delete_many.return_value = SimpleNamespace(successful=1, failed=0)
+    collection.query.fetch_objects.return_value = SimpleNamespace(objects=[])
+    connect_custom = Mock(return_value=client)
+    monkeypatch.setattr("weaviate.connect_to_custom", connect_custom)
+    monkeypatch.setenv("WEAVIATE_HOST", "tls-vector.internal")
+    monkeypatch.setenv("WEAVIATE_PORT", "443")
+    monkeypatch.setenv("WEAVIATE_GRPC_PORT", "50443")
+    monkeypatch.setenv("WEAVIATE_HTTP_SECURE", "true")
+    monkeypatch.setenv("WEAVIATE_GRPC_SECURE", "true")
+
+    async with vectors.open_vector_repository(None) as repo:
+        assert await repo.delete_by_server_id("server-id") == 1
+
+    connect_custom.assert_called_once()
+    kwargs = connect_custom.call_args.kwargs
+    assert kwargs["http_host"] == "tls-vector.internal"
+    assert kwargs["http_port"] == 443
+    assert kwargs["http_secure"] is True
+    assert kwargs["grpc_port"] == 50443
+    assert kwargs["grpc_secure"] is True
+
+
 @pytest.mark.parametrize("phase", ["connect", "delete", "verify", "close"])
 async def test_sdk_errors_keep_secret_in_cause_without_logging_it(weaviate, phase, caplog, capsys):
     secret = "credential-in-sdk-error-payload"

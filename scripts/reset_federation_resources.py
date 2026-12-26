@@ -293,6 +293,17 @@ def parse_args(argv: list[str]) -> CliOptions:
     return opts
 
 
+async def _open_write_gate(container: RegistryContainer) -> bool:
+    """Start the maintenance watcher and wait for the write gate to open (closed during a reindex)."""
+    watcher = container.embedding_maintenance_watcher
+    await watcher.start()
+    for _ in range(50):  # ~5s
+        if not watcher.is_active():
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
 async def run(argv: list[str] | None = None) -> int:
     opts = parse_args(argv if argv is not None else sys.argv)
 
@@ -339,6 +350,10 @@ async def run(argv: list[str] | None = None) -> int:
             if answer.strip().lower() != "yes":
                 print("Aborted.")
                 return 1
+
+        if container is not None and not await _open_write_gate(container):
+            print("Aborting: an embedding-model reindex is in progress.")
+            return 1
 
         outcome = await apply_reset(
             plan,

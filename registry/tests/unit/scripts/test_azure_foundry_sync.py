@@ -9,7 +9,10 @@ from scripts import azure_foundry_sync as script
 async def test_cancelled_federation_cleanup_still_closes_infrastructure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("E2E_KEEP_FEDERATION", raising=False)
     federation = Mock(id="test-federation", providerConfig={})
-    container = Mock(shutdown=AsyncMock())
+    container = Mock(
+        shutdown=AsyncMock(),
+        embedding_maintenance_watcher=Mock(start=AsyncMock(), is_active=Mock(return_value=False)),
+    )
     container.federation_crud_service.create_federation = AsyncMock(return_value=federation)
     container.federation_sync_service.start_manual_sync = AsyncMock()
     agents = Mock(to_list=AsyncMock(return_value=[]), delete=AsyncMock(side_effect=asyncio.CancelledError))
