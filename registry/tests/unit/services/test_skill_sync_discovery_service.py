@@ -1,3 +1,4 @@
+from codecs import BOM_UTF8
 from pathlib import Path
 
 import pytest
@@ -205,8 +206,8 @@ def test_missing_name(tmp_path):
     assert result.errors[0].errorCode == SkillSyncSkillErrorCode.SKILL_NAME_MISSING
 
 
-def test_skill_md_with_utf8_bom_is_discovered(tmp_path):
-    content = b"\xef\xbb\xbf" + _md("bom-skill", body="Do it").encode("utf-8")
+def test_skill_md_with_utf8_bom_is_discovered(tmp_path: Path) -> None:
+    content = BOM_UTF8 + _md("bom-skill", body="Do it").encode("utf-8")
 
     result = SkillSyncDiscoveryService().discover_skills(
         _extraction([_skill_folder(tmp_path, "skills/bom-skill", content)])
