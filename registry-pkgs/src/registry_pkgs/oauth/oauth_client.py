@@ -3,7 +3,6 @@
 import logging
 import re
 import secrets
-from collections.abc import Callable
 from typing import Any
 
 import httpx2
@@ -25,34 +24,11 @@ from .schemas import (
 
 logger = logging.getLogger(__name__)
 
-INVALID_CLIENT_ERROR = "invalid_client"
-INVALID_GRANT_ERROR = "invalid_grant"
-BAD_REFRESH_TOKEN_ERROR = "bad_refresh_token"
-
 _RFC6749_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
-def _safe_error_code(error: str, *credentials: object) -> str | None:
-    if not _RFC6749_ERROR_CODE_RE.fullmatch(error) or error in credentials:
-        return None
-
-    # A short credential like "grant" can overlap a fixed code that drives recovery.
-    if error in (INVALID_CLIENT_ERROR, INVALID_GRANT_ERROR, BAD_REFRESH_TOKEN_ERROR):
-        return error
-    if any(isinstance(value, str) and value and value in error for value in credentials):
-        return None
-    return error
-
-
-def _token_response_hook(*request_secrets: str | None) -> Callable[[httpx2.Response], httpx2.Response]:
-    """Bind credentials to this request without exposing them in the callback's repr."""
-    return lambda resp: _raise_for_token_endpoint_error(resp, request_secrets)
-
-
-def _raise_for_token_endpoint_error(
-    resp: httpx2.Response, request_secrets: tuple[str | None, ...] = ()
-) -> httpx2.Response:
-    """Raise on a 4xx or a 2xx carrying an OAuth error without an access token."""
+def _raise_for_token_endpoint_error(resp: httpx2.Response) -> httpx2.Response:
+    """Authlib compliance hook: raise on a 4xx or a 2xx carrying an OAuth error without an access token."""
     if not (resp.is_success or resp.is_client_error):
         return resp
 
@@ -70,9 +46,7 @@ def _raise_for_token_endpoint_error(
     if resp.is_success and (not error or has_access_token):
         return resp
 
-    error_code = _safe_error_code(
-        error, *request_secrets, payload.get("access_token"), payload.get("refresh_token"), payload.get("id_token")
-    )
+    error_code = error if _RFC6749_ERROR_CODE_RE.fullmatch(error) else None
     raise OAuthTokenEndpointError(
         f"Token endpoint returned {resp.status_code} ({error_code or 'no error code'})",
         error_code=error_code,
@@ -235,12 +209,7 @@ class OAuthClient:
 
         # Create client with code_verifier for PKCE
         client = self._get_client(flow_metadata, flow_metadata.code_verifier)
-        client.register_compliance_hook(
-            "access_token_response",
-            _token_response_hook(
-                authorization_code, flow_metadata.code_verifier, flow_metadata.client_info.client_secret
-            ),
-        )
+        client.register_compliance_hook("access_token_response", _raise_for_token_endpoint_error)
         try:
             # Additional parameters from config
             extra_params = {}
@@ -319,9 +288,7 @@ class OAuthClient:
             transport=guarded_httpx2_transport(),
             trust_env=False,
         )
-        client.register_compliance_hook(
-            "refresh_token_response", _token_response_hook(refresh_token, oauth_config.get("client_secret"))
-        )
+        client.register_compliance_hook("refresh_token_response", _raise_for_token_endpoint_error)
         try:
             logger.debug(f"Refreshing tokens at {token_url}")
 
