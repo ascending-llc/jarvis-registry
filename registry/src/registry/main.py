@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from .mcpgw.core.types import McpAppContext
 
 settings.configure_logging("registry")
+# The A2A SDK logs the entire card at INFO, and its classic httpx client logs the full request URL.
+logging.getLogger("a2a.client.card_resolver").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 

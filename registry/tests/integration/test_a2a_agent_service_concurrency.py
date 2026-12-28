@@ -237,5 +237,5 @@ async def test_failure_after_replacing_card_persists_only_sync_error(
     stored = await collection.find_one(query)
     assert stored["updatedAt"] > before["updatedAt"]
     before["updatedAt"] = stored["updatedAt"]
-    before["wellKnown"].update(lastSyncStatus="failed", syncError=str(failure))
+    before["wellKnown"].update(lastSyncStatus="failed", syncError="Well-known sync failed (RuntimeError)")
     assert stored == before

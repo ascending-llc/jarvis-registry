@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-16T03:36:17Z
+Last updated: 2026-12-21T13:15:31Z
 
 Use the guides below for deployment, developer clients, business chatbot integrations, identity, access control, and operations. Capabilities depend on deployment configuration and the connected platform. Private deployment does not itself confer compliance certification.
 
@@ -29,7 +29,7 @@ Use the guides below for deployment, developer clients, business chatbot integra
 - [IDP Integration](https://jarvisregistry.com/features/auth-server/): Jarvis Registry ships with a built-in Auth Server — a standards-compliant OpenID Connect (OIDC) and OAuth 2.0 authorization server. It handles token issuance, validation, and refresh for all users and AI agents connecting to the gateway.
 - [MCPServer Gateway & Registry](https://jarvisregistry.com/features/mcp-gateway-registry/): Jarvis Registry's MCP Gateway is a single authenticated entry point for MCP-compatible clients to discover and invoke registered Model Context Protocol (MCP) servers. The MCP Registry catalogs those servers and their metadata;...
 - [A2AAgent Gateway & Registry](https://jarvisregistry.com/features/a2a-gateway-registry/): The A2A Agent Gateway & Registry is the central catalog for autonomous agents exposed through Jarvis Registry. It lets platform teams register agents, organize them by skills and capabilities, control who can access them, and expose...
-- [Skill Gateway](https://jarvisregistry.com/features/skill-gateway/): The Skill Gateway is a private, organization-managed catalog for authoring, importing, governing, and distributing approved AI skills. Skills remain private by default and are shared through Registry ACLs; the AI Skills CLI delivers...
+- [Skill Gateway](https://jarvisregistry.com/features/skill-gateway/): Create or import private AI skills in Jarvis Registry. Review scan results for each version and grant developers access before they sync with the AI Skills CLI.
 - [AI Skills CLI](https://jarvisregistry.com/features/ai-skills-cli/): The Jarvis Registry CLI delivers accessible private Registry skills into local developer environments. It lets developers consume organization-approved skills without manually copying content or handling Registry credentials in scripts....
 - [AWS AgentCore Federation](https://jarvisregistry.com/features/agentcore-federation/): AgentCore Federation connects an external Amazon Bedrock AgentCore gateway to Jarvis Registry so platform admins can import and govern resources from one control plane.
 - [Azure AI Foundry Federation](https://jarvisregistry.com/features/foundry-ai-federation/): Azure AI Foundry Federation connects an external Azure AI Foundry workspace to Jarvis Registry so platform admins can import and govern agents from one control plane.

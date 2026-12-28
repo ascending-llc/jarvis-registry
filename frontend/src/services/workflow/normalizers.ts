@@ -9,7 +9,7 @@ import type {
   WorkflowScheduleInitialInput,
   WorkflowScheduleJsonValue,
 } from './type';
-import { isWorkflowRunStatus, NODE_RUN_STATUSES } from './type';
+import { isScheduleDisabledReason, isWorkflowRunStatus, NODE_RUN_STATUSES } from './type';
 
 const ON_REJECT_VALUES = new Set<StepRequirementSummary['onReject']>(['skip', 'cancel', 'retry', 'else_branch']);
 
@@ -168,6 +168,7 @@ export const normalizeWorkflowSchedule = (value: unknown): WorkflowSchedule => {
   }
 
   const lastRunStatusRaw = raw.lastRunStatus ?? raw.last_run_status;
+  const disabledReasonRaw = raw.disabledReason ?? raw.disabled_reason;
   const workflowVersionRaw = raw.workflowVersion ?? raw.workflow_version;
   const workflowVersion =
     typeof workflowVersionRaw === 'number' && Number.isInteger(workflowVersionRaw) && workflowVersionRaw >= 1
@@ -184,6 +185,7 @@ export const normalizeWorkflowSchedule = (value: unknown): WorkflowSchedule => {
     timezone,
     initialInput: _normalizeInitialInput(raw.initialInput ?? raw.initial_input),
     enabled: raw.enabled,
+    disabledReason: isScheduleDisabledReason(disabledReasonRaw) ? disabledReasonRaw : null,
     nextRunAt: _firstOptionalStringOrNull(raw.nextRunAt, raw.next_run_at) ?? null,
     lastRunAt: _firstOptionalStringOrNull(raw.lastRunAt, raw.last_run_at) ?? null,
     lastRunId: _firstOptionalStringOrNull(raw.lastRunId, raw.last_run_id) ?? null,

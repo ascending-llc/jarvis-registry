@@ -17,6 +17,7 @@ from .api.v1.server.server_routes import router as servers_router_v1
 from .api.v1.skill.skill_routes import router as skill_router
 from .api.v1.skill_sync.skill_sync_source_routes import router as skill_sync_source_router
 from .api.v1.token_routes import router as token_router
+from .api.v1.user_admin_routes import router as user_admin_router
 from .api.v1.workflow.control_routes import router as workflow_control_router
 from .api.v1.workflow.schedule_routes import router as workflow_schedule_router
 from .api.v1.workflow.workflow_routes import router as workflow_router
@@ -63,5 +64,9 @@ def register_routers(app: FastAPI) -> None:
         model_source_router,
         prefix=f"/api/{settings.api_version}",
         tags=["Model Source Management"],
+    )
+    app.include_router(
+        user_admin_router,
+        prefix=f"/api/{settings.api_version}",
     )
     app.include_router(proxy_router, prefix="/proxy", tags=["MCP Proxy"])

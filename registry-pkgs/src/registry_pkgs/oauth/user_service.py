@@ -29,6 +29,11 @@ class UserService:
             logger.error(f"Error finding user by user_id '{user_id}': {e}")
             return None
 
+    async def user_exists(self, user_id: PydanticObjectId) -> bool:
+        """Whether a user document exists. Database errors propagate, so an outage never reads as a deleted user."""
+        user = await User.get_pymongo_collection().find_one({"_id": user_id}, projection={"_id": 1})
+        return user is not None
+
     async def search_users(self, query: str, limit: int = 30) -> list[User]:
         """
         Search users by name, email, or username. Returns User model objects.

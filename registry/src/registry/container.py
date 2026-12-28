@@ -81,6 +81,7 @@ from .services.skill_sync_oauth_service import SkillSyncOAuthService
 from .services.skill_sync_service import SkillSyncService
 from .services.skill_sync_source_crud_service import SkillSyncSourceCrudService
 from .services.skill_sync_token_service import SkillSyncTokenService
+from .services.user_offboarding_service import UserOffboardingService
 from .services.vector_orphan_sweeper import VectorOrphanSweeper
 from .services.vector_sync_reconciler import VectorSyncReconciler
 from .services.workflow_control_service import WorkflowControlService
@@ -434,6 +435,14 @@ class RegistryContainer:
         return WorkflowControlService(
             directive_queue=self.directive_queue,
             launcher=self.workflow_run_launcher,
+        )
+
+    @cached_property
+    def user_offboarding_service(self) -> UserOffboardingService:
+        return UserOffboardingService(
+            acl_service=self.acl_service,
+            consent_management_service=self.consent_management_service,
+            workflow_control_service=self.workflow_control_service,
         )
 
     @cached_property

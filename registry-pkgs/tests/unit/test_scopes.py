@@ -482,3 +482,17 @@ class TestBundledRegistrationProbeScopes:
                 continue
             action_names = {a["action"] for a in value["actions"]}
             assert "check_agent_health" not in action_names
+
+
+class TestBundledUsersAdminScope:
+    """users-admin is granted only to jarvis-registry-admin and maps DELETE /users/{user_id}."""
+
+    @pytest.mark.parametrize("role", ["admin", "power-user", "user", "read-only"])
+    def test_users_admin_is_admin_only(self, role: str, reset_scopes_cache: None) -> None:
+        granted = map_groups_to_scopes([f"jarvis-registry-{role}"])
+        assert ("users-admin" in granted) == (role == "admin")
+
+    def test_users_admin_actions(self, reset_scopes_cache: None) -> None:
+        config = scopes.load_scopes_config()
+        actions = [(a["action"], a["method"], a["endpoint"]) for a in config["users-admin"]["actions"]]
+        assert actions == [("offboard_user", "DELETE", "/users/{user_id}")]

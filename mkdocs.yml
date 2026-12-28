@@ -2,6 +2,10 @@ site_name: Jarvis Registry
 site_description: Connect any AI copilot to your enterprise tools through a single gateway with built-in security, auto-discovery, and full observability.
 site_author: ASCENDING Inc
 site_url: https://jarvisregistry.com/
+# Load the theme overrides as templates without publishing the Jinja source.
+exclude_docs: |
+  /overrides/
+
 # Repository
 repo_name: ascending-llc/jarvis-registry
 repo_url: https://github.com/ascending-llc/jarvis-registry
@@ -166,6 +170,7 @@ nav:
       - Measure AI Agent ROI: explore-agentic/playbooks/ai-agent-roi.md
   - Changelog:
     - Overview: changelog/index.md
+    - asc0.6.1: changelog/asc0.6.1.md
     - asc0.6.0: changelog/asc0.6.0.md
     - asc0.5.24: changelog/asc0.5.24.md
     - asc0.5.23: changelog/asc0.5.23.md

@@ -34,6 +34,7 @@ from .services.skill_sync_oauth_service import SkillSyncOAuthService
 from .services.skill_sync_service import SkillSyncService
 from .services.skill_sync_source_crud_service import SkillSyncSourceCrudService
 from .services.skill_sync_token_service import SkillSyncTokenService
+from .services.user_offboarding_service import UserOffboardingService
 from .services.workflow_control_service import WorkflowControlService
 from .services.workflow_run_launcher import WorkflowRunLauncher
 from .services.workflow_schedule_service import WorkflowScheduleService
@@ -212,3 +213,9 @@ def get_workflow_run_launcher(container: RegistryContainer = Depends(get_contain
 def get_background_task_tracker(container: RegistryContainer = Depends(get_container)) -> BackgroundTaskTracker:
     """Get the pod-wide tracker that background work spawns through, so one shutdown drains it all."""
     return container.background_task_tracker
+
+
+def get_user_offboarding_service(
+    container: RegistryContainer = Depends(get_container),
+) -> UserOffboardingService:
+    return container.user_offboarding_service

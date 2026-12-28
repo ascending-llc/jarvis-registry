@@ -1105,7 +1105,7 @@ capability flags (returns 400 on mismatch):
 |------|---------|
 | 200  | Decision accepted; `continue_run` triggered in the background |
 | 400  | Resolution/requirement mismatch, or missing required field (editedOutput/userInput/selectedChoices) |
-| 403  | Caller lacks `workflows-control` scope, lacks VIEW permission on the workflow, or is not the run's `triggering_user_id` (workflow EDIT/OWNER holders cannot resolve another user's gates; runs with `triggering_user_id=null` cannot be resolved via the API and can only time out) |
+| 403  | Caller lacks `workflows-control` scope, lacks VIEW permission on the workflow, or is not the run's `triggering_user_id` (workflow EDIT/OWNER holders cannot resolve another user's gates; runs with `triggering_user_id=null` cannot be resolved via the API and can only time out). Also returned when the triggering user no longer exists, e.g. they were offboarded but still hold an unexpired access token |
 | 404  | Workflow, run, or step_id not found (incl. already-resolved requirement) |
 | 409  | Run not in `awaiting_approval` (already resolved by someone else, timed out, completed) |
 | 500  | Internal server error |
@@ -1371,8 +1371,9 @@ with the same `initial_input` and the current live workflow definition →
 
 **Path**: route → `WorkflowControlService.resolve_requirement`:
 
-1. Validates the run is in `AWAITING_APPROVAL` and the `stepId` matches an
-   unresolved entry in `pending_requirements`.
+1. Validates the run is in `AWAITING_APPROVAL`, the triggering user still
+   exists (`403` otherwise), and the `stepId` matches an unresolved entry in
+   `pending_requirements`.
 2. Atomically writes the decision into `pending_requirements[stepId]` using
    MongoDB `array_filters` (three-layer concurrency protection: top-level
    `status` filter, per-element `confirmed is None` filter, and

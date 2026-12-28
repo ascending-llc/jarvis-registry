@@ -37,3 +37,21 @@ async def test_search_users_preserves_filter_and_limit(monkeypatch: pytest.Monke
         {"$or": [{field: {"$regex": "Ada", "$options": "i"}} for field in ("email", "name", "username")]}
     )
     cursor.limit.assert_called_once_with(5)
+
+
+@pytest.mark.parametrize(("document", "expected"), [({"_id": "x"}, True), (None, False)])
+async def test_user_exists_queries_by_id(
+    monkeypatch: pytest.MonkeyPatch, document: dict | None, expected: bool
+) -> None:
+    collection = MagicMock(find_one=AsyncMock(return_value=document))
+    monkeypatch.setattr(User, "get_pymongo_collection", MagicMock(return_value=collection))
+    user_id = ObjectId()
+    assert await UserService().user_exists(user_id) is expected
+    collection.find_one.assert_awaited_once_with({"_id": user_id}, projection={"_id": 1})
+
+
+async def test_user_exists_propagates_database_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    collection = MagicMock(find_one=AsyncMock(side_effect=ConnectionError("db down")))
+    monkeypatch.setattr(User, "get_pymongo_collection", MagicMock(return_value=collection))
+    with pytest.raises(ConnectionError, match="db down"):
+        await UserService().user_exists(ObjectId())

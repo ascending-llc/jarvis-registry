@@ -258,6 +258,21 @@ class WorkflowControlService:
                 ),
             )
 
+        triggering_user_id = getattr(run, "triggering_user_id", None)
+        if triggering_user_id:
+            try:
+                triggering_oid = PydanticObjectId(triggering_user_id)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Triggering user is no longer valid",
+                ) from exc
+            if await User.get(triggering_oid) is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Triggering user no longer exists",
+                )
+
         target = _find_pending_requirement(run, step_id)
         _validate_resolution_compatibility(target, resolution)
 
@@ -969,14 +984,19 @@ async def _refresh_triggering_auth_context(
     """
     if not run.triggering_user_id:
         return None
+    try:
+        triggering_oid = PydanticObjectId(run.triggering_user_id)
+    except Exception:
+        logger.warning("Triggering user ID %r is invalid; resuming without auth context", run.triggering_user_id)
+        return None
+    user = await User.get(triggering_oid)
+    if user is None:
+        logger.warning("Triggering user %s no longer exists; resuming without auth context", run.triggering_user_id)
+        return None
     if current_auth_context is not None and current_auth_context.get("user_id") == run.triggering_user_id:
         refreshed = dict(current_auth_context)
         refreshed["scopes"] = effective_scopes_from_context(current_auth_context)
         return refreshed
-    user = await User.get(PydanticObjectId(run.triggering_user_id))
-    if user is None:
-        logger.warning("Triggering user %s no longer exists; resuming without auth context", run.triggering_user_id)
-        return None
 
     groups: list[str] = []
     member_id = group_member_id_for_user(user)
