@@ -84,6 +84,8 @@ def test_redirect_error_consent_page_escapes_attacker_controlled_values() -> Non
     assert "<script>" not in html
     assert "&lt;script&gt;alert(&quot;description&quot;)&lt;/script&gt;" in html
     assert "http://localhost/callback&quot;&gt;&lt;script&gt;alert(&quot;redirect&quot;)&lt;/script&gt;" in html
+    assert "Sending the error takes you to the address above." in html
+    assert "Continue only if you started this sign-in and trust the destination." in html
     assert '<a href="' not in html
     assert 'method="POST"' in html
     assert 'action="/auth/oauth2/redirect-error-consent/approve?x=&quot;bad&quot;"' in html

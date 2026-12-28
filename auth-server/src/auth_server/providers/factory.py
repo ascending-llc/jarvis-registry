@@ -62,7 +62,6 @@ def _create_entra_provider(entra_config: EntraConfig, settings: JarvisBaseSettin
     auth_url = entra_config.get("auth_url")
     token_url = entra_config.get("token_url")
     jwks_url = entra_config.get("jwks_url")
-    logout_url = entra_config.get("logout_url")
     userinfo_url = entra_config.get("user_info_url")
 
     # Optional configuration from oauth2_providers.yml
@@ -92,8 +91,6 @@ def _create_entra_provider(entra_config: EntraConfig, settings: JarvisBaseSettin
         missing_vars.append("token_url in oauth2_providers.yml")
     if not jwks_url:
         missing_vars.append("jwks_url in oauth2_providers.yml")
-    if not logout_url:
-        missing_vars.append("logout_url in oauth2_providers.yml")
     if not userinfo_url:
         missing_vars.append("user_info_url in oauth2_providers.yml")
 
@@ -114,7 +111,6 @@ def _create_entra_provider(entra_config: EntraConfig, settings: JarvisBaseSettin
         auth_url=auth_url,
         token_url=token_url,
         jwks_url=jwks_url,
-        logout_url=logout_url,
         userinfo_url=userinfo_url,
         graph_url=graph_url,
         m2m_scope=m2m_scope,

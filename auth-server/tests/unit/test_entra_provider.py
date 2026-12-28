@@ -19,7 +19,6 @@ def _provider() -> EntraIdProvider:
         auth_url="https://login.microsoftonline.com/tenant-id/oauth2/v2.0/authorize",
         token_url="https://login.microsoftonline.com/tenant-id/oauth2/v2.0/token",
         jwks_url="https://login.microsoftonline.com/tenant-id/discovery/v2.0/keys",
-        logout_url="https://login.microsoftonline.com/tenant-id/oauth2/v2.0/logout",
         userinfo_url="https://graph.microsoft.com/oidc/userinfo",
     )
 

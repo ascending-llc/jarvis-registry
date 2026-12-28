@@ -34,6 +34,7 @@ _SETTINGS_ENV = {
     "TOOL_DISCOVERY_MODE": "external",
     "CREDS_KEY": os.urandom(32).hex(),
     "SECRET_KEY": os.urandom(32).hex(),
+    "REGISTRY_CLIENT_SECRET": os.urandom(32).hex(),
 }
 
 

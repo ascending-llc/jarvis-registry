@@ -128,7 +128,7 @@ def render_redirect_error_consent_page(
     approve_action: str,
     deny_action: str,
 ) -> str:
-    """Render explicit confirmation before relaying an OAuth error to an unverified client."""
+    """Ask before redirecting the browser to a client with an OAuth error."""
     safe_redirect_uri = html.escape(redirect_uri)
     safe_error = html.escape(error)
     safe_error_description = html.escape(error_description)
@@ -161,8 +161,8 @@ def render_redirect_error_consent_page(
         <button type="submit" class="deny">Cancel</button>
       </form>
     </div>
-    <p class="warning">Only continue if you recognize this address as your own MCP client
-    running locally, or a sign-in helper for your editor.</p>
+    <p class="warning">Sending the error takes you to the address above.
+    Continue only if you started this sign-in and trust the destination.</p>
   </div>
 </body>
 </html>"""
