@@ -120,6 +120,16 @@ class ClientInfoStore:
                     pipe.delete(key)
             return sum(await pipe.execute())
 
+    async def delete_all_for_user(self, user_id: str) -> int:
+        """Remove every cached client-info entry for ``user_id`` across all clients and token IDs."""
+        if not ObjectId.is_valid(user_id):
+            raise ValueError("Invalid user ID")
+        prefix = _client_key(self._key_prefix, user_id, "")
+        async with self._redis.pipeline(transaction=False) as pipe:
+            async for key in self._redis.scan_iter(match=f"{prefix}*", count=_SCAN_COUNT):
+                pipe.delete(key)
+            return sum(await pipe.execute())
+
     @staticmethod
     def _parse(key: str, raw: str | bytes | None) -> InitializeRequestParams | None:
         if raw is None:

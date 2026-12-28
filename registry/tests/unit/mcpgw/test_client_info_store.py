@@ -186,6 +186,36 @@ async def test_delete_for_clients_rejects_invalid_user_before_scan(redis: FakeAs
     scan.assert_not_called()
 
 
+async def test_delete_all_for_user_removes_every_client_key_for_user(redis: FakeAsyncRedis) -> None:
+    store = ClientInfoStore(redis, PREFIX, JWT_CONFIG)
+    user_prefix = f"{PREFIX}:mcpgw:client:{USER_ID}:"
+    owned = [
+        user_prefix + "mcp-client-test",
+        user_prefix + "user-generated:jti-1",
+        user_prefix + "jarvis-headless-agent:jti-2",
+        user_prefix + "jarvis-registry-client:jti-3",
+    ]
+    preserved = [
+        f"{PREFIX}:mcpgw:client:000000000000000000000012:mcp-client-test",
+        f"{PREFIX}:oauth:client:mcp-client-test",
+    ]
+    await redis.mset(dict.fromkeys(owned + preserved, "cached"))
+
+    with patch.object(redis, "scan_iter", wraps=redis.scan_iter) as scan:
+        assert await store.delete_all_for_user(USER_ID) == len(owned)
+        scan.assert_called_once_with(match=f"{user_prefix}*", count=1000)
+
+    assert {key async for key in redis.scan_iter()} == set(preserved)
+    assert await store.delete_all_for_user(USER_ID) == 0
+
+
+async def test_delete_all_for_user_rejects_invalid_user_before_scan(redis: FakeAsyncRedis) -> None:
+    store = ClientInfoStore(redis, PREFIX, JWT_CONFIG)
+    with patch.object(redis, "scan_iter") as scan, pytest.raises(ValueError, match="Invalid user ID"):
+        await store.delete_all_for_user("not-an-object-id")
+    scan.assert_not_called()
+
+
 def _scope(method: str = "POST", user: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"type": "http", "method": method, "state": {"user": user} if user is not None else {}}
 

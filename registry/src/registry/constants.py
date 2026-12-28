@@ -1,5 +1,12 @@
 from enum import StrEnum
 
+from registry_pkgs.core.exceptions import (
+    A2AAgentCardNotFoundException,
+    A2AAgentCardParseException,
+    A2AAgentCardTransportException,
+    A2AAgentCardUpstreamException,
+)
+
 
 class McpEntryPoint(StrEnum):
     TOOL = "tool"
@@ -73,6 +80,14 @@ class DownstreamOAuthConstants:
 
 # auth_source recorded on a user context built from a managed-agent (proxy / Bearer) token.
 MANAGED_AGENT_AUTH_SOURCE = "jwt_auth"
+
+# Agent card failures carry safe descriptions for both API errors and well-known sync status.
+AGENT_CARD_ERRORS = (
+    A2AAgentCardNotFoundException,
+    A2AAgentCardTransportException,
+    A2AAgentCardUpstreamException,
+    A2AAgentCardParseException,
+)
 
 
 class UrlElicitationInputKey(StrEnum):

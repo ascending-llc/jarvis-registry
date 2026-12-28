@@ -40,7 +40,7 @@ async def test_resolve_workflow_version_returns_live_when_current(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_resolve_workflow_version_returns_archived_snapshot_with_defaulted_id_and_version(
+async def test_resolve_workflow_version_returns_archived_snapshot_with_workflow_id_and_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wf = _live_workflow(version=3)
@@ -65,6 +65,31 @@ async def test_resolve_workflow_version_returns_archived_snapshot_with_defaulted
     assert prepared.definition.id == wf.id
     assert prepared.definition.version == 1
     assert prepared.definition.name == "archived-v1"
+
+
+@pytest.mark.asyncio
+async def test_resolve_workflow_version_overrides_mismatched_snapshot_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    wf = _live_workflow(version=3)
+    archived_snapshot = {
+        "id": str(PydanticObjectId()),
+        "name": "archived-v1",
+        "description": "old",
+        "nodes": [],
+        "enabled": True,
+        "version": 7,
+        "created_at": datetime.now(UTC).isoformat(),
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    monkeypatch.setattr(
+        versions.WorkflowVersion,
+        "find_one",
+        AsyncMock(return_value=SimpleNamespace(definition=archived_snapshot)),
+    )
+
+    prepared = await versions.resolve_workflow_version(wf, 1)
+
+    assert prepared.definition.id == wf.id
+    assert prepared.definition.version == 1
 
 
 @pytest.mark.asyncio

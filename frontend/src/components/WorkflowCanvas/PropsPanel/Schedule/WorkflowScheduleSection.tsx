@@ -7,6 +7,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import {
   buildScheduleCronExpression,
   convertInitialInputMode,
+  getScheduleDisabledReasonMessage,
   type ScheduleInitialInputMode,
   type ScheduleMode,
   type WorkflowScheduleController,
@@ -256,6 +257,18 @@ const WorkflowScheduleSection: React.FC<WorkflowScheduleSectionProps> = ({ contr
                 <p className='text-xs leading-relaxed text-[var(--jarvis-muted)]'>
                   Runs only when triggered manually. Turn on to run this workflow on a schedule.
                 </p>
+              )}
+
+              {schedule && !schedule.enabled && schedule.disabledReason && controller.parentEnabled && (
+                <div
+                  role='alert'
+                  className='rounded-md border border-[var(--jarvis-warning)]/40 bg-[var(--jarvis-warning-soft)] px-3 py-2 text-xs leading-relaxed text-[var(--jarvis-warning-text)]'
+                >
+                  {getScheduleDisabledReasonMessage(
+                    schedule.disabledReason,
+                    isCurrentUserRunAs ? 'you' : controller.runAsUsername,
+                  )}
+                </div>
               )}
 
               {!controller.parentEnabled && (

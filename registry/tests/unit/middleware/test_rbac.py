@@ -1257,3 +1257,44 @@ class TestRegistrationProbeScopes:
 
         response = TestClient(app).request(method, path)
         assert response.status_code == expected_status
+
+
+@pytest.mark.unit
+class TestUsersAdminScope:
+    """DELETE /api/v1/users/{id} is enforced as admin-only by the real scopes.yml."""
+
+    @pytest.mark.parametrize(
+        ("group", "expected_status"),
+        [
+            ("jarvis-registry-admin", 200),
+            ("jarvis-registry-power-user", 403),
+            ("jarvis-registry-user", 403),
+            ("jarvis-registry-read-only", 403),
+        ],
+    )
+    def test_offboard_user_route_access_by_group(self, group: str, expected_status: int) -> None:
+        from registry_pkgs.core.scopes import map_groups_to_scopes
+
+        app = FastAPI()
+
+        @app.delete("/api/v1/users/{user_id}")
+        def offboard(user_id: str) -> dict[str, str]:
+            return {"userId": user_id}
+
+        granted_scopes = map_groups_to_scopes([group])
+
+        class _AuthMiddleware:
+            def __init__(self, inner_app: Any) -> None:
+                self.app = inner_app
+
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                scope.setdefault("state", {})
+                scope["state"]["user"] = {"scopes": granted_scopes}
+                scope["state"]["is_authenticated"] = True
+                await self.app(scope, receive, send)
+
+        app.add_middleware(ScopePermissionMiddleware)
+        app.add_middleware(_AuthMiddleware)
+
+        response = TestClient(app).delete("/api/v1/users/507f1f77bcf86cd799439011")
+        assert response.status_code == expected_status
