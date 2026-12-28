@@ -22,6 +22,13 @@ const service = axios.create({
   xsrfHeaderName: 'X-Jarvis-CSRF',
 });
 
+if (import.meta.env.DEV && import.meta.env.MODE === 'development' && import.meta.env.VITE_MOCK_APP_ACCESS === 'true') {
+  service.defaults.adapter = async config => {
+    const { appAccessAdapter } = await import('@/mocks/appAccess');
+    return appAccessAdapter(config);
+  };
+}
+
 type RequestConfig = AxiosRequestConfig & {
   cancelTokenKey?: string;
   skipTokenBarrier?: boolean;

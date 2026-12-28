@@ -2,13 +2,15 @@ import { Menu, Transition } from '@headlessui/react';
 import {
   ArrowRightStartOnRectangleIcon,
   ChevronUpDownIcon,
+  ComputerDesktopIcon,
   KeyIcon,
   QuestionMarkCircleIcon,
 } from '@heroicons/react/24/outline';
 import type React from 'react';
-import { Fragment } from 'react';
+import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
 
+import RevokeAllDialog from '@/components/AppAccess/RevokeAllDialog';
 import { useAuth } from '@/contexts/AuthContext';
 
 interface UserProfileMenuProps {
@@ -17,6 +19,7 @@ interface UserProfileMenuProps {
 
 const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ sidebarOpen }) => {
   const { user, logout } = useAuth();
+  const [revokeOpen, setRevokeOpen] = useState(false);
 
   const getFirstName = () => {
     if (!user?.username) return 'User';
@@ -90,8 +93,8 @@ const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ sidebarOpen }) => {
               leaveTo='transform opacity-0 scale-95'
             >
               <Menu.Items
-                className={`absolute bottom-full mb-2 z-50 origin-bottom rounded-md bg-[var(--jarvis-card)] py-1 shadow-lg ring-1 ring-[color:var(--jarvis-border)] focus:outline-none ${
-                  sidebarOpen ? 'w-full left-0' : 'w-48 left-12'
+                className={`z-50 origin-bottom rounded-md bg-[var(--jarvis-card)] py-1 shadow-lg ring-1 ring-[color:var(--jarvis-border)] focus:outline-none ${
+                  sidebarOpen ? 'absolute bottom-full left-0 mb-2 w-full' : 'fixed bottom-3 left-16 w-56'
                 }`}
               >
                 <Menu.Item>
@@ -107,6 +110,23 @@ const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ sidebarOpen }) => {
                       <KeyIcon className='mr-3 h-4 w-4 text-[var(--jarvis-muted)] flex-shrink-0' />
                       Generate Token
                     </Link>
+                  )}
+                </Menu.Item>
+
+                <Menu.Item>
+                  {({ active }) => (
+                    <button
+                      type='button'
+                      onClick={() => setRevokeOpen(true)}
+                      className={`${
+                        active
+                          ? 'bg-[var(--jarvis-primary-soft)] text-[var(--jarvis-primary-text)]'
+                          : 'text-[var(--jarvis-text)]'
+                      } flex w-full items-center px-4 py-2 text-left text-sm`}
+                    >
+                      <ComputerDesktopIcon className='mr-3 h-4 w-4 flex-shrink-0 text-[var(--jarvis-warning-text)]' />
+                      Revoke all app access
+                    </button>
                   )}
                 </Menu.Item>
 
@@ -152,6 +172,7 @@ const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ sidebarOpen }) => {
           </>
         )}
       </Menu>
+      {revokeOpen && <RevokeAllDialog onClose={() => setRevokeOpen(false)} />}
     </div>
   );
 };
