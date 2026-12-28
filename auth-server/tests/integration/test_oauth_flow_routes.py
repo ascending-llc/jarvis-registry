@@ -13,6 +13,7 @@ import hashlib
 import html
 import json
 import logging
+import secrets
 import time
 from collections.abc import Iterator
 from http.cookies import SimpleCookie
@@ -22,8 +23,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 import pytest
+from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi.testclient import TestClient
 from itsdangerous import URLSafeTimedSerializer
+from redis.exceptions import RedisError
 
 from auth_server.core.config import settings
 from auth_server.core.cookies import CONSENT_NONCE_COOKIE_NAME, TEMP_SESSION_COOKIE_NAME
@@ -45,7 +48,7 @@ from registry_pkgs.core.client_categories import (
 )
 from registry_pkgs.core.consent_store import PENDING_CONSENT_TTL_SECONDS
 from registry_pkgs.core.jwt_tokens import MintedManagedAgentToken
-from registry_pkgs.core.jwt_utils import decode_jwt_unverified
+from registry_pkgs.core.jwt_utils import decode_jwt, decode_jwt_unverified
 from tests.conftest import (
     make_stub_authorization_resolver,
     make_stub_group_service,
@@ -555,6 +558,20 @@ def test_removed_providers_are_rejected_by_path_validation(test_client: TestClie
 
 @pytest.mark.integration
 @pytest.mark.oauth_flow
+@pytest.mark.parametrize("provider", ["google", "entra"])
+def test_provider_logout_route_is_removed(test_client: TestClient, provider: str) -> None:
+    response = test_client.get(
+        f"{API_PREFIX}/oauth2/logout/{provider}",
+        params={"redirect_uri": "https://attacker.example/x"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 404
+    assert "location" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.oauth_flow
 def test_registry_login_round_trips_a_full_length_callback(test_client: TestClient) -> None:
     _configure_oauth2(test_client)
     _configure_identity_service(test_client)
@@ -599,6 +616,62 @@ def test_registry_login_round_trips_a_full_length_callback(test_client: TestClie
     assert destination._replace(query="").geturl() == redirect_uri
     assert parse_qs(destination.query)["state"] == [client_state]
     exchange.assert_awaited_once()
+
+
+@pytest.mark.integration
+@pytest.mark.oauth_flow
+def test_registry_login_exchanges_issued_code_with_pkce(test_client: TestClient) -> None:
+    _configure_oauth2(test_client)
+    _configure_identity_service(test_client, user_id="dashboard-user")
+    test_consent_store.default_client_consent = False
+    provider = _mock_entra_provider({"groups": ["jarvis-registry-admin"]})
+    test_client.app.dependency_overrides[get_auth_provider] = lambda: provider
+
+    verifier = secrets.token_urlsafe(32)
+    client_params = {"client_id": settings.registry_app_name, "redirect_uri": settings.registry_redirect_uri}
+    login = test_client.get(
+        f"{API_PREFIX}/oauth2/login/entra",
+        params={
+            **client_params,
+            "response_type": "code",
+            "code_challenge": create_s256_code_challenge(verifier),
+            "code_challenge_method": "S256",
+            "resource": settings.registry_url,
+            "state": "dashboard-state",
+        },
+        follow_redirects=False,
+    )
+    assert login.status_code == 302
+    provider_state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+
+    with patch("auth_server.routes.oauth_flow.exchange_code_for_token", return_value={"access_token": "idp-token"}):
+        callback = test_client.get(
+            f"{API_PREFIX}/oauth2/callback/entra",
+            params={"code": "provider-code", "state": provider_state},
+            follow_redirects=False,
+        )
+    assert callback.status_code == 302
+    destination = urlsplit(callback.headers["location"])
+    assert destination._replace(query="").geturl() == settings.registry_redirect_uri
+    params = parse_qs(destination.query)
+    assert params["state"] == ["dashboard-state"]
+    code = params["code"][0]
+
+    token = test_client.post(
+        f"{API_PREFIX}/oauth2/token",
+        data={
+            **client_params,
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": verifier,
+            "client_secret": settings.registry_client_secret,
+        },
+    )
+    assert token.status_code == 200
+    claims = decode_jwt(token.json()["access_token"], settings.jwt_public_key, settings.jwt_issuer)
+    assert claims["sub"] == claims["user_id"] == "dashboard-user"
+    assert claims["client_id"] == settings.registry_app_name
+    assert code not in authorization_codes_storage
 
 
 @pytest.mark.integration
@@ -940,19 +1013,23 @@ class TestLoginRedirectErrorConsent:
         }
         assert test_pending_consent_store.pending == {}
 
+    @pytest.mark.parametrize("client_id", ["mcp-client-test", settings.registry_app_name], ids=["dcr", "registry"])
     async def test_known_client_unregistered_safe_redirect_uses_same_consent_detour(
         self,
         test_client: TestClient,
-        clear_device_storage,
+        clear_device_storage: None,
+        client_id: str,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         _configure_oauth2(test_client)
+        redirect_uri = "http://localhost:43123/different-path?code=private-code"
 
         response = test_client.get(
             f"{API_PREFIX}/oauth2/login/entra",
             params={
-                "client_id": "mcp-client-test",
+                "client_id": client_id,
                 "response_type": "code",
-                "redirect_uri": "http://localhost:43123/different-path",
+                "redirect_uri": redirect_uri,
                 "code_challenge": "challenge",
                 "code_challenge_method": "S256",
             },
@@ -960,25 +1037,32 @@ class TestLoginRedirectErrorConsent:
         )
 
         assert response.status_code == 302
-        nonce = response.headers["location"].split("nonce=", maxsplit=1)[1]
+        location = urlsplit(response.headers["location"])
+        assert location.path == f"{API_PREFIX}/oauth2/redirect-error-consent"
+        assert "private-code" not in caplog.text
+        assert not authorization_codes_storage
+        nonce = parse_qs(location.query)["nonce"][0]
         pending = await test_pending_consent_store.peek(nonce)
         assert pending is not None
+        assert pending["redirect_uri"] == redirect_uri
         assert pending["error"] == "invalid_request"
         assert pending["error_description"] == "redirect_uri is not registered for this client"
 
+    @pytest.mark.parametrize("client_id", ["mcp-client-test", settings.registry_app_name], ids=["dcr", "registry"])
     def test_known_client_unregistered_unsafe_redirect_keeps_json_error(
         self,
         test_client: TestClient,
-        clear_device_storage,
+        clear_device_storage: None,
+        client_id: str,
     ) -> None:
         _configure_oauth2(test_client)
 
         response = test_client.get(
             f"{API_PREFIX}/oauth2/login/entra",
             params={
-                "client_id": "mcp-client-test",
+                "client_id": client_id,
                 "response_type": "code",
-                "redirect_uri": "https://evil.example.com/callback",
+                "redirect_uri": "https://attacker.example/cb",
                 "code_challenge": "challenge",
                 "code_challenge_method": "S256",
             },
@@ -990,6 +1074,9 @@ class TestLoginRedirectErrorConsent:
             "error": "invalid_request",
             "error_description": "redirect_uri is not registered for this client",
         }
+        assert "location" not in response.headers
+        assert TEMP_SESSION_COOKIE_NAME not in _cookies_from_response(response)
+        assert not authorization_codes_storage
         assert test_pending_consent_store.pending == {}
 
 
@@ -1487,7 +1574,6 @@ class TestDeviceFlowCallbackAndConsent:
             | {
                 "tenant_id": "tenant",
                 "jwks_url": "https://example.com/jwks",
-                "logout_url": "https://example.com/logout",
             },
             settings,
         )
@@ -1960,13 +2046,40 @@ class TestCallbackIdentityResolution:
         response, service, device_code = self._callback(test_client, flow, groups=[], requested_scope=requested_scope)
         service.resolve_or_provision.assert_not_awaited()
         assert not authorization_codes_storage
-        assert not test_pending_consent_store.pending
         if flow == "device":
             assert response.status_code == 400
             assert device_codes_storage[device_code]["status"] == "scope_denied"
+            assert not test_pending_consent_store.pending
         else:
             assert response.status_code == 302
-            assert "error=" in response.headers["location"]
+            location = urlsplit(response.headers["location"])
+            if requested_scope:
+                assert location.path == f"{API_PREFIX}/oauth2/redirect-error-consent"
+                nonce = parse_qs(location.query)["nonce"][0]
+                assert len(test_pending_consent_store.pending) == 1
+                pending = test_pending_consent_store.pending[nonce]
+                assert pending["flow_type"] == "redirect_error"
+                assert pending["error"] == "invalid_scope"
+            else:
+                assert "error" in parse_qs(location.query)
+                assert not test_pending_consent_store.pending
+
+    def test_scope_failure_stays_on_registry_when_consent_store_fails(self, test_client: TestClient) -> None:
+        with patch.object(test_pending_consent_store, "save", side_effect=RedisError("unavailable")) as save:
+            response, service, _ = self._callback(test_client, "browser", groups=[], requested_scope="servers-read")
+
+        save.assert_awaited_once()
+        assert save.await_args.args[1]["flow_type"] == "redirect_error"
+        assert response.status_code == 302
+        location = urlsplit(response.headers["location"])
+        assert location._replace(query="").geturl() == settings.registry_error_redirect
+        assert set(parse_qs(location.query)) == {"error"}
+        cookies = _cookies_from_response(response)
+        assert cookies[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
+        assert CONSENT_NONCE_COOKIE_NAME not in cookies
+        service.resolve_or_provision.assert_not_awaited()
+        assert not authorization_codes_storage
+        assert not test_pending_consent_store.pending
 
     @pytest.mark.parametrize("flow", ["browser", "device"])
     def test_new_user_requires_third_party_consent(self, test_client: TestClient, flow: str) -> None:

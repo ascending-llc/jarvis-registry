@@ -47,7 +47,6 @@ providers:
     token_url: "https://login.microsoftonline.com/${ENTRA_TENANT_ID}/oauth2/v2.0/token"
     jwks_url: "https://login.microsoftonline.com/${ENTRA_TENANT_ID}/discovery/v2.0/keys"
     user_info_url: "https://graph.microsoft.com/v1.0/me"
-    logout_url: "https://login.microsoftonline.com/${ENTRA_TENANT_ID}/oauth2/v2.0/logout"
     scopes: ["openid", "profile", "email", "User.Read"]
     response_type: "code"
     grant_type: "authorization_code"

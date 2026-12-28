@@ -80,6 +80,7 @@ def setup_registry_test_env() -> rsa.RSAPrivateKey:
     - ``JWT_PRIVATE_KEY`` / ``JWT_PUBLIC_KEY`` (RSA key pair)
     - ``CREDS_KEY`` (hex-encoded encryption key)
     - ``SECRET_KEY`` (HMAC / signing key)
+    - ``REGISTRY_CLIENT_SECRET`` (Registry OAuth client secret)
     - ``TOOL_DISCOVERY_MODE`` (required validator value)
     - Four ``JARVIS_REGISTRY_*_GROUP_OBJECT_ID`` bindings
 
@@ -93,4 +94,5 @@ def setup_registry_test_env() -> rsa.RSAPrivateKey:
     os.environ["TOOL_DISCOVERY_MODE"] = "external"
     os.environ["CREDS_KEY"] = os.urandom(32).hex()
     os.environ["SECRET_KEY"] = os.urandom(32).hex()
+    os.environ["REGISTRY_CLIENT_SECRET"] = os.urandom(32).hex()
     return setup_test_rsa_keys()

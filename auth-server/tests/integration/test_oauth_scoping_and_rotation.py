@@ -6,16 +6,20 @@ Tests:
 - Refresh token rotation (OAuth 2.1 best practice)
 """
 
+import json
 import logging
 import secrets
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi.testclient import TestClient
+from itsdangerous import URLSafeTimedSerializer
 
+from auth_server.core.config import settings
 from auth_server.core.cookies import TEMP_SESSION_COOKIE_NAME
 from auth_server.deps import (
     get_auth_provider,
@@ -38,7 +42,12 @@ from registry_pkgs.directory import (
     CurrentAuthorization,
     UserNoLongerAuthorizedError,
 )
-from tests.conftest import make_stub_authorization_resolver, make_stub_group_service, test_consent_store
+from tests.conftest import (
+    make_stub_authorization_resolver,
+    make_stub_group_service,
+    test_consent_store,
+    test_pending_consent_store,
+)
 from tests.support.auth_provider import _mock_entra_provider
 from tests.support.oauth_state_store import (
     authorization_codes_storage,
@@ -113,6 +122,47 @@ class TestAccessTokenScoping:
         }
 
         return authorization_code, user_info
+
+    @pytest.mark.parametrize(
+        ("client_secret", "as_json"),
+        [
+            (None, False),
+            ("", False),
+            ("wrong-secret", False),
+            ("sëcret", False),
+            pytest.param("\ud800", True, id="json-unpaired-surrogate"),
+        ],
+    )
+    def test_registry_code_exchange_rejects_invalid_secret(
+        self,
+        test_client_with_identity_service: TestClient,
+        clear_device_storage: None,
+        client_secret: str | None,
+        as_json: bool,
+    ) -> None:
+        auth_code, _ = self._create_mock_callback_state(settings.registry_app_name, settings.registry_redirect_uri)
+        data = {
+            "grant_type": "authorization_code",
+            "code": auth_code,
+            "redirect_uri": settings.registry_redirect_uri,
+            "client_id": settings.registry_app_name,
+            "code_verifier": TEST_CODE_VERIFIER,
+        }
+        if client_secret is not None:
+            data["client_secret"] = client_secret
+
+        url = f"{API_PREFIX}/oauth2/token"
+        if as_json:
+            # Escape the surrogate so the JSON decoder, not the HTTP client, handles it.
+            response = test_client_with_identity_service.post(
+                url, content=json.dumps(data, ensure_ascii=True), headers={"Content-Type": "application/json"}
+            )
+        else:
+            response = test_client_with_identity_service.post(url, data=data)
+
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid_client"
+        assert auth_code in authorization_codes_storage
 
     def test_desktop_public_code_exchange_caps_scope(
         self,
@@ -360,7 +410,6 @@ class TestAccessTokenScoping:
         mock_identity_service,
     ):
         """Test scope negotiation by calling actual /oauth2/callback route with proper mocks."""
-        from itsdangerous import URLSafeTimedSerializer
 
         # Setup: user has these default scopes
         default_scopes = ["servers-read", "agents-read", "servers-write"]
@@ -447,10 +496,7 @@ class TestAccessTokenScoping:
             assert "state=client_state_123" in redirect_url
 
             # Extract authorization code from redirect
-            from urllib.parse import parse_qs, urlparse
-
-            parsed = urlparse(redirect_url)
-            query_params = parse_qs(parsed.query)
+            query_params = parse_qs(urlsplit(redirect_url).query)
             auth_code = query_params["code"][0]
             assert query_params["state"][0] == "client_state_123"
 
@@ -468,122 +514,89 @@ class TestAccessTokenScoping:
 
     @patch("auth_server.routes.oauth_flow.map_groups_to_scopes")
     @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
+    @pytest.mark.parametrize(
+        ("client_id", "redirect_uri"),
+        [
+            ("mcp-client-test", "https://example.com/callback"),
+            (CLAUDE_DESKTOP_CLIENT_ID, DESKTOP_REDIRECT_URI),
+            (settings.registry_app_name, settings.registry_redirect_uri),
+        ],
+        ids=["dcr", "static", "registry"],
+    )
     def test_scope_negotiation_empty_intersection_returns_error(
         self,
-        mock_exchange,
-        mock_map_groups,
-        clear_device_storage,
-        mock_identity_service,
-    ):
-        """Test that empty scope intersection redirects with invalid_scope error."""
-        from itsdangerous import URLSafeTimedSerializer
-
-        # User only has these scopes
-        default_scopes = ["servers-read", "agents-read"]
-        mock_map_groups.return_value = default_scopes
-
-        # Client requests completely different scopes
-        requested_scopes_str = "admin-access system-ops"
-
-        # Mock OAuth provider token exchange
-        mock_exchange.return_value = {
-            "access_token": "provider_access_token",
-            "id_token": "provider_id_token",
+        mock_exchange: AsyncMock,
+        mock_map_groups: MagicMock,
+        test_client_with_identity_service: TestClient,
+        clear_device_storage: None,
+        mock_identity_service: MagicMock,
+        client_id: str,
+        redirect_uri: str,
+    ) -> None:
+        """Only Registry can receive invalid_scope without a redirect confirmation."""
+        mock_map_groups.return_value = ["servers-read", "agents-read"]
+        mock_exchange.return_value = {"access_token": "provider_access_token"}
+        client = test_client_with_identity_service
+        client.base_url = "https://testserver"
+        signer = URLSafeTimedSerializer(settings.secret_key)
+        app.dependency_overrides[get_signer] = lambda: signer
+        app.dependency_overrides[get_oauth2_config] = lambda: {"providers": {"entra": {"enabled": True}}}
+        app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider({"groups": ["basic-user"]})
+        session_data = {
+            "state": "test_state",
+            "client_state": "client_state_456",
+            "provider": "entra",
+            "client_id": client_id,
+            "client_redirect_uri": redirect_uri,
+            "code_challenge": TEST_CODE_CHALLENGE,
+            "code_challenge_method": "S256",
+            "requested_scope": "admin-access system-ops",
         }
+        client.cookies.set(TEMP_SESSION_COOKIE_NAME, signer.dumps(session_data))
 
-        # Identity returned by the provider's get_user_info
-        user_info = {
-            "username": "basicuser",
-            "email": "basic@example.com",
-            "name": "Basic User",
-            "id": "user456",
-            "groups": ["basic-user"],
-        }
+        response = client.get(
+            f"{API_PREFIX}/oauth2/callback/entra",
+            params={"code": "auth_code_456", "state": "test_state"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        mock_identity_service.resolve_or_provision.assert_not_awaited()
+        assert not authorization_codes_storage
 
-        oauth2_config = {
-            "providers": {
-                "entra": {
-                    "enabled": True,
-                    "client_id": "test-client",
-                    "client_secret": "test-secret",
-                    "token_url": "http://entra/token",
-                    "user_info_url": "http://entra/userinfo",
-                    "username_claim": "preferred_username",
-                    "email_claim": "email",
-                    "name_claim": "name",
-                    "groups_claim": "groups",
+        description = "Requested scopes are not available for this user"
+        if client_id != settings.registry_app_name:
+            location = urlsplit(response.headers["location"])
+            consent_url = f"{settings.auth_server_external_url}/oauth2/redirect-error-consent"
+            assert location._replace(query="").geturl() == consent_url
+            nonce = parse_qs(location.query)["nonce"][0]
+            assert test_pending_consent_store.pending == {
+                nonce: {
+                    "flow_type": "redirect_error",
+                    "redirect_uri": redirect_uri,
+                    "error": "invalid_scope",
+                    "error_description": description,
+                    "client_state": "client_state_456",
                 }
             }
-        }
+            page = client.get(f"{location.path}?{location.query}", follow_redirects=False)
+            assert page.status_code == 200
+            assert "invalid_scope" in page.text
+            assert redirect_uri in page.text
+            assert f'action="{location.path}/approve"' in page.text
+            assert f'action="{location.path}/deny"' in page.text
 
-        with patch("auth_server.routes.oauth_flow.settings") as mock_settings:
-            mock_settings.auth_server_external_url = "http://localhost:8888"
-            mock_settings.auth_server_api_prefix = ""
-            mock_settings.oauth_session_ttl_seconds = 600
-            mock_settings.secret_key = "test-secret-key"
-
-            test_signer = URLSafeTimedSerializer("test-secret-key")
-
-            app.dependency_overrides = {}
-            app.dependency_overrides[get_oauth_state_store] = lambda: test_oauth_state_store
-            app.dependency_overrides[get_oauth2_config] = lambda: oauth2_config
-            app.dependency_overrides[get_identity_service] = lambda: mock_identity_service
-            app.dependency_overrides[get_group_service] = make_stub_group_service
-            app.dependency_overrides[get_signer] = lambda: test_signer
-            app.dependency_overrides[get_auth_provider] = lambda: _mock_entra_provider(user_info=user_info)
-
-            test_client = TestClient(app)
-
-            # Create signed session with requested_scope
-            session_data = {
-                "state": "test_state",
-                "client_state": "client_state_456",
-                "provider": "entra",
-                "redirect_uri": "https://example.com/callback",
-                "client_id": "test-client",
-                "client_redirect_uri": "https://example.com/callback",
-                "code_challenge": TEST_CODE_CHALLENGE,
-                "code_challenge_method": "S256",
-                "requested_scope": requested_scopes_str,
-            }
-            oauth2_temp_session = test_signer.dumps(session_data)
-
-            # Call the actual callback route
-            test_client.cookies.set(TEMP_SESSION_COOKIE_NAME, oauth2_temp_session)
-            response = test_client.get(
-                f"{API_PREFIX}/oauth2/callback/entra",
-                params={"code": "auth_code_456", "state": "test_state"},
-                follow_redirects=False,
-            )
-
-            # Should redirect with error
+            response = client.post(f"{location.path}/approve", data={"nonce": nonce}, follow_redirects=False)
             assert response.status_code == 302
-            redirect_url = response.headers["location"]
 
-            # Verify redirect contains invalid_scope error
-            from urllib.parse import parse_qs, urlparse
-
-            parsed = urlparse(redirect_url)
-            assert parsed.scheme == "https"
-            assert parsed.netloc == "example.com"
-            assert parsed.path == "/callback"
-            query_params = parse_qs(parsed.query)
-
-            # Verify error parameters
-            assert "error" in query_params
-            assert query_params["error"][0] == "invalid_scope"
-            assert "error_description" in query_params
-            assert "Requested scopes are not available" in query_params["error_description"][0]
-
-            # Verify state parameter is echoed back
-            assert "state" in query_params
-            assert query_params["state"][0] == "client_state_456"
-
-            # Verify NO authorization code was created
-            assert len(authorization_codes_storage) == 0
-
-            # Cleanup
-            app.dependency_overrides = {}
+        destination = urlsplit(response.headers["location"])
+        assert destination._replace(query="").geturl() == redirect_uri
+        assert parse_qs(destination.query) == {
+            "error": ["invalid_scope"],
+            "error_description": [description],
+            "state": ["client_state_456"],
+        }
+        assert not test_pending_consent_store.pending
+        assert not authorization_codes_storage
 
     @patch("auth_server.routes.oauth_flow.map_groups_to_scopes")
     @patch("auth_server.routes.oauth_flow.exchange_code_for_token")
@@ -595,7 +608,6 @@ class TestAccessTokenScoping:
         mock_identity_service,
     ):
         """Device scope rejection renders a distinct page and immediately stops token polling."""
-        from itsdangerous import URLSafeTimedSerializer
 
         requested_scopes = "skills-proxy-ops"
         device_code = "scope-denied-device-code"

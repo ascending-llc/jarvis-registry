@@ -106,6 +106,7 @@ router = APIRouter()
 JWT_TOKEN_CONFIG = settings.jwt_token_config
 
 _REDIRECT_ERROR_CONSENT_FLOW_TYPE = "redirect_error"
+_REQUESTED_SCOPES_UNAVAILABLE = "Requested scopes are not available for this user"
 IDENTITY_CONFLICT_MESSAGE = (
     "We couldn't sign you in because this account conflicts with an existing account. "
     "Please contact your administrator."
@@ -128,6 +129,9 @@ class NoScopesResolvedError(Exception):
 class _RedirectValidationError(NamedTuple):
     error: str
     error_description: str
+
+
+_UNREGISTERED_REDIRECT = _RedirectValidationError("invalid_request", "redirect_uri is not registered for this client")
 
 
 def _traceback_frames(exc: BaseException) -> str:
@@ -210,6 +214,9 @@ async def _validate_known_client_for_redirect(
     store: OAuthStateStoreProtocol,
 ) -> _RedirectValidationError | None:
     if _is_registry_client(client_id):
+        # Registry is a web client with a fixed callback, even on a loopback host.
+        if redirect_uri != settings.registry_redirect_uri:
+            return _UNREGISTERED_REDIRECT
         return None
 
     client_metadata = await _resolve_client_metadata(client_id, store)
@@ -217,7 +224,7 @@ async def _validate_known_client_for_redirect(
         return _RedirectValidationError("invalid_client", "Unknown client_id")
 
     if not _is_registered_redirect_uri(client_metadata, redirect_uri):
-        return _RedirectValidationError("invalid_request", "redirect_uri is not registered for this client")
+        return _UNREGISTERED_REDIRECT
 
     if AUTHORIZATION_CODE_GRANT_TYPE not in (client_metadata.get("grant_types") or []):
         return _RedirectValidationError(
@@ -288,10 +295,7 @@ async def _redirect_to_pending_consent(
     pending_store: PendingConsentStore,
     consent_path: str = "/oauth2/consent",
 ) -> RedirectResponse:
-    """Save a pending-consent nonce and 302 to /oauth2/consent; shared tail of the device-flow and
-    Authorization-Code-Grant consent detours in oauth2_callback — the only difference between
-    callers is what they put in pending_payload and how long the detour should live for.
-    """
+    """Replace the temporary login session with a single-use consent request."""
     nonce = secrets.token_urlsafe(32)
     await pending_store.save(nonce, pending_payload, ttl_seconds=ttl_seconds)
 
@@ -300,6 +304,28 @@ async def _redirect_to_pending_consent(
     set_flow_cookie(response, CONSENT_NONCE_COOKIE_NAME, nonce, max_age=ttl_seconds)
     delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
     return response
+
+
+async def _request_redirect_error_consent(
+    pending_store: PendingConsentStore,
+    *,
+    redirect_uri: str,
+    error: str,
+    error_description: str,
+    client_state: str | None,
+) -> RedirectResponse:
+    return await _redirect_to_pending_consent(
+        {
+            "flow_type": _REDIRECT_ERROR_CONSENT_FLOW_TYPE,
+            "redirect_uri": redirect_uri,
+            "error": error,
+            "error_description": error_description,
+            "client_state": client_state,
+        },
+        PENDING_CONSENT_TTL_SECONDS,
+        pending_store,
+        consent_path="/oauth2/redirect-error-consent",
+    )
 
 
 async def _finish_oauth2_callback(
@@ -799,25 +825,21 @@ async def oauth2_login(
 
         client_error = await _validate_known_client_for_redirect(client_id, redirect_uri, store)
         if client_error is not None:
+            can_relay_error = is_safe_unverified_redirect_target(redirect_uri, _trusted_error_redirect_uris())
             logger.warning(
                 "OAuth authorization rejected: client_id=%s error=%s reason=%s redirect_uri=%s",
                 client_id,
                 client_error.error,
                 client_error.error_description,
-                redirect_uri,
+                redirect_uri.partition("?")[0] if can_relay_error else "[untrusted]",
             )
-            if is_safe_unverified_redirect_target(redirect_uri, _trusted_error_redirect_uris()):
-                return await _redirect_to_pending_consent(
-                    {
-                        "flow_type": _REDIRECT_ERROR_CONSENT_FLOW_TYPE,
-                        "redirect_uri": redirect_uri,
-                        "error": client_error.error,
-                        "error_description": client_error.error_description,
-                        "client_state": state,
-                    },
-                    PENDING_CONSENT_TTL_SECONDS,
+            if can_relay_error:
+                return await _request_redirect_error_consent(
                     pending_store,
-                    consent_path="/oauth2/redirect-error-consent",
+                    redirect_uri=redirect_uri,
+                    error=client_error.error,
+                    error_description=client_error.error_description,
+                    client_state=state,
                 )
             return oauth_error_response(client_error.error, client_error.error_description)
 
@@ -1212,28 +1234,33 @@ async def oauth2_callback(
             resolved_scopes = [s for s in requested_scopes if s in default_user_scopes]
 
             if not resolved_scopes:
-                # Intersection is empty, return error
-                logger.warning(
-                    f"Scope negotiation failed for user {mapped_user['username']}: "
-                    f"requested={requested_scopes}, available={default_user_scopes}"
-                )
+                logger.warning("Scope negotiation failed: no requested scope is available (provider=%s)", provider)
                 if is_device_flow:
                     if isinstance(device_code, str):
                         await _finish_device_failure(
                             device_code,
                             "scope_denied",
                             store,
-                            error_description="Requested scopes are not available for this user",
+                            error_description=_REQUESTED_SCOPES_UNAVAILABLE,
                         )
                     response = HTMLResponse(render_device_scope_error_page(), status_code=400)
                     delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
                     return response
 
+                redirect_uri = session_data["client_redirect_uri"]
+                client_state = session_data.get("client_state")
+                # No local identity or previous grant has been resolved at this point.
+                if not _is_registry_client(session_data["client_id"]):
+                    return await _request_redirect_error_consent(
+                        pending_store,
+                        redirect_uri=redirect_uri,
+                        error="invalid_scope",
+                        error_description=_REQUESTED_SCOPES_UNAVAILABLE,
+                        client_state=client_state,
+                    )
+
                 response = _redirect_error_to_client(
-                    session_data["client_redirect_uri"],
-                    "invalid_scope",
-                    "Requested scopes are not available for this user",
-                    session_data.get("client_state"),
+                    redirect_uri, "invalid_scope", _REQUESTED_SCOPES_UNAVAILABLE, client_state
                 )
                 delete_flow_cookie(response, TEMP_SESSION_COOKIE_NAME)
                 return response
@@ -1450,25 +1477,3 @@ def map_user_info(user_info: dict, provider_config: AuthProviderConfig | EntraCo
     elif isinstance(groups, str):
         mapped["groups"] = [groups]
     return mapped
-
-
-@router.get("/oauth2/logout/{provider}")
-async def oauth2_logout(
-    provider: AllowedProvider, redirect_uri: str | None = None, oauth2_config: OAuth2Config = Depends(get_oauth2_config)
-):
-    redirect_uri = redirect_uri or f"{settings.registry_client_url}/login"
-
-    try:
-        provider_config = oauth2_config["providers"][provider]
-
-        logout_url = provider_config["logout_url"]
-
-        logout_params = {"client_id": provider_config["client_id"], "post_logout_redirect_uri": redirect_uri}
-
-        logout_redirect_url = f"{logout_url}?{urlencode(logout_params)}"
-
-        return RedirectResponse(url=logout_redirect_url, status_code=302)
-    except Exception:
-        logger.exception(f"Error initiating logout for {provider}")
-
-        return RedirectResponse(url=redirect_uri, status_code=302)

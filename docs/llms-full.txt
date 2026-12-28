@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-25T00:29:39Z
+Last updated: 2026-12-28T06:43:51Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -392,7 +392,7 @@ Generate a separate secret for Registry's OAuth client:
 openssl rand -hex 32
 ```
 
-Set `REGISTRY_CLIENT_SECRET` in `.env` to the generated value. Compose passes this shared configuration to Registry and the auth server.
+Set `REGISTRY_CLIENT_SECRET` in `.env` to the generated value. Compose shares it with Registry, the auth server, and both workers. These services refuse to start if the value is blank or still contains the example placeholder.
 
 ## Step 4: Launch Services
 
@@ -1542,13 +1542,16 @@ Kubernetes service accounts are federated to Azure Managed Identities through th
 
 All secrets must be populated **before** application pods start.
 
+Use the same public `REGISTRY_URL` on Registry and the auth server, including any base path. Dashboard login requires the exact callback URL formed by appending `/redirect` to that base URL.
+
 > **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state) on the first apply only; afterwards, edit the Secrets Manager JSON directly (External Secrets and Reloader roll it out). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
 
 > **Azure (AKS):** Secrets are stored as **individual secrets** in Azure Key Vault and synced via the chart's `SecretStore` and `ExternalSecret`.
 
 | Category | Keys | Notes |
 |---|---|---|
-| **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `REGISTRY_CLIENT_SECRET`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | Auto-generated on AWS when `seed_secret = true`; otherwise generate using the [Generate Secrets](generate-secrets.md) page |
+| **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | AWS generates these when `seed_secret = true`. Otherwise use the [Generate Secrets](generate-secrets.md) page. |
+| **Registry OAuth client** | `REGISTRY_CLIENT_SECRET` | AWS generates this when `seed_secret = true`. Otherwise run `openssl rand -hex 32` once and share the value across Registry, the auth server, and both workers. Blank values and the example placeholder prevent startup. |
 | **Identity Provider** | Entra ID: `AUTH_PROVIDER=entra`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, and the four `JARVIS_REGISTRY_*_GROUP_OBJECT_ID` UUIDs; or Google Workspace: `AUTH_PROVIDER=google`, `ENTRA_ENABLED=false`, `GOOGLE_ENABLED=true`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, etc. | See [Entra ID Setup](entra-id-setup.md) or [Google SSO Onboarding](runbooks/google-sso-onboarding.md) |
 | **Built-in / External Databases** | Built-in (`seed_secret = true`): `MONGODB_ADMIN_PASSWORD`, `MONGODB_KEYFILE`, `WEAVIATE_API_KEY` (auto-generated). External: `MONGO_URI`, `REDIS_URI`, `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_API_KEY` | See [Bring Your Own Databases](deploy-databases.md) |
 | **AgentCore / AI Foundry** *(optional)* | Foundry endpoint, project endpoint, model deployment names | Required if Azure AI Foundry or AgentCore is used as the LLM/agent backend |
@@ -2926,8 +2929,9 @@ The platform captures performance and operational metrics from all services:
 - **Registry operations** — request counts and latency for list, search, create, update, and delete operations
 - **MCP activity** — tool discovery, tool execution, server requests, resource access, and prompt execution with latency percentiles (p50/p95/p99)
 - **Auth operations** — authentication requests, token validation, session management, and OAuth flow metrics
+- **Workflow usage** — executor invocations, tool calls and finished runs, and the LLM tokens each executor used with their list price
 
-These metrics power dashboards that show registry operations, MCP gateway traffic, and authentication activity.
+These metrics power dashboards that show registry operations, MCP gateway traffic, and authentication activity. The `workflow_*` metrics come from the workflow worker. `registry-pkgs/src/registry_pkgs/telemetry/README.md` lists every metric with its labels.
 
 ---
 
@@ -12831,6 +12835,7 @@ Release notes for every version of Jarvis Registry.
 
 | Version | Date | Type | Description |
 | ------- | ---- | ---- | ----------- |
+| [asc0.6.1](asc0.6.1.md) | December 25, 2026 | Release | The asc0.6.1 release of Jarvis Registry |
 | [asc0.6.0](asc0.6.0.md) | December 14, 2026 | Release | The asc0.6.0 release of Jarvis Registry |
 | [asc0.5.24](asc0.5.24.md) | December 04, 2026 | Release | The asc0.5.24 release of Jarvis Registry |
 | [asc0.5.23](asc0.5.23.md) | December 02, 2026 | Release | The asc0.5.23 release of Jarvis Registry |
@@ -12858,6 +12863,61 @@ Release notes for every version of Jarvis Registry.
 | [asc0.5.1](asc0.5.1.md) | July 06, 2026 | Release | The asc0.5.1 release of Jarvis Registry |
 | [asc0.3.1](asc0.3.1.md) | May 26, 2026 | Release | ✨ Features |
 | [asc0.2.12](asc0.2.12.md) | May 13, 2025 | Release | JWT security hardening, AgentCore federation auth, workflow refactor, and docs expansion |
+
+---
+
+# Changelog: asc0.6.1
+
+Published URL: https://jarvisregistry.com/changelog/asc0.6.1/
+Source Markdown: docs/changelog/asc0.6.1.md
+
+---
+title: "🚀 Jarvis Registry asc0.6.1"
+description: "The asc0.6.1 release of Jarvis Registry"
+date: 2026-12-25
+tags:
+  - Release
+---
+
+[← Back to changelog](index.md)
+
+# 🚀 Jarvis Registry asc0.6.1
+
+_December 25, 2026_ · [asc0.6.1 on GitHub](https://github.com/ascending-llc/jarvis-registry/releases/tag/asc0.6.1)
+
+---
+
+### ⚠️ Breaking Changes & Upgrade Notes
+
+- Removes the downstream device-authorization flow and restricts the device grant to CLI clients, so any integration relying on device flow for non-CLI clients must change. (#758)
+
+### ✨ Features
+
+- Adds protection for MCP server endpoints and credentials: only owners can change endpoints, credentials must be re-entered after an endpoint change, and OAuth tokens are bound to the endpoint they were issued for. (#747)
+- Extends endpoint and credential protection to MCP OAuth flows, rejecting tokens whose endpoint no longer matches, requiring pinned endpoints for static OAuth clients, and backfilling existing tokens with a migration. (#749)
+- Re-resolves a user's group memberships and scopes on token refresh, so access changes and offboarding take effect without a new login, and documents the Entra permissions and offboarding runbook. (#751)
+- Requires the mcp-proxy-ops scope for direct-connect OAuth grants and confines direct-connect tokens to their bound proxy path. (#752)
+- Binds OAuth callbacks to the initiating user, limits skill sync writes to admins, and requires the skill-sync-write scope to share skill sync sources. (#754)
+- Prevents consent pages from being framed and hardens OAuth cookies, including cleanup of temporary cookies on login failures. (#759)
+- Checks the executor's permissions before creating workflow runs and again when a paused run resumes, failing the run if access has been lost. (#760)
+- Restricts workflow run approval and control actions to the triggering user and shows triggering-user details in run status and the approval UI. (#770)
+- Hardens registry cookies and security headers. (#771)
+- Pins workflow schedules to a specific workflow version, adds a version selector and read-only preview in the UI, and runs schedules under the user who last confirmed them. (#772)
+- Shows a disabled-reason banner on workflow schedules and validates run-as access before each scheduled execution. (#774)
+- Restricts viewing and editing of custom MCP server header values to server owners, rejecting real header values submitted by non-owners. (#775)
+- Adds an admin user offboarding endpoint and users-admin scope that disables the user's schedules and cancels their runs, and lets cancelled runs parked at an approval gate finish. (#776)
+- Validates A2A agent URLs and hardens agent card discovery, with clearer error messages when a card fetch fails. (#778)
+
+### 🐛 Bug Fixes
+
+- Recomputes dashboard session scopes on refresh, so scope changes take effect without a new login. (#753)
+- Refuses gateway calls to disabled MCP servers and applies a strict enabled check across the proxy and connection status. (#755)
+- Resolves an issue where every user received a 403 on direct-connect authorize and per-server consent approval; mcp-proxy-ops is now checked against the user's current scopes, returning 503 when the identity provider is unavailable. (#757)
+
+### 🌍 Documentation
+
+- Updates the MCP gateway glossary to reflect the MintMCP rebrand to Mintive. (#728)
+- Documents how to review a version-specific skill scan and verify a private grant with a two-account check, and adds shared social metadata to the docs site. (#777)
 
 ---
 

@@ -74,7 +74,6 @@ def test_entra_factory_injects_scope_group_bindings() -> None:
         "auth_url": "https://example.com/auth",
         "token_url": "https://example.com/token",
         "jwks_url": "https://example.com/jwks",
-        "logout_url": "https://example.com/logout",
         "user_info_url": "https://graph.microsoft.com/v1.0/me",
         "email_claim": "upn",
     }

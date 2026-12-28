@@ -133,7 +133,7 @@ Generate a separate secret for Registry's OAuth client:
 openssl rand -hex 32
 ```
 
-Set `REGISTRY_CLIENT_SECRET` in `.env` to the generated value. Compose passes this shared configuration to Registry and the auth server.
+Set `REGISTRY_CLIENT_SECRET` in `.env` to the generated value. Compose shares it with Registry, the auth server, and both workers. These services refuse to start if the value is blank or still contains the example placeholder.
 
 ## Step 4: Launch Services
 

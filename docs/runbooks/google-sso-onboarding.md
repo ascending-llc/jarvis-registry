@@ -144,9 +144,11 @@ Secrets must be in place **before** the Helm chart deploys (Phase 4 precedes Pha
 - [ ] Revoke the service account's Workspace role and verify that group resolution fails closed.
       `GoogleProvider` logs `Group resolution failed for provider=google` and returns empty groups;
       it does not fall back to cached memberships or generic OIDC userinfo for a group-query failure.
-      Plain browser login with no scopes is blocked with the no-permissions page. A browser or device
-      flow requesting scopes is rejected with `invalid_scope` / `scope_denied`. A device flow without
-      requested scopes can continue with zero scopes; it must never gain privileges from the failure.
+      A browser login without requested scopes shows the no-permissions page. When none of the
+      requested scopes are available, the browser asks the user to confirm before returning
+      `invalid_scope` to a third-party client. Declining returns the user to the Registry login page.
+      The built-in Registry client receives the error directly at its fixed callback.
+      Device flows end with `scope_denied` when no scopes are available.
       Restore the role and sign in again before continuing verification.
 
 ### 1.9 Troubleshooting: Google login blocked after an email change

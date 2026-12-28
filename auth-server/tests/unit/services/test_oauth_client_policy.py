@@ -66,23 +66,29 @@ class TestResolveClientMetadata:
 
 
 class TestResolveAuthorizedClientMetadata:
-    async def test_registry_app_uses_configured_secret(self) -> None:
+    @pytest.mark.parametrize(
+        ("client_secret", "expected_valid"),
+        [
+            ("correct-sëcret", True),
+            ("wrong-secret", False),
+            (None, False),
+            ("", False),
+            ("sëcret", False),
+            pytest.param("\ud800", False, id="unpaired-surrogate"),
+        ],
+    )
+    async def test_registry_app_uses_configured_secret(self, client_secret: str | None, expected_valid: bool) -> None:
         store = InMemoryOAuthStateStore()
         with patch("auth_server.services.oauth_client_policy.settings") as mocked_settings:
             mocked_settings.registry_app_name = "jarvis-registry"
-            mocked_settings.registry_client_secret = "correct-secret"
+            mocked_settings.registry_client_secret = "correct-sëcret"
 
-            valid = await resolve_authorized_client_metadata(
-                "jarvis-registry", "correct-secret", "authorization_code", store, settings.jwt_token_config
-            )
-            invalid = await resolve_authorized_client_metadata(
-                "jarvis-registry", "wrong-secret", "authorization_code", store, settings.jwt_token_config
+            result = await resolve_authorized_client_metadata(
+                "jarvis-registry", client_secret, "authorization_code", store, settings.jwt_token_config
             )
 
-        assert valid.credentials_valid is True
-        assert valid.grant_authorized is True
-        assert invalid.credentials_valid is False
-        assert invalid.grant_authorized is False
+        assert result.credentials_valid is expected_valid
+        assert result.grant_authorized is expected_valid
 
     async def test_cli_is_public_and_dcr_clients_delegate_to_store(self) -> None:
         store = InMemoryOAuthStateStore()
