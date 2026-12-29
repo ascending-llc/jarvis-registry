@@ -26,6 +26,7 @@ from registry.constants import (
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
     ProxyOutcome,
+    SseStreamEnd,
     UrlElicitationInputKey,
 )
 from registry.core.a2a_proxy import (
@@ -42,7 +43,14 @@ from registry.core.proxy_responses import (
     server_consent_response,
     url_elicitation_response,
 )
-from registry.utils.otel_metrics import record_proxy_request, record_proxy_tool_call, record_server_request
+from registry.utils.otel_metrics import (
+    record_proxy_request,
+    record_proxy_tool_call,
+    record_server_request,
+    record_sse_stream_closed,
+    record_sse_stream_first_byte,
+    record_sse_stream_opened,
+)
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
 from registry_pkgs.core.exceptions import (
@@ -370,6 +378,15 @@ def _relayed_outcome(status_code: int) -> ProxyOutcome:
     return ProxyOutcome.SUCCESS if status_code < HTTPStatus.BAD_REQUEST else ProxyOutcome.FAILURE
 
 
+def _has_event_stream_media_type(content_type: str) -> bool:
+    return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def _is_event_stream(status_code: int, content_type: str) -> bool:
+    """Relay SSE bodies regardless of status, but count only successful streams in the metrics."""
+    return HTTPStatus.OK <= status_code < HTTPStatus.MULTIPLE_CHOICES and _has_event_stream_media_type(content_type)
+
+
 def _bounded_mcp_method(mcp_method: str) -> str:
     """The JSON-RPC method as a label, kept to the request methods the MCP spec defines."""
     return mcp_method if mcp_method in SPEC_CLIENT_METHODS else _UNRECOGNIZED_LABEL
@@ -419,6 +436,62 @@ class _ProxyRequestMetrics:
         record_proxy_request(self._server_name, self._http_method, self._mcp_method, outcome, duration)
         if self._tool_name is not None:
             record_proxy_tool_call(self._tool_name, self._server_name, outcome)
+
+    def sse_stream(self) -> "_SseStreamMetrics":
+        """A tracker for the SSE response this request turns into, under the request's labels."""
+        return _SseStreamMetrics(
+            server_name=self._server_name, http_method=self._http_method, mcp_method=self._mcp_method
+        )
+
+
+class _SseStreamMetrics:
+    """Metrics for one SSE response the direct proxy relays: a POST's answer, or the GET event stream.
+
+    Created when the request is sent, so first byte and duration count from there. The response only
+    counts as a stream once the proxy has begun relaying it and it is a successful event stream
+    (``opened``): a buffered response, or an error the server sent in place of a stream, never
+    does. ``stream_sse`` closes it again on every exit.
+    """
+
+    def __init__(self, *, server_name: str, http_method: str, mcp_method: str) -> None:
+        self._server_name = server_name
+        self._http_method = http_method
+        self._mcp_method = mcp_method
+        self._sent_at = perf_counter()
+        self._is_stream = False
+        self._first_byte_seen = False
+        self._response_bytes = 0
+
+    def opened(self, status_code: int, content_type: str) -> None:
+        """The proxy has begun relaying the response; it counts as a stream from here on if it is one."""
+        self._is_stream = _is_event_stream(status_code, content_type)
+        if self._is_stream:
+            record_sse_stream_opened(self._server_name, self._http_method, self._mcp_method)
+
+    def relayed(self, chunk: bytes) -> None:
+        """A chunk is on its way to the client. The first byte is observed as it arrives, not at the
+        close, which can be minutes away."""
+        if not self._is_stream:
+            return
+        if chunk and not self._first_byte_seen:
+            self._first_byte_seen = True
+            record_sse_stream_first_byte(
+                self._server_name, self._http_method, self._mcp_method, perf_counter() - self._sent_at
+            )
+        self._response_bytes += len(chunk)
+
+    def closed(self, end: SseStreamEnd) -> None:
+        """Record the stream under ``end``; it no longer counts as active."""
+        if not self._is_stream:
+            return
+        record_sse_stream_closed(
+            self._server_name,
+            self._http_method,
+            self._mcp_method,
+            end,
+            perf_counter() - self._sent_at,
+            self._response_bytes,
+        )
 
 
 async def _prepare_proxy_headers(
@@ -525,6 +598,8 @@ async def _forward_to_downstream(
         is_retry = False
         while True:
             headers = {key: value for key, value in headers.items() if key.lower() != "content-length"}
+            # Timed from the send, so created here; only an SSE response goes on to use it.
+            stream = metrics.sse_stream()
             stream_context = proxy_client.stream(request.method, target_url, headers=headers, content=body)
             backend_response = await stream_context.__aenter__()
             if backend_response.status_code != HTTPStatus.UNAUTHORIZED or on_unauthorized is None:
@@ -551,7 +626,7 @@ async def _forward_to_downstream(
             is_retry = True
 
         backend_content_type = backend_response.headers.get("content-type", "")
-        is_stream = "text/event-stream" in backend_content_type
+        is_stream = _has_event_stream_media_type(backend_content_type)
 
         try:
             logger.debug(f"Backend: status={backend_response.status_code}, content-type={backend_content_type}")
@@ -608,12 +683,23 @@ async def _forward_to_downstream(
                 # Reading the body failed unless the loop below runs to the end. A client
                 # disconnect is told apart from a read error because it is not an Exception.
                 outcome = ProxyOutcome.FAILURE
+                end = SseStreamEnd.ERROR
                 try:
+                    stream.opened(backend_response.status_code, backend_content_type)
                     async for chunk in backend_response.aiter_bytes():
+                        stream.relayed(chunk)
                         yield chunk
                     outcome = _relayed_outcome(backend_response.status_code)
+                    end = SseStreamEnd.EOF
                 except (asyncio.CancelledError, GeneratorExit):
                     outcome = ProxyOutcome.CANCELLED
+                    end = SseStreamEnd.CLIENT_DISCONNECT
+                    raise
+                except httpx2.TimeoutException:
+                    # The server went silent until the proxy's read timeout. Expected often enough
+                    # not to be logged as an error; mcp_proxy_sse_streams_total counts it.
+                    end = SseStreamEnd.IDLE_TIMEOUT
+                    logger.info("No data from downstream before the read timeout. Disconnecting.")
                     raise
                 except Exception:
                     logger.exception("SSE streaming error")
@@ -621,6 +707,7 @@ async def _forward_to_downstream(
                     raise
                 finally:
                     metrics.finish(outcome)
+                    stream.closed(end)
                     await stream_context.__aexit__(None, None, None)
 
             return StreamingResponse(
@@ -1448,6 +1535,7 @@ async def dynamic_mcp_get_proxy(
         try:
             # Use 5 min timeout when forwarding GET stream.
             # NOTE: This applies to one read operation, i.e. one async loop in the `backend_response.aiter_bytes()` below.
+            stream = metrics.sse_stream()
             stream_context = proxy_client.stream(
                 request.method, target_url, headers=headers, content=body, timeout=httpx2.Timeout(300)
             )
@@ -1493,11 +1581,20 @@ async def dynamic_mcp_get_proxy(
             )
 
             async def stream_sse():
+                end = SseStreamEnd.ERROR
                 try:
+                    # Whatever the server answered is relayed as is; only an actual event stream counts.
+                    stream.opened(backend_response.status_code, backend_response.headers.get("content-type", ""))
                     # NOTE: Every chunk-reading has a 5 min timeout.
                     async for chunk in backend_response.aiter_bytes():
+                        stream.relayed(chunk)
                         yield chunk
+                    end = SseStreamEnd.EOF
+                except (asyncio.CancelledError, GeneratorExit):
+                    end = SseStreamEnd.CLIENT_DISCONNECT
+                    raise
                 except httpx2.TimeoutException:
+                    end = SseStreamEnd.IDLE_TIMEOUT
                     logger.info("No event from downstream for 5 min. Disconnecting.")
 
                     raise
@@ -1506,6 +1603,7 @@ async def dynamic_mcp_get_proxy(
 
                     raise
                 finally:
+                    stream.closed(end)
                     await stream_context.__aexit__(None, None, None)
 
             return StreamingResponse(

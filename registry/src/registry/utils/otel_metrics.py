@@ -28,7 +28,7 @@ from typing import Literal
 
 from registry_pkgs.telemetry.metrics_client import create_metrics_client, load_metrics_config
 
-from ..constants import ExecutionOutcome, ProxyOutcome
+from ..constants import ExecutionOutcome, ProxyOutcome, SseStreamEnd
 from ..core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -261,6 +261,67 @@ def record_proxy_tool_call(tool_name: str, server_name: str, outcome: ProxyOutco
     }
 
     metrics.record_counter("mcp_proxy_tool_calls_total", 1, attributes)
+
+
+def _sse_stream_labels(server_name: str, http_method: str, mcp_method: str) -> dict[str, str]:
+    return {"server_name": server_name, "http_method": http_method, "mcp_method": mcp_method}
+
+
+def record_sse_stream_opened(server_name: str, http_method: str, mcp_method: str) -> None:
+    """
+    Count an SSE stream the direct proxy has begun relaying as open, until ``record_sse_stream_closed``.
+
+    Requires this metric in config:
+    - up_down_counter: mcp_proxy_sse_streams_active
+    """
+    metrics.record_up_down_counter(
+        "mcp_proxy_sse_streams_active", 1, _sse_stream_labels(server_name, http_method, mcp_method)
+    )
+
+
+def record_sse_stream_first_byte(server_name: str, http_method: str, mcp_method: str, seconds: float) -> None:
+    """
+    Record how long after the send of the request the first body byte of an SSE stream arrived.
+
+    Called as the first byte is relayed rather than when the stream ends, so that a stream which
+    stays open for long still shows its first-byte time.
+
+    Requires this metric in config:
+    - histogram: mcp_proxy_sse_first_byte_seconds
+    """
+    metrics.record_histogram(
+        "mcp_proxy_sse_first_byte_seconds", seconds, _sse_stream_labels(server_name, http_method, mcp_method)
+    )
+
+
+def record_sse_stream_closed(
+    server_name: str,
+    http_method: str,
+    mcp_method: str,
+    end: SseStreamEnd,
+    duration_seconds: float,
+    response_bytes: int,
+) -> None:
+    """
+    Record how an SSE stream the direct proxy relayed ended: a POST's SSE answer or the GET event
+    stream.
+
+    ``end`` says how it ended: the server closed it (``eof``), the client went away
+    (``client_disconnect``), the proxy's read timeout ran out (``idle_timeout``) or reading it
+    failed (``error``). The duration counts from the send of the request.
+
+    Requires these metrics in config:
+    - up_down_counter: mcp_proxy_sse_streams_active
+    - counter: mcp_proxy_sse_streams_total
+    - counter: mcp_proxy_sse_response_bytes_total
+    - histogram: mcp_proxy_sse_stream_seconds
+    """
+    attributes = _sse_stream_labels(server_name, http_method, mcp_method)
+
+    metrics.record_up_down_counter("mcp_proxy_sse_streams_active", -1, attributes)
+    metrics.record_counter("mcp_proxy_sse_streams_total", 1, {**attributes, "end": end.value})
+    metrics.record_counter("mcp_proxy_sse_response_bytes_total", response_bytes, attributes)
+    metrics.record_histogram("mcp_proxy_sse_stream_seconds", duration_seconds, {**attributes, "end": end.value})
 
 
 def record_auth_request(
