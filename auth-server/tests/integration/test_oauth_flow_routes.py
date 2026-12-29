@@ -1054,6 +1054,7 @@ class TestLoginRedirectErrorConsent:
         test_client: TestClient,
         clear_device_storage: None,
         client_id: str,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         _configure_oauth2(test_client)
 
@@ -1062,7 +1063,7 @@ class TestLoginRedirectErrorConsent:
             params={
                 "client_id": client_id,
                 "response_type": "code",
-                "redirect_uri": "https://attacker.example/cb",
+                "redirect_uri": "https://attacker.example/cb\n?code=private-code#private-fragment",
                 "code_challenge": "challenge",
                 "code_challenge_method": "S256",
             },
@@ -1078,6 +1079,11 @@ class TestLoginRedirectErrorConsent:
         assert TEMP_SESSION_COOKIE_NAME not in _cookies_from_response(response)
         assert not authorization_codes_storage
         assert test_pending_consent_store.pending == {}
+        expected = settings.registry_redirect_uri if client_id == settings.registry_app_name else None
+        assert f"redirect_uri='https://attacker.example/cb\\n' expected_redirect_uri={expected!r}" in "".join(
+            caplog.messages
+        )
+        assert "private-" not in caplog.text
 
 
 @pytest.mark.integration

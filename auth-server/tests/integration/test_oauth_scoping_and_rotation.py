@@ -532,6 +532,7 @@ class TestAccessTokenScoping:
         mock_identity_service: MagicMock,
         client_id: str,
         redirect_uri: str,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Only Registry can receive invalid_scope without a redirect confirmation."""
         mock_map_groups.return_value = ["servers-read", "agents-read"]
@@ -562,6 +563,9 @@ class TestAccessTokenScoping:
         assert response.status_code == 302
         mock_identity_service.resolve_or_provision.assert_not_awaited()
         assert not authorization_codes_storage
+        assert (
+            f"client_id={client_id!r} requested=['admin-access', 'system-ops'] available=['servers-read', 'agents-read']"
+        ) in caplog.text
 
         description = "Requested scopes are not available for this user"
         if client_id != settings.registry_app_name:
@@ -606,6 +610,7 @@ class TestAccessTokenScoping:
         mock_map_groups,
         clear_device_storage,
         mock_identity_service,
+        caplog: pytest.LogCaptureFixture,
     ):
         """Device scope rejection renders a distinct page and immediately stops token polling."""
 
@@ -688,6 +693,7 @@ class TestAccessTokenScoping:
 
         assert callback_response.status_code == 400
         assert callback_response.text == render_device_scope_error_page()
+        assert "client_id='jarvis-registry-cli' requested=['skills-proxy-ops']" in caplog.text
         assert device_codes_storage[device_code]["status"] == "scope_denied"
         assert token_response.status_code == 400
         assert token_response.json()["error"] == "invalid_scope"

@@ -825,15 +825,16 @@ async def oauth2_login(
 
         client_error = await _validate_known_client_for_redirect(client_id, redirect_uri, store)
         if client_error is not None:
-            can_relay_error = is_safe_unverified_redirect_target(redirect_uri, _trusted_error_redirect_uris())
+            # The query and fragment may carry credentials. The expected value exposes a REGISTRY_URL mismatch.
             logger.warning(
-                "OAuth authorization rejected: client_id=%s error=%s reason=%s redirect_uri=%s",
+                "OAuth authorization rejected: client_id=%r error=%s reason=%s redirect_uri=%r expected_redirect_uri=%r",
                 client_id,
                 client_error.error,
                 client_error.error_description,
-                redirect_uri.partition("?")[0] if can_relay_error else "[untrusted]",
+                redirect_uri.partition("#")[0].partition("?")[0],
+                settings.registry_redirect_uri if _is_registry_client(client_id) else None,
             )
-            if can_relay_error:
+            if is_safe_unverified_redirect_target(redirect_uri, _trusted_error_redirect_uris()):
                 return await _request_redirect_error_consent(
                     pending_store,
                     redirect_uri=redirect_uri,
@@ -1234,7 +1235,13 @@ async def oauth2_callback(
             resolved_scopes = [s for s in requested_scopes if s in default_user_scopes]
 
             if not resolved_scopes:
-                logger.warning("Scope negotiation failed: no requested scope is available (provider=%s)", provider)
+                logger.warning(
+                    "Scope negotiation failed: provider=%s client_id=%r requested=%r available=%s",
+                    provider,
+                    device_data["client_id"] if device_data else session_data["client_id"],
+                    requested_scopes,
+                    default_user_scopes,
+                )
                 if is_device_flow:
                     if isinstance(device_code, str):
                         await _finish_device_failure(
