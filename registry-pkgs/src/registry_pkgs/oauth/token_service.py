@@ -249,6 +249,19 @@ class TokenService:
         previous = snapshot["rows"].get(self._get_refresh_identifier(service_name))
         return previous is not None and decrypt_value(previous["token"], encryption_key=self._encryption_key) == token
 
+    async def delete_refresh_token_if_unchanged(self, service_name: str, snapshot: dict[str, Any]) -> bool:
+        """Delete the rejected refresh token only if its ciphertext and binding still match the snapshot."""
+        row = snapshot["rows"].get(self._get_refresh_identifier(service_name))
+        if row is None:
+            return False
+
+        condition = {"_id": row["_id"], "token": row["token"], "metadata": row.get("metadata")}
+        result = await Token.get_pymongo_collection().delete_one(condition)
+        deleted = result.deleted_count == 1
+        if deleted:
+            logger.info("Deleted rejected refresh token for user=%s, service=%s", snapshot["user"].id, service_name)
+        return deleted
+
     async def commit_oauth_tokens(
         self, service_name: str, tokens: OAuthTokens, metadata: dict[str, Any], snapshot: dict[str, Any]
     ) -> None:

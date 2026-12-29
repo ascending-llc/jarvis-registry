@@ -320,6 +320,19 @@ Below are the standard metrics currently defined for the core services, includin
 | `mcp_proxy_sse_first_byte_seconds` | Histogram | `server_name`, `http_method`, `mcp_method` | Time from sending the request until the first body byte of an SSE stream, observed as that byte is relayed. Buckets from 5ms to 300s. Left out when no byte arrived. |
 | `mcp_proxy_sse_streams_active` | Up-Down Counter (gauge) | `server_name`, `http_method`, `mcp_method` | SSE streams the direct MCP proxy is relaying right now, one per stream whose body is being read. |
 
+### Workflow Worker
+
+| Metric Name | Type | Labels | Description |
+|-------------|------|--------|-------------|
+| `workflow_agent_invocations_total` | Counter | `agent_type` (`mcp`, `a2a`, `a2a_pool` or `builtin`), `executor_key`, `status` (`success` or `failure`), `error_type` | Counts workflow executor invocations. |
+| `workflow_agent_call_seconds` | Histogram | *Same as above* | Latency distribution of workflow executor calls. |
+| `workflow_runs_total` | Counter | `workflow_name`, `status` | Counts finished workflow runs. |
+| `workflow_run_seconds` | Histogram | *Same as above* | Latency distribution of workflow runs. |
+| `workflow_tool_calls_total` | Counter | `executor_key`, `tool_name`, `status` (`success` or `error`) | Counts the MCP tool calls an executor's agent run made. |
+| `workflow_tool_call_seconds` | Histogram | *Same as above* | Latency distribution of those tool calls. |
+| `workflow_llm_tokens_total` | Counter | `agent_type` (`mcp` or `a2a_pool`), `executor_key`, `model`, `direction` (`input` or `output`) | LLM tokens the model provider reported for an executor's agent run, summed over the model calls of that run. `model` is the canonical model of the node's model source as LiteLLM knows it, such as `openai/gpt-4o-mini`, `azure/gpt-4o` or `bedrock/anthropic.claude-sonnet-4-5`, never the deployment name or inference profile ARN the model is called by. A run that reported no tokens is not counted. |
+| `workflow_llm_cost_usd_total` | Counter | `agent_type`, `executor_key`, `model` | List price in USD of the tokens counted by `workflow_llm_tokens_total`: input tokens times the input price plus output tokens times the output price, at the per-token prices LiteLLM lists for the model source's canonical model, the same prices the Models page shows. Left out when LiteLLM has no per-token price for the model; a model it lists as free is counted with a cost of 0. Cache discounts are not applied. |
+
 ### Auth Server
 
 | Metric Name | Type | Labels | Description |
