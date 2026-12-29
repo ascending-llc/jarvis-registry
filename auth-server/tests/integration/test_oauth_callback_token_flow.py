@@ -611,15 +611,16 @@ class TestOAuth2CallbackStandardFlow:
         mock_identity_service.resolve_or_provision.assert_not_awaited()
         assert not authorization_codes_storage
         assert not test_oauth_state_store.refresh_tokens_storage
-        assert not test_pending_consent_store.pending
         assert not test_consent_store.client_consents
         assert not test_consent_store.server_consents
         cookies = SimpleCookie()
-        cookies.load(response.headers["set-cookie"])
+        for header in response.headers.get_list("set-cookie"):
+            cookies.load(header)
         assert cookies[TEMP_SESSION_COOKIE_NAME]["max-age"] == "0"
 
         if flow == "device":
             assert response.status_code == 400
+            assert not test_pending_consent_store.pending
             device = await test_oauth_state_store.get_device_code("google-device-code")
             assert device["status"] == "scope_denied"
             assert device["error_description"] == (
@@ -635,12 +636,21 @@ class TestOAuth2CallbackStandardFlow:
             params = parse_qs(location.query)
             assert "code" not in params
             if requested_scope:
-                assert location.path == "/redirect"
-                assert params["error"] == ["invalid_scope"]
-                assert params["error_description"] == ["Requested scopes are not available for this user"]
+                assert location.path == "/oauth2/redirect-error-consent"
+                nonce = params["nonce"][0]
+                assert test_pending_consent_store.pending == {
+                    nonce: {
+                        "flow_type": "redirect_error",
+                        "redirect_uri": "http://localhost:3000/redirect",
+                        "error": "invalid_scope",
+                        "error_description": "Requested scopes are not available for this user",
+                        "client_state": None,
+                    }
+                }
             else:
                 assert location.path == "/login"
                 assert "no permissions are currently assigned" in params["error"][0]
+                assert not test_pending_consent_store.pending
 
     async def test_google_userinfo_fallback_maps_identity_with_synthetic_groups(
         self, clear_device_storage, mock_identity_service: MagicMock, caplog: pytest.LogCaptureFixture

@@ -216,13 +216,16 @@ Kubernetes service accounts are federated to Azure Managed Identities through th
 
 All secrets must be populated **before** application pods start.
 
+Use the same public `REGISTRY_URL` on Registry and the auth server, including any base path. Dashboard login requires the exact callback URL formed by appending `/redirect` to that base URL.
+
 > **AWS (EKS — managed by `registry-aws`):** On first install (`seed_secret = true`), `registry-aws` automatically generates all cryptographic keys and built-in database credentials using Terraform `ephemeral` resources and merges them with your `app_secrets` (IdP credentials) into AWS Secrets Manager via write-only `secret_string_wo` (nothing enters Terraform plan or state) on the first apply only; afterwards, edit the Secrets Manager JSON directly (External Secrets and Reloader roll it out). Non-sensitive domain/routing variables (`REGISTRY_URL`, `REGISTRY_CLIENT_URL`, `AUTH_SERVER_*`, `NGINX_BASE_PATH`, `MCPGW_ALLOWED_*`, `AWS_REGION`) are injected via `registry.extraEnv`. For adopted environments (`seed_secret = false`), populate the existing Secrets Manager JSON blob directly.
 
 > **Azure (AKS):** Secrets are stored as **individual secrets** in Azure Key Vault and synced via the chart's `SecretStore` and `ExternalSecret`.
 
 | Category | Keys | Notes |
 |---|---|---|
-| **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `REGISTRY_CLIENT_SECRET`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | Auto-generated on AWS when `seed_secret = true`; otherwise generate using the [Generate Secrets](generate-secrets.md) page |
+| **Crypto / Auth Tokens** | `SECRET_KEY`, `CREDS_KEY`, `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEY` | AWS generates these when `seed_secret = true`. Otherwise use the [Generate Secrets](generate-secrets.md) page. |
+| **Registry OAuth client** | `REGISTRY_CLIENT_SECRET` | AWS generates this when `seed_secret = true`. Otherwise run `openssl rand -hex 32` once and share the value across Registry, the auth server, and both workers. Blank values and the example placeholder prevent startup. |
 | **Identity Provider** | Entra ID: `AUTH_PROVIDER=entra`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, and the four `JARVIS_REGISTRY_*_GROUP_OBJECT_ID` UUIDs; or Google Workspace: `AUTH_PROVIDER=google`, `ENTRA_ENABLED=false`, `GOOGLE_ENABLED=true`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, etc. | See [Entra ID Setup](entra-id-setup.md) or [Google SSO Onboarding](runbooks/google-sso-onboarding.md) |
 | **Built-in / External Databases** | Built-in (`seed_secret = true`): `MONGODB_ADMIN_PASSWORD`, `MONGODB_KEYFILE`, `WEAVIATE_API_KEY` (auto-generated). External: `MONGO_URI`, `REDIS_URI`, `WEAVIATE_HOST`, `WEAVIATE_PORT`, `WEAVIATE_API_KEY` | See [Bring Your Own Databases](deploy-databases.md) |
 | **AgentCore / AI Foundry** *(optional)* | Foundry endpoint, project endpoint, model deployment names | Required if Azure AI Foundry or AgentCore is used as the LLM/agent backend |

@@ -4,11 +4,11 @@ This guide provides a comprehensive, step-by-step walkthrough for setting up the
 
 ## Table of Contents
 1. [Prerequisites](#1-prerequisites)
-2. [Cloning and Initial Setup](#2-cloning-and-initial-setup)
-3. [Environment Configuration](#3-environment-configuration)
+2. [Cloning and Initial Setup](#3-cloning-and-initial-setup)
+3. [Environment Configuration](#4-environment-configuration)
 4. [Starting All Services](#4-starting-all-services)
 5. [Verification and Testing](#5-verification-and-testing)
-6. [Troubleshooting](#6-troubleshooting)
+6. [Troubleshooting](#11-troubleshooting)
 
 ## 1. Prerequisites
 
@@ -92,17 +92,20 @@ which python
 ## 4. Environment Configuration
 
 ### Create Environment File
+
+This creates `.env` with separate session and OAuth credentials on first use. If the file already exists, the editor opens it with your settings intact.
+
 ```bash
-# Copy the example environment file
-cp .env.example .env
-
-# Generate a secure SECRET_KEY
-SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
-echo "Generated SECRET_KEY: $SECRET_KEY"
-
-# Open .env file for editing
+if [ ! -e .env ]; then
+  SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
+  REGISTRY_CLIENT_SECRET=$(openssl rand -hex 32)
+  sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$SECRET_KEY/" \
+      -e "s/^REGISTRY_CLIENT_SECRET=.*/REGISTRY_CLIENT_SECRET=$REGISTRY_CLIENT_SECRET/" .env.example > .env
+fi
 nano .env
 ```
+
+Services refuse to start if `REGISTRY_CLIENT_SECRET` is missing, blank, or set to the example placeholder. In that case, run `openssl rand -hex 32` and set `REGISTRY_CLIENT_SECRET` in your existing `.env` to the result.
 
 ### Configure Authentication Provider
 
@@ -117,9 +120,6 @@ AUTH_PROVIDER=entra
 ENTRA_TENANT_ID=your_tenant_id
 ENTRA_CLIENT_ID=your_client_id
 ENTRA_CLIENT_SECRET=your_client_secret
-
-# Set your generated SECRET_KEY
-SECRET_KEY=[paste-your-generated-key-here]
 ```
 
 ### Download Required Embeddings Model
@@ -140,7 +140,9 @@ ls -la ${HOME}/mcp-gateway/models/all-MiniLM-L6-v2/
 ### Create Docker Compose Override File
 
 ```bash
-cp docker-compose.override.yml.example docker-compose.override.yml
+if [ ! -e docker-compose.override.yml ]; then
+  cp docker-compose.override.yml.example docker-compose.override.yml
+fi
 
 # open docker compose override file for editing
 nano docker-compose.override.yml
@@ -370,17 +372,15 @@ podman-machine-default*  qemu        2 hours ago  Currently running  4          
 
 Follow the same steps as the Docker guide (Sections 3-8), but use Podman commands:
 
-**1. Clone and Configure (same as Section 3-4)**
+**1. Clone and Configure**
 
 ```bash
 # Clone repository
 git clone https://github.com/agentic-community/mcp-gateway-registry.git
 cd mcp-gateway-registry
-
-# Configure environment
-cp .env.example .env
-nano .env
 ```
+
+Follow [Environment Configuration](#4-environment-configuration) to create or check `.env` before starting Podman services.
 
 **2. Start Keycloak with Podman**
 
@@ -695,11 +695,9 @@ docker compose down -v
 
 # Remove Docker images (optional)
 docker system prune -a
-
-# Start fresh from Section 3
-cp .env.example .env
-cp .docker-compose.override.yml.example .docker-compose.override.yml
 ```
+
+Keep your existing `.env` and Compose override. If either file is missing, follow [Environment Configuration](#4-environment-configuration) to recreate just that file before restarting.
 
 ### View Service Status
 ```bash

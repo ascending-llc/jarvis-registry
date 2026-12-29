@@ -10,7 +10,6 @@ class AuthProviderConfig(TypedDict):
     auth_url: str
     token_url: str
     user_info_url: str
-    logout_url: str
     scopes: list[str]
     response_type: str
     grant_type: str

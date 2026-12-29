@@ -1,5 +1,6 @@
 """Resolve OAuth client metadata and enforce category-level client policy."""
 
+import hmac
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,17 @@ class ClientAuthorizationResult:
 
 def is_registry_client(client_id: str) -> bool:
     return client_id == settings.registry_app_name
+
+
+def _registry_secret_matches(client_secret: str | None) -> bool:
+    if client_secret is None:
+        return False
+    try:
+        supplied = client_secret.encode()
+    except UnicodeEncodeError:
+        # A JSON string can contain an unpaired surrogate.
+        return False
+    return hmac.compare_digest(supplied, settings.registry_client_secret.encode())
 
 
 async def resolve_client_metadata(client_id: str, store: OAuthStateStoreProtocol) -> dict[str, Any] | None:
@@ -54,7 +66,7 @@ async def resolve_authorized_client_metadata(
 ) -> ClientAuthorizationResult:
     """Authenticate a client and check its grant against its category and registration."""
     if is_registry_client(client_id):
-        credentials_valid = client_secret == settings.registry_client_secret
+        credentials_valid = _registry_secret_matches(client_secret)
         return ClientAuthorizationResult(credentials_valid, credentials_valid)
 
     static = STATIC_CLIENT_METADATA.get(client_id)

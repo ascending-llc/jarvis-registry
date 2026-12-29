@@ -30,6 +30,7 @@ os.environ["AUTH_SERVER_EXTERNAL_URL"] = "http://localhost:8888"
 os.environ["AUTH_SERVER_API_PREFIX"] = "/auth"
 os.environ["AUTH_PROVIDER"] = "entra"
 os.environ["SECRET_KEY"] = "test-secret-key-for-testing"
+os.environ["REGISTRY_CLIENT_SECRET"] = secrets.token_hex(32)
 os.environ["CREDS_KEY"] = "00" * 16
 
 _test_rsa_key = setup_test_rsa_keys()

@@ -204,14 +204,15 @@ SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
 # Replace SECRET_KEY whether it's commented (#) or not
 sed -i "s/^#*\s*SECRET_KEY=.*/SECRET_KEY=$SECRET_KEY/" .env
 
-# Verify the SECRET_KEY was set correctly
-echo "Generated SECRET_KEY: $SECRET_KEY"
+# Generate a separate credential for Registry's OAuth client
+REGISTRY_CLIENT_SECRET=$(openssl rand -hex 32)
+sed -i "s/^REGISTRY_CLIENT_SECRET=.*/REGISTRY_CLIENT_SECRET=$REGISTRY_CLIENT_SECRET/" .env
 
 # Open the file for editing
 nano .env
 ```
 
-The SECRET_KEY has been automatically generated and added to your `.env` file. This key is essential for session security between the auth-server and registry services.
+`SECRET_KEY` signs sessions. Registry uses `REGISTRY_CLIENT_SECRET` to authenticate to the auth server. The services refuse to start if the client secret is blank or still contains the example placeholder.
 
 For now, make these additional essential changes in the `.env` file:
 

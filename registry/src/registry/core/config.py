@@ -150,10 +150,6 @@ class Settings(JarvisBaseSettings):
         return self
 
     @cached_property
-    def registry_redirect_uri(self) -> str:
-        return f"{self.registry_url.rstrip('/')}/redirect"
-
-    @cached_property
     def is_local_dev(self) -> bool:
         return not Path("/app").exists()
 

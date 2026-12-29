@@ -1,12 +1,20 @@
 import io
 import logging
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from registry_pkgs.core.config import DISABLE_DOTENV_ENV_VAR, JarvisBaseSettings, MongoConfig, MongoSettings
+from registry_pkgs.core.config import (
+    DISABLE_DOTENV_ENV_VAR,
+    REGISTRY_CLIENT_SECRET_PLACEHOLDER,
+    JarvisBaseSettings,
+    MongoConfig,
+    MongoSettings,
+)
 from registry_pkgs.core.scope_groups import SCOPE_GROUP_OBJECT_ID_FIELDS, entra_scope_group_ids
 from registry_pkgs.testing.fixtures import TEST_SCOPE_GROUP_OBJECT_IDS, disable_dotenv_loading
 
@@ -38,12 +46,47 @@ def test_access_log_keeps_request_metadata_without_query(target: str, path: str)
 
 @pytest.mark.unit
 @patch.dict(os.environ, {"X_JARVIS_REGISTRY_IMPORT_CHECKS": "disabled"})
-def test_validation_disablement(caplog) -> None:
+def test_validation_disablement(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING)
 
-    JarvisBaseSettings()
+    settings = JarvisBaseSettings(registry_client_secret="")
 
+    assert settings.registry_client_secret == ""
+    assert "REGISTRY_CLIENT_SECRET validation is disabled." in caplog.text
     assert "JWT_PRIVATE_KEY and JWT_PUBLIC_KEY validation is disabled." in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", REGISTRY_CLIENT_SECRET_PLACEHOLDER, f" {REGISTRY_CLIENT_SECRET_PLACEHOLDER} "],
+)
+def test_rejects_invalid_registry_client_secret(value: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    if value is None:
+        monkeypatch.delenv("REGISTRY_CLIENT_SECRET")
+    else:
+        monkeypatch.setenv("REGISTRY_CLIENT_SECRET", value)
+
+    with pytest.raises(ValidationError) as error:
+        JarvisBaseSettings(x_jarvis_registry_import_checks="enabled")
+
+    message = error.value.errors(include_input=False)[0]["msg"]
+    assert "REGISTRY_CLIENT_SECRET" in message
+    assert "openssl rand -hex 32" in message
+    assert REGISTRY_CLIENT_SECRET_PLACEHOLDER not in message
+
+
+@pytest.mark.unit
+def test_registry_client_secret_preserves_whitespace() -> None:
+    value = f" {os.urandom(32).hex()} "
+    settings = JarvisBaseSettings(registry_client_secret=value, x_jarvis_registry_import_checks="enabled")
+    assert settings.registry_client_secret == value
+
+
+@pytest.mark.unit
+def test_registry_client_secret_placeholder_matches_env_example() -> None:
+    example = dotenv_values(Path(__file__).resolve().parents[3] / ".env.example", interpolate=False)
+    assert example["REGISTRY_CLIENT_SECRET"] == REGISTRY_CLIENT_SECRET_PLACEHOLDER
 
 
 @pytest.mark.unit
@@ -118,6 +161,20 @@ def test_jwt_token_config_carries_headless_agent_client_id_and_all_scopes() -> N
     jtc = settings.jwt_token_config
     assert jtc.headless_agent_client_id == settings.headless_agent_client_id
     assert jtc.all_scopes == frozenset(settings.scopes_list)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("base_path", "expected_path"),
+    [("", "/redirect"), ("/", "/redirect"), ("/gateway", "/gateway/redirect"), ("/gateway/", "/gateway/redirect")],
+)
+def test_registry_redirect_uri_uses_backend_url(base_path: str, expected_path: str) -> None:
+    settings = JarvisBaseSettings(
+        registry_url=f"http://localhost:7860{base_path}",
+        registry_client_url=f"http://localhost:5173{base_path}",
+        x_jarvis_registry_import_checks="disabled",
+    )
+    assert settings.registry_redirect_uri == f"http://localhost:7860{expected_path}"
 
 
 @pytest.mark.unit

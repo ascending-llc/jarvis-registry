@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from registry_pkgs.core.egress import EgressPolicy
 
 INTERACTIVE_TOKEN_CLIENT_ID = "user-generated"
+# Public example value explicitly rejected at startup.
+REGISTRY_CLIENT_SECRET_PLACEHOLDER = "use-64-char-random-hex-string"  # nosec B105
 
 # Set to "1" to stop every JarvisEnvSettings subclass from reading a `.env` file. The test suites set it
 # (registry_pkgs.testing.fixtures.disable_dotenv_loading) so a developer's local `.env` never leaks in.
@@ -437,6 +439,18 @@ class JarvisBaseSettings(MongoSettings):
         return self
 
     @model_validator(mode="after")
+    def _validate_registry_client_secret(self) -> Self:
+        if self.x_jarvis_registry_import_checks == "disabled":
+            logging.warning(
+                "REGISTRY_CLIENT_SECRET validation is disabled. This should only happen in CI import checks."
+            )
+            return self
+        value = self.registry_client_secret.strip()
+        if not value or value == REGISTRY_CLIENT_SECRET_PLACEHOLDER:
+            raise ValueError("Set REGISTRY_CLIENT_SECRET to a unique secret. Generate one with openssl rand -hex 32.")
+        return self
+
+    @model_validator(mode="after")
     def _validate_creds_key(self) -> Self:
         if self.x_jarvis_registry_import_checks == "disabled":
             logging.warning("CREDS_KEY validation is disabled. This should only happen in CI import checks.")
@@ -599,6 +613,10 @@ class JarvisBaseSettings(MongoSettings):
     @cached_property
     def registry_error_redirect(self) -> str:
         return f"{self.registry_client_url.rstrip('/')}/login"
+
+    @cached_property
+    def registry_redirect_uri(self) -> str:
+        return f"{self.registry_url.rstrip('/')}/redirect"
 
     def configure_logging(self, package_name: str) -> None:
         """

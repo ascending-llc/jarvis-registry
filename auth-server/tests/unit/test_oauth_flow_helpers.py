@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from itsdangerous import URLSafeTimedSerializer
 
+from auth_server.core.config import settings
 from auth_server.routes.oauth_flow import (
     _is_registered_redirect_uri,
     _redirect_error_to_client,
@@ -42,6 +43,32 @@ class TestIsRegisteredRedirectUri:
 
 
 class TestValidateKnownClientForRedirect:
+    async def test_registry_accepts_configured_redirect(self) -> None:
+        error = await _validate_known_client_for_redirect(
+            settings.registry_app_name, settings.registry_redirect_uri, InMemoryOAuthStateStore()
+        )
+
+        assert error is None
+
+    @pytest.mark.parametrize(
+        "redirect_uri",
+        [
+            "https://other.example/redirect",
+            "http://127.0.0.1:7860/other",
+            "http://127.0.0.1:7860/redirect?extra=1",
+            "http://127.0.0.1:7860/redirect/",
+            "http://127.0.0.1:7861/redirect",
+        ],
+    )
+    async def test_registry_requires_exact_redirect(self, redirect_uri: str) -> None:
+        with patch.object(settings, "registry_redirect_uri", "http://127.0.0.1:7860/redirect"):
+            error = await _validate_known_client_for_redirect(
+                settings.registry_app_name, redirect_uri, InMemoryOAuthStateStore()
+            )
+
+        assert error is not None
+        assert error.error == "invalid_request"
+
     async def test_unknown_client_returns_typed_invalid_client_error(self) -> None:
         error = await _validate_known_client_for_redirect(
             "unknown-client",

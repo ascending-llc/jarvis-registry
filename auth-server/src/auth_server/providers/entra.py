@@ -34,7 +34,6 @@ class EntraIdProvider(AuthProvider):
         auth_url: str,
         token_url: str,
         jwks_url: str,
-        logout_url: str,
         userinfo_url: str,
         scope_group_ids: dict[str, str],
         graph_url: str | None = None,
@@ -54,7 +53,6 @@ class EntraIdProvider(AuthProvider):
             auth_url: Authorization endpoint URL
             token_url: Token endpoint URL
             jwks_url: JWKS endpoint URL
-            logout_url: Logout endpoint URL
             userinfo_url: User info endpoint URL
             scope_group_ids: Configured group object IDs mapped to abstract scope groups.
             graph_url: Microsoft Graph API base URL (default: 'https://graph.microsoft.com')
@@ -80,7 +78,6 @@ class EntraIdProvider(AuthProvider):
         self.auth_url = auth_url
         self.token_url = token_url
         self.jwks_url = jwks_url
-        self.logout_url = logout_url
         self.userinfo_url = userinfo_url
         self.graph_url = graph_url or "https://graph.microsoft.com"
         self.m2m_scope = m2m_scope or f"{self.graph_url}/.default"
