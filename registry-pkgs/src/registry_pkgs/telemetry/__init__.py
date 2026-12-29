@@ -25,6 +25,7 @@ __all__ = [
     "LATENCY_BUCKETS",
     "WORKFLOW_LATENCY_BUCKETS",
     "SSE_STREAM_BUCKETS",
+    "SSE_FIRST_BYTE_BUCKETS",
     "track_duration",
     "create_timed_context",
     "get_trace_environment",
@@ -47,6 +48,11 @@ WORKFLOW_LATENCY_BUCKETS = [0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 1
 # on a GET) are boundaries too: a stream whose server stopped sending ends just past one. The
 # instrument is named without ``duration`` for the same reason as the workflow histograms.
 SSE_STREAM_BUCKETS = [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0]
+
+# The direct proxy's time to the first byte of an SSE stream keeps the default buckets and goes on
+# to the read timeouts: a tool call can take longer than 10s to start answering without having
+# stalled. Named without ``duration`` for the same reason as the two above.
+SSE_FIRST_BYTE_BUCKETS = [*LATENCY_BUCKETS, 30.0, 60.0, 120.0, 300.0]
 
 # OTel semantic-convention resource attribute key. Declared as a literal to avoid
 # pulling in the optional `opentelemetry-semconv` dependency.
@@ -182,6 +188,11 @@ def _metric_views() -> list[View]:
             instrument_type=Histogram,
             instrument_name="mcp_proxy_sse_stream_seconds",
             aggregation=ExplicitBucketHistogramAggregation(boundaries=SSE_STREAM_BUCKETS),
+        ),
+        View(
+            instrument_type=Histogram,
+            instrument_name="mcp_proxy_sse_first_byte_seconds",
+            aggregation=ExplicitBucketHistogramAggregation(boundaries=SSE_FIRST_BYTE_BUCKETS),
         ),
         View(
             instrument_name="*duration*",

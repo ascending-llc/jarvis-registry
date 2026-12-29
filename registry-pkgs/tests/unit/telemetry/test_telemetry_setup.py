@@ -10,6 +10,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from registry_pkgs.core.config import TelemetryConfig
 from registry_pkgs.telemetry import (
     LATENCY_BUCKETS,
+    SSE_FIRST_BYTE_BUCKETS,
     SSE_STREAM_BUCKETS,
     _metric_views,
     get_trace_environment,
@@ -29,7 +30,8 @@ def test_metric_views_give_each_sse_histogram_its_own_buckets():
 
     try:
         meter.create_histogram("mcp_proxy_sse_stream_seconds", unit="s").record(45.0)
-        meter.create_histogram("mcp_proxy_sse_first_byte_duration_seconds", unit="s").record(0.5)
+        meter.create_histogram("mcp_proxy_sse_first_byte_seconds", unit="s").record(15.0)
+        meter.create_histogram("mcp_proxy_request_duration_seconds", unit="s").record(0.5)
 
         metrics = [
             metric
@@ -39,10 +41,16 @@ def test_metric_views_give_each_sse_histogram_its_own_buckets():
         ]
         assert [metric.name for metric in metrics] == [
             "mcp_proxy_sse_stream_seconds",
-            "mcp_proxy_sse_first_byte_duration_seconds",
+            "mcp_proxy_sse_first_byte_seconds",
+            "mcp_proxy_request_duration_seconds",
         ]
         assert metrics[0].data.data_points[0].explicit_bounds == tuple(SSE_STREAM_BUCKETS)
-        assert metrics[1].data.data_points[0].explicit_bounds == tuple(LATENCY_BUCKETS)
+        assert metrics[2].data.data_points[0].explicit_bounds == tuple(LATENCY_BUCKETS)
+
+        # A first byte after 15s has a bucket of its own instead of landing in the overflow.
+        first_byte = metrics[1].data.data_points[0]
+        assert first_byte.explicit_bounds == tuple(SSE_FIRST_BYTE_BUCKETS)
+        assert first_byte.bucket_counts[SSE_FIRST_BYTE_BUCKETS.index(10.0) + 1] == 1
     finally:
         provider.shutdown()
 
@@ -182,6 +190,7 @@ class TestTelemetrySetup:
         assert [view._instrument_name for view in views] == [
             "workflow_*",
             "mcp_proxy_sse_stream_seconds",
+            "mcp_proxy_sse_first_byte_seconds",
             "*duration*",
         ]
 

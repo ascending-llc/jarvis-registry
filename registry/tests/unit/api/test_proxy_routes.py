@@ -1320,7 +1320,8 @@ class _FakeDownstream:
     """proxy_client.stream stand-in that answers each send with the next queued (status, headers).
 
     The body is buffered JSON, or an event stream when ``sse`` is set whose chunks come from
-    ``body`` (a callable returning a fresh async iterator). ``stream_error`` makes the send fail.
+    ``body`` (a callable returning a fresh async iterator). ``stream_error`` makes the send fail,
+    and ``content_type`` overrides the ``Content-Type`` of the answer.
     """
 
     def __init__(
@@ -1329,11 +1330,13 @@ class _FakeDownstream:
         sse: bool = False,
         body: Callable[[], AsyncIterator[bytes]] | None = None,
         stream_error: Exception | None = None,
+        content_type: str | None = None,
     ) -> None:
         self.statuses = list(statuses)
         self.sse = sse
         self.body = body
         self.stream_error = stream_error
+        self.content_type = content_type
         self.sent_headers: list[dict[str, str]] = []
         self.closed = 0
 
@@ -1343,7 +1346,9 @@ class _FakeDownstream:
             raise self.stream_error
         status = self.statuses.pop(0)
         downstream = self
-        response_headers = {"content-type": "text/event-stream" if self.sse else "application/json"}
+        response_headers = {
+            "content-type": self.content_type or ("text/event-stream" if self.sse else "application/json")
+        }
         if status == 401:
             response_headers["www-authenticate"] = _DOWNSTREAM_CHALLENGE
 
@@ -2257,14 +2262,20 @@ class _Clock:
 
 @pytest.fixture
 def recorded(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """The direct proxy's metric recorders as mocks: ``request``, ``tool_call``, ``server_request``, ``stream_opened``, ``stream_closed``."""
+    """The direct proxy's metric recorders as mocks: ``request``, ``tool_call``, ``server_request``, ``stream_opened``, ``first_byte``, ``stream_closed``."""
     mocks = SimpleNamespace(
-        request=Mock(), tool_call=Mock(), server_request=Mock(), stream_opened=Mock(), stream_closed=Mock()
+        request=Mock(),
+        tool_call=Mock(),
+        server_request=Mock(),
+        stream_opened=Mock(),
+        first_byte=Mock(),
+        stream_closed=Mock(),
     )
     monkeypatch.setattr(proxy_routes, "record_proxy_request", mocks.request)
     monkeypatch.setattr(proxy_routes, "record_proxy_tool_call", mocks.tool_call)
     monkeypatch.setattr(proxy_routes, "record_server_request", mocks.server_request)
     monkeypatch.setattr(proxy_routes, "record_sse_stream_opened", mocks.stream_opened)
+    monkeypatch.setattr(proxy_routes, "record_sse_stream_first_byte", mocks.first_byte)
     monkeypatch.setattr(proxy_routes, "record_sse_stream_closed", mocks.stream_closed)
     return mocks
 
@@ -2310,6 +2321,12 @@ async def _post(
 async def _drain(stream: AsyncIterator[bytes]) -> None:
     async for _ in stream:
         pass
+
+
+async def _no_chunks() -> AsyncIterator[bytes]:
+    """A body with nothing in it: the server sends its headers and closes."""
+    return
+    yield
 
 
 class TestPostProxyMetrics:
@@ -2990,14 +3007,14 @@ class TestSseStreamMetrics:
         recorded.stream_closed.assert_not_called()
 
         assert [chunk async for chunk in stream] == [_SSE_EVENT * 2]
-        # (how it ended, seconds since the send, seconds until the first byte, bytes relayed)
+        # (how it ended, seconds since the send, bytes relayed)
         assert recorded.stream_closed.call_args.args == (
             *_STREAM_LABELS[handler],
             SseStreamEnd.EOF,
             9.0,
-            2.0,
             3 * len(_SSE_EVENT),
         )
+        assert recorded.first_byte.call_args.args == (*_STREAM_LABELS[handler], 2.0)
 
     @pytest.mark.parametrize("handler", ["POST", "GET"])
     @pytest.mark.parametrize("disconnect", ["closed", "cancelled"])
@@ -3072,3 +3089,105 @@ class TestSseStreamMetrics:
         # Never relayed, so never active either: nothing is left to come back down.
         recorded.stream_opened.assert_not_called()
         recorded.stream_closed.assert_not_called()
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    async def test_first_byte_is_observed_as_it_arrives(self, recorded, monkeypatch, handler):
+        clock = _Clock()
+        monkeypatch.setattr(proxy_routes, "perf_counter", clock)
+
+        async def body() -> AsyncIterator[bytes]:
+            clock.advance(15.0)  # the server takes this long to start answering
+            yield _SSE_EVENT
+
+        response = await _sse_stream(handler, _FakeDownstream(200, sse=True, body=body))
+        assert await response.body_iterator.__anext__() == _SSE_EVENT
+
+        # The stream is still open, and the wait is already on record.
+        assert recorded.first_byte.call_args.args == (*_STREAM_LABELS[handler], 15.0)
+        recorded.stream_closed.assert_not_called()
+
+        clock.advance(3600.0)  # it then stays open for another hour
+        await _drain(response.body_iterator)
+        assert recorded.first_byte.call_count == 1
+        assert recorded.stream_closed.call_args.args == (
+            *_STREAM_LABELS[handler],
+            SseStreamEnd.EOF,
+            3615.0,
+            len(_SSE_EVENT),
+        )
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    async def test_empty_stream_has_no_first_byte(self, recorded, handler):
+        response = await _sse_stream(handler, _FakeDownstream(200, sse=True, body=_no_chunks))
+        await _drain(response.body_iterator)
+
+        # The stream itself still counts.
+        assert recorded.stream_opened.call_count == 1
+        assert recorded.stream_closed.call_args.args == (*_STREAM_LABELS[handler], SseStreamEnd.EOF, ANY, 0)
+        recorded.first_byte.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("status", "body", "outcome"),
+        [
+            (405, b"", ProxyOutcome.SUCCESS),  # all a server without a GET stream answers
+            (503, b'{"detail":"Service Unavailable"}', ProxyOutcome.FAILURE),
+            (200, b'{"jsonrpc":"2.0","id":1,"result":{}}', ProxyOutcome.SUCCESS),
+        ],
+    )
+    async def test_get_answer_that_is_not_a_stream_is_not_counted(self, recorded, status, body, outcome):
+        async def chunks() -> AsyncIterator[bytes]:
+            if body:
+                yield body
+
+        response = await _sse_stream("GET", _FakeDownstream(status, body=chunks))
+        relayed = [chunk async for chunk in response.body_iterator]
+
+        assert response.status_code == status
+        assert b"".join(relayed) == body
+        # Relayed as ever, the request included, but it never was a stream.
+        assert recorded.request.call_args.args == ("github", "GET", "none", outcome, ANY)
+        recorded.stream_opened.assert_not_called()
+        recorded.first_byte.assert_not_called()
+        recorded.stream_closed.assert_not_called()
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    @pytest.mark.parametrize("status", [405, 503])
+    async def test_error_status_is_not_a_stream_even_as_an_event_stream(self, recorded, handler, status):
+        response = await _sse_stream(handler, _FakeDownstream(status, sse=True))
+        await _drain(response.body_iterator)
+
+        recorded.stream_opened.assert_not_called()
+        recorded.first_byte.assert_not_called()
+        recorded.stream_closed.assert_not_called()
+
+    @pytest.mark.parametrize("handler", ["POST", "GET"])
+    async def test_event_stream_with_parameters_in_its_content_type_is_counted(self, recorded, handler):
+        response = await _sse_stream(handler, _FakeDownstream(200, content_type="text/event-stream; charset=utf-8"))
+        await _drain(response.body_iterator)
+
+        assert recorded.stream_opened.call_args.args == _STREAM_LABELS[handler]
+        assert recorded.first_byte.call_args.args[:3] == _STREAM_LABELS[handler]
+        assert recorded.stream_closed.call_args.args == (
+            *_STREAM_LABELS[handler],
+            SseStreamEnd.EOF,
+            ANY,
+            len(_SSE_EVENT),
+        )
+
+
+@pytest.mark.parametrize(
+    ("status", "content_type", "is_stream"),
+    [
+        (200, "text/event-stream", True),
+        (200, "text/event-stream; charset=utf-8", True),
+        (200, "Text/Event-Stream; charset=UTF-8", True),
+        (200, "", False),
+        (200, "application/json", False),
+        (200, "application/x-ndjson; note=text/event-stream", False),
+        (302, "text/event-stream", False),
+        (405, "text/event-stream", False),
+        (503, "text/event-stream", False),
+    ],
+)
+def test_is_event_stream_reads_the_media_type_and_the_status(status, content_type, is_stream):
+    assert proxy_routes._is_event_stream(status, content_type) is is_stream

@@ -279,13 +279,27 @@ def record_sse_stream_opened(server_name: str, http_method: str, mcp_method: str
     )
 
 
+def record_sse_stream_first_byte(server_name: str, http_method: str, mcp_method: str, seconds: float) -> None:
+    """
+    Record how long after the send of the request the first body byte of an SSE stream arrived.
+
+    Called as the first byte is relayed rather than when the stream ends, so that a stream which
+    stays open for long still shows its first-byte time.
+
+    Requires this metric in config:
+    - histogram: mcp_proxy_sse_first_byte_seconds
+    """
+    metrics.record_histogram(
+        "mcp_proxy_sse_first_byte_seconds", seconds, _sse_stream_labels(server_name, http_method, mcp_method)
+    )
+
+
 def record_sse_stream_closed(
     server_name: str,
     http_method: str,
     mcp_method: str,
     end: SseStreamEnd,
     duration_seconds: float,
-    first_byte_seconds: float | None,
     response_bytes: int,
 ) -> None:
     """
@@ -294,15 +308,13 @@ def record_sse_stream_closed(
 
     ``end`` says how it ended: the server closed it (``eof``), the client went away
     (``client_disconnect``), the proxy's read timeout ran out (``idle_timeout``) or reading it
-    failed (``error``). The duration counts from the send of the request. ``first_byte_seconds`` is
-    ``None`` when no body byte arrived, and left out then.
+    failed (``error``). The duration counts from the send of the request.
 
     Requires these metrics in config:
     - up_down_counter: mcp_proxy_sse_streams_active
     - counter: mcp_proxy_sse_streams_total
     - counter: mcp_proxy_sse_response_bytes_total
     - histogram: mcp_proxy_sse_stream_seconds
-    - histogram: mcp_proxy_sse_first_byte_duration_seconds
     """
     attributes = _sse_stream_labels(server_name, http_method, mcp_method)
 
@@ -310,8 +322,6 @@ def record_sse_stream_closed(
     metrics.record_counter("mcp_proxy_sse_streams_total", 1, {**attributes, "end": end.value})
     metrics.record_counter("mcp_proxy_sse_response_bytes_total", response_bytes, attributes)
     metrics.record_histogram("mcp_proxy_sse_stream_seconds", duration_seconds, {**attributes, "end": end.value})
-    if first_byte_seconds is not None:
-        metrics.record_histogram("mcp_proxy_sse_first_byte_duration_seconds", first_byte_seconds, attributes)
 
 
 def record_auth_request(

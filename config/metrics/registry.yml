@@ -159,8 +159,9 @@ histograms:
     capture: true
 
   # Direct MCP proxy: time from sending the request until the first body byte of an SSE stream
-  # (labels: server_name, http_method, mcp_method)
-  - name: mcp_proxy_sse_first_byte_duration_seconds
+  # (labels: server_name, http_method, mcp_method). Buckets: SSE_FIRST_BYTE_BUCKETS in
+  # registry_pkgs.telemetry.
+  - name: mcp_proxy_sse_first_byte_seconds
     description: Time until the first byte of an SSE response the direct MCP proxy relayed
     unit: "s"
     capture: true

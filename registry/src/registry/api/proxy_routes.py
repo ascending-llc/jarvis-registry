@@ -48,6 +48,7 @@ from registry.utils.otel_metrics import (
     record_proxy_tool_call,
     record_server_request,
     record_sse_stream_closed,
+    record_sse_stream_first_byte,
     record_sse_stream_opened,
 )
 from registry_pkgs.core import a2a_http
@@ -377,6 +378,12 @@ def _relayed_outcome(status_code: int) -> ProxyOutcome:
     return ProxyOutcome.SUCCESS if status_code < HTTPStatus.BAD_REQUEST else ProxyOutcome.FAILURE
 
 
+def _is_event_stream(status_code: int, content_type: str) -> bool:
+    """Whether the server answered with an SSE stream: a success of media type ``text/event-stream``."""
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return HTTPStatus.OK <= status_code < HTTPStatus.MULTIPLE_CHOICES and media_type == "text/event-stream"
+
+
 def _bounded_mcp_method(mcp_method: str) -> str:
     """The JSON-RPC method as a label, kept to the request methods the MCP spec defines."""
     return mcp_method if mcp_method in SPEC_CLIENT_METHODS else _UNRECOGNIZED_LABEL
@@ -437,9 +444,10 @@ class _ProxyRequestMetrics:
 class _SseStreamMetrics:
     """Metrics for one SSE response the direct proxy relays: a POST's answer, or the GET event stream.
 
-    Created when the request is sent, so first byte and duration count from there. A stream counts
-    as active only once the proxy has begun relaying it, which a buffered response never reaches,
-    and ``stream_sse`` closes it again on every exit.
+    Created when the request is sent, so first byte and duration count from there. The response only
+    counts as a stream once the proxy has begun relaying it and it is a successful event stream
+    (``opened``): a buffered response, or an error the server sent in place of a stream, never
+    does. ``stream_sse`` closes it again on every exit.
     """
 
     def __init__(self, *, server_name: str, http_method: str, mcp_method: str) -> None:
@@ -447,28 +455,38 @@ class _SseStreamMetrics:
         self._http_method = http_method
         self._mcp_method = mcp_method
         self._sent_at = perf_counter()
-        self._first_byte_at: float | None = None
+        self._is_stream = False
+        self._first_byte_seen = False
         self._response_bytes = 0
 
-    def opened(self) -> None:
-        """The proxy has begun relaying the response to the client."""
-        record_sse_stream_opened(self._server_name, self._http_method, self._mcp_method)
+    def opened(self, status_code: int, content_type: str) -> None:
+        """The proxy has begun relaying the response; it counts as a stream from here on if it is one."""
+        self._is_stream = _is_event_stream(status_code, content_type)
+        if self._is_stream:
+            record_sse_stream_opened(self._server_name, self._http_method, self._mcp_method)
 
     def relayed(self, chunk: bytes) -> None:
-        """A chunk is on its way to the client; the first one is the stream's first byte."""
-        if self._first_byte_at is None:
-            self._first_byte_at = perf_counter()
+        """A chunk is on its way to the client. The first byte is observed as it arrives, not at the
+        close, which can be minutes away."""
+        if not self._is_stream:
+            return
+        if chunk and not self._first_byte_seen:
+            self._first_byte_seen = True
+            record_sse_stream_first_byte(
+                self._server_name, self._http_method, self._mcp_method, perf_counter() - self._sent_at
+            )
         self._response_bytes += len(chunk)
 
     def closed(self, end: SseStreamEnd) -> None:
         """Record the stream under ``end``; it no longer counts as active."""
+        if not self._is_stream:
+            return
         record_sse_stream_closed(
             self._server_name,
             self._http_method,
             self._mcp_method,
             end,
             perf_counter() - self._sent_at,
-            None if self._first_byte_at is None else self._first_byte_at - self._sent_at,
             self._response_bytes,
         )
 
@@ -664,7 +682,7 @@ async def _forward_to_downstream(
                 outcome = ProxyOutcome.FAILURE
                 end = SseStreamEnd.ERROR
                 try:
-                    stream.opened()
+                    stream.opened(backend_response.status_code, backend_content_type)
                     async for chunk in backend_response.aiter_bytes():
                         stream.relayed(chunk)
                         yield chunk
@@ -1562,7 +1580,8 @@ async def dynamic_mcp_get_proxy(
             async def stream_sse():
                 end = SseStreamEnd.ERROR
                 try:
-                    stream.opened()
+                    # Whatever the server answered is relayed as is; only an actual event stream counts.
+                    stream.opened(backend_response.status_code, backend_response.headers.get("content-type", ""))
                     # NOTE: Every chunk-reading has a 5 min timeout.
                     async for chunk in backend_response.aiter_bytes():
                         stream.relayed(chunk)
