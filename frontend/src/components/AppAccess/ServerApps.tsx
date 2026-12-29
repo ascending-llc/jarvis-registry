@@ -136,7 +136,7 @@ export default function ServerApps({ path, title, disabled }: ServerAppsProps) {
   const apps = clients?.filter(client => hasServerAccess(client, path));
   const busy = action?.state === 'busy';
 
-  // 授权接口返回所有应用和资源，等页面底部的按钮可见时再加载数量。
+  // The consent API returns every app and resource, so load the count only once this button at the page bottom is visible.
   useEffect(() => {
     if (!buttonRef.current || !('IntersectionObserver' in window)) return;
     const observer = new IntersectionObserver(([entry]) => {
@@ -170,7 +170,7 @@ export default function ServerApps({ path, title, disabled }: ServerAppsProps) {
         toastOptions,
       );
     } catch {
-      // 请求中断时服务端可能已经完成撤销，先核对剩余授权再允许重试。
+      // The server may have completed the revoke even if the request was interrupted, so check the remaining approvals before allowing a retry.
       try {
         const latest = await listConsentClients();
         setClients(latest);

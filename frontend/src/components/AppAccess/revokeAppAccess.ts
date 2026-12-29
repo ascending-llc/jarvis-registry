@@ -7,7 +7,7 @@ export interface RevokeOutcome {
   removed: ConsentClient[];
 }
 
-// 重试只包含先前确认过且仍有授权的应用，避免撤销用户在其他窗口新连接的应用。
+// Retry only apps the user already confirmed that still have approvals, so apps newly connected in another window are not revoked.
 export async function revokeAppAccess(clients: ConsentClient[], retry: boolean): Promise<RevokeOutcome> {
   const results: ClientRevokeResult[] = [];
   try {
@@ -20,7 +20,7 @@ export async function revokeAppAccess(clients: ConsentClient[], retry: boolean):
       }
     }
   } catch {
-    // 服务端可能在批处理过程中断，只有重读成功后才能判断哪些授权还在。
+    // The server may have stopped partway through the batch; only a successful re-read shows which approvals remain.
     const remaining = new Set((await listConsentClients()).map(client => client.clientId));
     return {
       pending: clients.filter(client => remaining.has(client.clientId)),

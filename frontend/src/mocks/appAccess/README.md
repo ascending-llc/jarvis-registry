@@ -1,20 +1,20 @@
-# 本地预览应用授权
+# Preview app access locally
 
-在 `frontend/` 下运行 `VITE_MOCK_APP_ACCESS=true npm start`，打开 [本地首页](http://localhost:5173/)。也可以在 `frontend/.env.development.local` 中设置 `VITE_MOCK_APP_ACCESS=true`，再运行 `npm start`。页面上方的 `Local preview` 表明当前使用模拟数据。
+From `frontend/`, run `VITE_MOCK_APP_ACCESS=true npm start` and open the [local home page](http://localhost:5173/). Alternatively, set `VITE_MOCK_APP_ACCESS=true` in `frontend/.env.development.local` and run `npm start`. The `Local preview` label at the top of the page means mock data is in use.
 
-- 在 [MCP 详情页](http://localhost:5173/server-edit?id=aws&isReadOnly=true) 或 [编辑页](http://localhost:5173/server-edit?id=aws) 底部打开 **My apps**。撤销 Cursor 对 AWS 的访问后，返回首页进入 GitHub，仍可看到 Cursor 的授权。
-- AWS 和 GitHub 使用 OAuth。[Time](http://localhost:5173/server-edit?id=time) 默认使用 No Auth。应用授权与服务器的认证方式无关，所有已有服务器都会显示 **My apps**。
-- 在首页左下角用户菜单中选择 **Revoke all app access**。点 **View details** 可区分同名的客户端。全部撤销后，再次打开菜单中的同一项可查看空状态。
+- Open **My apps** at the bottom of the [MCP detail page](http://localhost:5173/server-edit?id=aws&isReadOnly=true) or the [edit page](http://localhost:5173/server-edit?id=aws). After you revoke Cursor's access to AWS, go back to the home page and open GitHub: Cursor's approval is still there.
+- AWS and GitHub use OAuth. [Time](http://localhost:5173/server-edit?id=time) defaults to No Auth. App approvals don't depend on how a server authenticates, so every existing server shows **My apps**.
+- Select **Revoke all app access** in the user menu at the bottom left of the home page. Click **View details** to tell apart clients with the same name. After revoking everything, open the same menu item again to see the empty state.
 
-预览会在浏览器内存中保存授权变化，刷新页面即可重置。可在页面地址中加入 `mockState` 参数后重新加载。
+The preview keeps approval changes in browser memory; refresh the page to reset them. To try a scenario below, add the `mockState` parameter to the page URL and reload.
 
-| 预览场景 | 交互 |
+| Scenario | Interaction |
 | --- | --- |
-| [空列表](http://localhost:5173/server-edit?id=aws&mockState=empty) | 打开 My apps 查看无授权状态 |
-| [持续加载](http://localhost:5173/server-edit?id=aws&mockState=loading) | 打开 My apps 查看骨架屏，移除参数后刷新即可恢复 |
-| [读取失败](http://localhost:5173/server-edit?id=aws&mockState=error) | 第一次读取失败，点 Try again 恢复 |
-| [单项撤销失败](http://localhost:5173/server-edit?id=aws&mockState=revokeError) | 首次确认撤销失败，点 Retry 重试 |
-| [全部撤销中断](http://localhost:5173/?mockState=partial) | 全部撤销后剩余两个应用，点 Try again 仅重试剩余授权 |
-| [仅交互式令牌](http://localhost:5173/?mockState=tokens) | 全部撤销只清除资源授权，令牌仍有效 |
+| [Empty list](http://localhost:5173/server-edit?id=aws&mockState=empty) | Open My apps to see the state with no approvals |
+| [Endless loading](http://localhost:5173/server-edit?id=aws&mockState=loading) | Open My apps to see the skeleton; remove the parameter and refresh to recover |
+| [Load failure](http://localhost:5173/server-edit?id=aws&mockState=error) | The first load fails; click Try again to recover |
+| [Single revoke failure](http://localhost:5173/server-edit?id=aws&mockState=revokeError) | The first confirmed revoke fails; click Retry to try again |
+| [Revoke all interrupted](http://localhost:5173/?mockState=partial) | Two apps remain after revoking all; Try again retries only the remaining approvals |
+| [Interactive tokens only](http://localhost:5173/?mockState=tokens) | Revoking all clears only the resource approvals; the tokens stay valid |
 
-开关仅在 Vite 开发模式生效。共享 HTTP 客户端会在本地处理请求，未模拟的操作会返回错误。恢复联调时，移除开关或设为 `false`，再重启开发服务。旧授权页面的 `VITE_MOCK_CONSENT_API` 开关独立生效。
+The switch only works in Vite development mode. The shared HTTP client handles requests locally, and actions that aren't mocked return an error. To go back to the real backend, remove the switch or set it to `false`, then restart the dev server. The older consent pages' `VITE_MOCK_CONSENT_API` switch works independently.

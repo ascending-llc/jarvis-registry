@@ -72,7 +72,7 @@ export async function revokeApps(body: { all: true } | { clientIds: string[] }) 
     }
     return { clientId, status: found ? 'revoked' : 'not_found' };
   });
-  // 模拟部分授权已删除后请求中断，由界面重新读取剩余授权。
+  // Simulate a request interrupted after some approvals were deleted; the UI re-reads what remains.
   if (failBatch) {
     failBatch = false;
     throw new Error('The request was interrupted.');

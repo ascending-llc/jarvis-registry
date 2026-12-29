@@ -28,7 +28,7 @@ const responses: Record<string, unknown> = {
   },
 };
 
-// 预览时所有未模拟的操作都在本地失败，避免把写请求转发给真实服务。
+// In preview, every action that is not mocked fails locally, so writes are never forwarded to a real service.
 function respond({ method, url = '', data }: InternalAxiosRequestConfig) {
   if (method === 'get') {
     if (url === API.getConsentClients) return listClients();

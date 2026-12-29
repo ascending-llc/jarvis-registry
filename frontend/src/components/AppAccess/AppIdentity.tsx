@@ -21,7 +21,7 @@ export function Registration({ client, compact }: { client: ConsentClient; compa
 }
 
 export function AppIcon({ client, small }: { client: ConsentClient; small?: boolean }) {
-  // 名称匹配仅用于展示图标，授权范围由 API 的类别和标志决定。
+  // Name matching only picks the icon; the API's category and flags determine what access the app has.
   const name = appName(client).toLowerCase();
   const size = small ? 'h-3.5 w-3.5' : 'h-5 w-5';
   let color = 'bg-[var(--jarvis-border)] text-[var(--jarvis-muted)]';
