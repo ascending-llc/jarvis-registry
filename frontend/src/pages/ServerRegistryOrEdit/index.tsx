@@ -5,6 +5,7 @@ import { HiOutlineShare } from 'react-icons/hi2';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import McpIcon from '@/assets/McpIcon';
+import ServerApps from '@/components/AppAccess/ServerApps';
 import FederationNotice from '@/components/FederationNotice';
 import ShareModal from '@/components/ShareModal';
 import { useGlobal } from '@/contexts/GlobalContext';
@@ -13,6 +14,7 @@ import SERVICES from '@/services';
 import type { GetServersDetailResponse, Server } from '@/services/server/type';
 import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
+import { isEscapeForPage } from '@/utils/isEscapeForPage';
 import MainConfigForm from './MainConfigForm';
 import McpPlaygroundModal from './McpPlaygroundModal';
 import type { AuthenticationConfig as AuthConfigType, ServerConfig } from './types';
@@ -160,7 +162,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (isEscapeForPage(e)) {
         goBack();
       }
     };
@@ -384,7 +386,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
         />
       )}
       <div className='h-full overflow-y-auto custom-scrollbar -mr-4 sm:-mr-6 lg:-mr-8'>
-        <div className='mx-auto flex min-h-full w-3/4 flex-col rounded-lg bg-[var(--jarvis-card)]'>
+        <div className='mx-auto flex min-h-full w-full flex-col rounded-lg bg-[var(--jarvis-card)] lg:w-3/4'>
           {/* Header */}
           <div className='flex items-center gap-4 border-b border-[color:var(--jarvis-border)] px-6 py-6'>
             <div className='flex items-center justify-center rounded-xl bg-[var(--jarvis-primary-soft)] p-3'>
@@ -438,7 +440,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
           </div>
           {/* Footer */}
           <div className='flex flex-wrap items-center justify-between gap-4 border-t border-[color:var(--jarvis-border)] px-6 py-4'>
-            <div className='flex items-center gap-3'>
+            <div className='flex flex-wrap items-center gap-2'>
               {isEditMode && !isReadOnly && serverDetail?.permissions?.DELETE && (
                 <button
                   aria-label='Delete MCP server'
@@ -458,6 +460,19 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                 >
                   <HiOutlineShare className='h-4 w-4' />
                 </button>
+              )}
+              {isEditMode && serverDetail && (
+                <>
+                  {(serverDetail.permissions?.SHARE || (!isReadOnly && serverDetail.permissions?.DELETE)) && (
+                    <span aria-hidden='true' className='mx-0.5 h-5 w-px bg-[var(--jarvis-border-strong)]' />
+                  )}
+                  <ServerApps
+                    key={serverDetail.path}
+                    path={serverDetail.path}
+                    title={serverDetail.title}
+                    disabled={loading || loadingDetail}
+                  />
+                </>
               )}
             </div>
             <div className='flex gap-3'>

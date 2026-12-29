@@ -56,6 +56,12 @@ const ResourceConsentPage: React.FC<ResourceConsentPageProps> = ({
       setClientBranding(result.client_branding);
       setApproved(true);
     } catch (err) {
+      if (err && typeof err === 'object' && 'httpStatus' in err && err.httpStatus === 409) {
+        setError(
+          getErrorDetail(err) || "This app's access was revoked. Reconnect it from your AI app, then try again.",
+        );
+        return;
+      }
       setError('Authorization failed. Please retry your request.');
       setErrorDetails(getErrorDetail(err));
     } finally {

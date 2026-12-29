@@ -1,6 +1,7 @@
 const BASE_URL = '/api/v1';
 const AUTH_BASE_URL = '/api/auth';
 const MCP_BASE_URL = `${BASE_URL}/mcp`;
+const CONSENT_CLIENTS_URL = `${BASE_URL}/consents/clients`;
 const SERVER_BASE_URL = `${BASE_URL}/servers`;
 const AGENT_BASE_URL = `${BASE_URL}/agents`;
 const FEDERATION_BASE_URL = `${BASE_URL}/federations`;
@@ -41,6 +42,11 @@ const API = {
   getAgentConsent: (nonce: string) => `${MCP_BASE_URL}/consent/agent?nonce=${encodeURIComponent(nonce)}`,
   approveAgentConsent: `${MCP_BASE_URL}/consent/agent`,
   denyAgentConsent: `${MCP_BASE_URL}/consent/agent/deny`,
+
+  getConsentClients: CONSENT_CLIENTS_URL,
+  revokeConsentClients: `${CONSENT_CLIENTS_URL}/revoke`,
+  revokeClientResources: (clientId: string) =>
+    `${CONSENT_CLIENTS_URL}/${encodeURIComponent(clientId)}/resources/revoke`,
 
   // server
   getSearch: `${BASE_URL}/search`,
