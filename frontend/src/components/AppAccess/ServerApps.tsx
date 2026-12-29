@@ -34,6 +34,17 @@ interface AppRowProps {
 function AppRow({ client, state, disabled, onAsk, onCancel, onRevoke }: AppRowProps) {
   const { clientId, category } = client;
   const name = appName(client);
+  const revokeRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const cancelled = useRef(false);
+
+  // Asking and cancelling swap the focused button for another one, so move focus along with it.
+  useEffect(() => {
+    if (state === 'confirm') cancelRef.current?.focus();
+    else if (state === null && cancelled.current) revokeRef.current?.focus();
+    cancelled.current = false;
+  }, [state]);
+
   return (
     <li className='flex items-start gap-3 px-2 py-4'>
       <AppIcon client={client} />
@@ -61,7 +72,11 @@ function AppRow({ client, state, disabled, onAsk, onCancel, onRevoke }: AppRowPr
             <div className='flex items-center gap-1 text-[13px]'>
               <button
                 type='button'
-                onClick={onCancel}
+                ref={cancelRef}
+                onClick={() => {
+                  cancelled.current = true;
+                  onCancel();
+                }}
                 className='rounded-md px-2 py-1.5 text-[var(--jarvis-muted)] hover:bg-[var(--jarvis-border)]'
               >
                 Cancel
@@ -79,6 +94,7 @@ function AppRow({ client, state, disabled, onAsk, onCancel, onRevoke }: AppRowPr
             state !== 'failed' && (
               <button
                 type='button'
+                ref={revokeRef}
                 disabled={disabled}
                 aria-label={`Revoke ${name}`}
                 onClick={onAsk}
@@ -130,7 +146,7 @@ export default function ServerApps({ path, title, disabled }: ServerAppsProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [visible, setVisible] = useState(false);
-  const { clients, setClients, loadFailed, reload } = useConsentClients(visible || open);
+  const { clients, setClients, loadFailed, refresh, reload } = useConsentClients(visible || open);
   const [action, setAction] = useState<Action | null>(null);
   const [removed, setRemoved] = useState(false);
   const apps = clients?.filter(client => hasServerAccess(client, path));
@@ -147,6 +163,11 @@ export default function ServerApps({ path, title, disabled }: ServerAppsProps) {
     observer.observe(buttonRef.current);
     return () => observer.disconnect();
   }, []);
+
+  const openDrawer = () => {
+    setOpen(true);
+    refresh();
+  };
 
   const close = () => {
     if (busy) return;
@@ -198,7 +219,7 @@ export default function ServerApps({ path, title, disabled }: ServerAppsProps) {
         aria-expanded={open}
         title="Apps you've approved to use this server"
         disabled={disabled}
-        onClick={() => setOpen(true)}
+        onClick={openDrawer}
       >
         <ComputerDesktopIcon className='h-4 w-4' />
         My apps
