@@ -1,5 +1,6 @@
 ---
 applyTo: "**"
+excludeAgent: "code-review"
 ---
 
 # Jarvis Registry Agent/MCP Gateway
