@@ -264,7 +264,7 @@ All methods are safe - they swallow exceptions and log warnings to prevent appli
 1. **Config Loading**: At module import time, the YAML config is loaded
 2. **Metric Registration**: Metrics with `capture: true` are registered with OpenTelemetry
 3. **Recording**: Domain functions call `metrics.record_counter()` / `metrics.record_histogram()`
-4. **Graceful Degradation**: If a metric isn't registered (config missing, `capture: false`), the call is a silent no-op
+4. **Graceful Degradation**: A missing metric triggers one warning per name per client. Metrics disabled with `capture: false` stay silent.
 
 ```
 YAML Config                    Service Module                 Decorators/Code

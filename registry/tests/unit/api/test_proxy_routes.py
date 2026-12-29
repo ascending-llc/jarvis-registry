@@ -3152,19 +3152,37 @@ class TestSseStreamMetrics:
 
     @pytest.mark.parametrize("handler", ["POST", "GET"])
     @pytest.mark.parametrize("status", [405, 503])
-    async def test_error_status_is_not_a_stream_even_as_an_event_stream(self, recorded, handler, status):
+    async def test_error_status_is_not_a_stream_even_as_an_event_stream(
+        self, recorded: SimpleNamespace, handler: str, status: int
+    ) -> None:
         response = await _sse_stream(handler, _FakeDownstream(status, sse=True))
-        await _drain(response.body_iterator)
 
+        assert response.status_code == status
+        assert [chunk async for chunk in response.body_iterator] == [_SSE_EVENT]
+        recorded.stream_opened.assert_not_called()
+        recorded.first_byte.assert_not_called()
+        recorded.stream_closed.assert_not_called()
+
+    @pytest.mark.parametrize("content_type", ['application/json; note="text/event-stream"', "text/event-stream-extra"])
+    async def test_post_buffers_non_sse_media_types(self, recorded: SimpleNamespace, content_type: str) -> None:
+        downstream = _FakeDownstream(200, content_type=content_type)
+        response = await _post(downstream, _rpc("tools/call"))
+
+        assert response.status_code == 200
+        assert response.body == b'{"jsonrpc":"2.0","id":1,"result":{}}'
+        assert downstream.closed == 1
         recorded.stream_opened.assert_not_called()
         recorded.first_byte.assert_not_called()
         recorded.stream_closed.assert_not_called()
 
     @pytest.mark.parametrize("handler", ["POST", "GET"])
-    async def test_event_stream_with_parameters_in_its_content_type_is_counted(self, recorded, handler):
-        response = await _sse_stream(handler, _FakeDownstream(200, content_type="text/event-stream; charset=utf-8"))
-        await _drain(response.body_iterator)
+    @pytest.mark.parametrize("content_type", ["text/event-stream; charset=utf-8", "Text/Event-Stream; charset=UTF-8"])
+    async def test_event_stream_with_parameters_in_its_content_type_is_counted(
+        self, recorded: SimpleNamespace, handler: str, content_type: str
+    ) -> None:
+        response = await _sse_stream(handler, _FakeDownstream(200, sse=True, content_type=content_type))
 
+        assert [chunk async for chunk in response.body_iterator] == [_SSE_EVENT]
         assert recorded.stream_opened.call_args.args == _STREAM_LABELS[handler]
         assert recorded.first_byte.call_args.args[:3] == _STREAM_LABELS[handler]
         assert recorded.stream_closed.call_args.args == (

@@ -378,10 +378,13 @@ def _relayed_outcome(status_code: int) -> ProxyOutcome:
     return ProxyOutcome.SUCCESS if status_code < HTTPStatus.BAD_REQUEST else ProxyOutcome.FAILURE
 
 
+def _has_event_stream_media_type(content_type: str) -> bool:
+    return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
 def _is_event_stream(status_code: int, content_type: str) -> bool:
-    """Whether the server answered with an SSE stream: a success of media type ``text/event-stream``."""
-    media_type = content_type.split(";", 1)[0].strip().lower()
-    return HTTPStatus.OK <= status_code < HTTPStatus.MULTIPLE_CHOICES and media_type == "text/event-stream"
+    """Relay SSE bodies regardless of status, but count only successful streams in the metrics."""
+    return HTTPStatus.OK <= status_code < HTTPStatus.MULTIPLE_CHOICES and _has_event_stream_media_type(content_type)
 
 
 def _bounded_mcp_method(mcp_method: str) -> str:
@@ -623,7 +626,7 @@ async def _forward_to_downstream(
             is_retry = True
 
         backend_content_type = backend_response.headers.get("content-type", "")
-        is_stream = "text/event-stream" in backend_content_type
+        is_stream = _has_event_stream_media_type(backend_content_type)
 
         try:
             logger.debug(f"Backend: status={backend_response.status_code}, content-type={backend_content_type}")

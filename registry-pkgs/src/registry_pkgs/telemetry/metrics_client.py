@@ -110,6 +110,8 @@ class OTelMetricsClient:
             self._counters: dict[str, Counter] = {}
             self._up_down_counters: dict[str, UpDownCounter] = {}
             self._histograms: dict[str, Histogram] = {}
+            # Suppress missing-metric warnings for disabled names and names already reported.
+            self._disabled_or_warned: set[str] = set()
             # Deferred histogram configs for lazy creation after MeterProvider is set
             self._histogram_configs: dict[str, dict[str, str]] = {}
 
@@ -144,6 +146,7 @@ class OTelMetricsClient:
         for counter_def in config.get("counters", []):
             # Skip if capture is explicitly set to false
             if not counter_def.get("capture", True):
+                self._disabled_or_warned.add(counter_def["name"])
                 logger.debug(f"Skipping counter '{counter_def['name']}' (capture=false)")
                 continue
 
@@ -156,6 +159,7 @@ class OTelMetricsClient:
         for histogram_def in config.get("histograms", []):
             # Skip if capture is explicitly set to false
             if not histogram_def.get("capture", True):
+                self._disabled_or_warned.add(histogram_def["name"])
                 logger.debug(f"Skipping histogram '{histogram_def['name']}' (capture=false)")
                 continue
 
@@ -172,6 +176,7 @@ class OTelMetricsClient:
         for up_down_def in config.get("up_down_counters", []):
             # Skip if capture is explicitly set to false
             if not up_down_def.get("capture", True):
+                self._disabled_or_warned.add(up_down_def["name"])
                 logger.debug(f"Skipping up-down counter '{up_down_def['name']}' (capture=false)")
                 continue
 
@@ -264,6 +269,12 @@ class OTelMetricsClient:
             self._histograms[name] = histogram
         return self._histograms.get(name)
 
+    def _warn_unregistered(self, kind: str, name: str) -> None:
+        """Warn once per instrument name when a service runs with an older metrics config."""
+        if name not in self._disabled_or_warned:
+            self._disabled_or_warned.add(name)
+            logger.warning(f"{kind} '{name}' not registered")
+
     @safe_telemetry
     def record_counter(
         self,
@@ -283,7 +294,7 @@ class OTelMetricsClient:
         if counter:
             counter.add(value, attributes or {})
         else:
-            logger.warning(f"Counter '{name}' not registered")
+            self._warn_unregistered("Counter", name)
 
     @safe_telemetry
     def record_up_down_counter(
@@ -304,7 +315,7 @@ class OTelMetricsClient:
         if up_down_counter:
             up_down_counter.add(value, attributes or {})
         else:
-            logger.warning(f"Up-down counter '{name}' not registered")
+            self._warn_unregistered("Up-down counter", name)
 
     @safe_telemetry
     def record_histogram(
@@ -335,7 +346,7 @@ class OTelMetricsClient:
         if histogram:
             histogram.record(value, attributes or {})
         else:
-            logger.warning(f"Histogram '{name}' not registered")
+            self._warn_unregistered("Histogram", name)
 
     @safe_telemetry
     def record_metric(
@@ -367,7 +378,7 @@ class OTelMetricsClient:
             # Lazily create the histogram on first use
             self.record_histogram(name, value, attributes)
         else:
-            logger.warning(f"Metric '{name}' not registered as counter or histogram")
+            self._warn_unregistered("Metric", name)
 
     def get_counter(self, name: str) -> Counter | None:
         """Get a registered counter by name."""

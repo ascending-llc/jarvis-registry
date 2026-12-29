@@ -391,6 +391,25 @@ class TestGenericMetricMethods:
             mock_logger.warning.assert_called_once()
             assert "unknown_metric" in str(mock_logger.warning.call_args)
 
+    def test_missing_metrics_warn_once_per_name_and_client(self, caplog: pytest.LogCaptureFixture) -> None:
+        client = OTelMetricsClient("registry")
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            for server in ("a", "b"):
+                labels = {"server_name": server}
+                client.record_up_down_counter("streams_active", 1, labels)
+                client.record_histogram("first_byte_seconds", 0.5, labels)
+                client.record_counter("streams_total", 1, labels)
+                client.record_up_down_counter("streams_active", -1, labels)
+                client.record_metric("streams_total", 1, labels)
+            OTelMetricsClient("worker").record_metric("streams_total")
+
+        assert caplog.messages == [
+            "Up-down counter 'streams_active' not registered",
+            "Histogram 'first_byte_seconds' not registered",
+            "Counter 'streams_total' not registered",
+            "Metric 'streams_total' not registered",
+        ]
+
     def test_get_counter_returns_registered(self, mock_meter):
         """Test that get_counter returns registered counter."""
         _, meter_instance = mock_meter
@@ -468,7 +487,9 @@ class TestGenericMetricMethods:
         assert "enabled_counter" in client._counters
         assert "enabled_histogram" in client._histogram_configs
 
-    def test_capture_flag_false_skips_metric(self, mock_meter):
+    def test_capture_flag_false_skips_metric(
+        self, mock_meter: tuple[MagicMock, MagicMock], caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Test that capture=false skips the metric registration."""
         _, meter_instance = mock_meter
 
@@ -493,6 +514,14 @@ class TestGenericMetricMethods:
         assert "disabled_counter" not in client._counters
         assert "disabled_gauge" not in client._up_down_counters
         assert "disabled_histogram" not in client._histogram_configs
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            client.record_counter("disabled_counter")
+            client.record_up_down_counter("disabled_gauge", 1)
+            client.record_histogram("disabled_histogram", 0.5)
+            client.record_metric("disabled_counter")
+        assert not caplog.records
 
         # Enabled metrics should be registered
         assert "enabled_counter" in client._counters
