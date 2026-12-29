@@ -14,6 +14,7 @@ import SERVICES from '@/services';
 import type { GetServersDetailResponse, Server } from '@/services/server/type';
 import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
+import { isEscapeForPage } from '@/utils/isEscapeForPage';
 import MainConfigForm from './MainConfigForm';
 import McpPlaygroundModal from './McpPlaygroundModal';
 import type { AuthenticationConfig as AuthConfigType, ServerConfig } from './types';
@@ -161,7 +162,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('[role="dialog"]')) {
+      if (isEscapeForPage(e)) {
         goBack();
       }
     };

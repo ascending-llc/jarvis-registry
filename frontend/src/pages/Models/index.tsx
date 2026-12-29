@@ -18,6 +18,7 @@ import type { ModelProviderFilter } from '@/types/layout';
 import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
 import { getHttpStatus } from '@/utils/getHttpStatus';
+import { isEscapeForPage } from '@/utils/isEscapeForPage';
 
 import { SKILL_SCAN_FALLBACK_NOTE, SKILL_SCAN_PROVIDER_TYPES } from './constants';
 import DeleteModelDialog from './DeleteModelDialog';
@@ -168,7 +169,7 @@ const ModelsPage: React.FC = () => {
           if (!deleting) setDeleteDialogOpen(false);
           return;
         }
-        if (saving || deleting) return;
+        if (saving || deleting || !isEscapeForPage(event)) return;
         navigateToList();
       }
     };

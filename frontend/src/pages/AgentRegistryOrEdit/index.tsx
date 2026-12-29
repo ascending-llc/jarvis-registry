@@ -14,6 +14,7 @@ import SERVICES from '@/services';
 import type { Agent } from '@/services/agent/type';
 import { CONCURRENT_MODIFICATION_MESSAGE, isConcurrentModificationError } from '@/utils/concurrentModification';
 import { getErrorMessage } from '@/utils/getErrorMessage';
+import { isEscapeForPage } from '@/utils/isEscapeForPage';
 import MainConfigForm from './MainConfigForm';
 import type { AgentConfig } from './types';
 
@@ -106,7 +107,7 @@ function AgentForm({ id, viewRequested }: { id: string | null; viewRequested: bo
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (isEscapeForPage(e)) {
         goBack();
       }
     };
