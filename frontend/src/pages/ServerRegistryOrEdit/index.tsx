@@ -460,7 +460,7 @@ function ServerForm({ id, viewRequested }: { id: string | null; viewRequested: b
                   <HiOutlineShare className='h-4 w-4' />
                 </button>
               )}
-              {isEditMode && serverDetail && formData.authConfig.type === 'oauth' && (
+              {isEditMode && serverDetail && (
                 <>
                   {(serverDetail.permissions?.SHARE || (!isReadOnly && serverDetail.permissions?.DELETE)) && (
                     <span aria-hidden='true' className='mx-0.5 h-5 w-px bg-[var(--jarvis-border-strong)]' />

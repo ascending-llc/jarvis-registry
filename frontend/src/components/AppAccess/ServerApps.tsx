@@ -302,7 +302,7 @@ export default function ServerApps({ path, title, disabled }: ServerAppsProps) {
                 </div>
                 <footer className='border-t border-[color:var(--jarvis-border)] bg-[var(--jarvis-card-muted)] px-5 py-4 text-[13px] leading-5 text-[var(--jarvis-muted)]'>
                   A revoked app will ask for approval the next time it uses this server. It stays connected to Registry
-                  and your other servers. Your sign-in to the server's service stays active.
+                  and your other servers. Any sign-in to the server's service stays active.
                 </footer>
               </Dialog.Panel>
             </Transition.Child>
