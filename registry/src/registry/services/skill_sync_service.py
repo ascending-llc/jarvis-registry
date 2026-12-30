@@ -26,8 +26,8 @@ from .skill_sync_job_service import SkillSyncJobService
 from .skill_sync_source_crud_service import SkillSyncSourceCrudService
 from .skill_sync_token_service import SkillSyncTokenService
 
-# Sized for the interactive dry-run test-connect request; the shared GitHub client's default
-# (30s connect / 60s read) is tuned for tarball downloads and too slow for a synchronous check.
+# Keep the interactive connection check shorter than the default GitHub request timeout
+# used for tarball downloads (30s connect / 60s read).
 _TEST_CONNECTION_GITHUB_TIMEOUT = httpx2.Timeout(10.0)
 
 

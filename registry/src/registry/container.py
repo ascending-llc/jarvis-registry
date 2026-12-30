@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from contextlib import AsyncExitStack
 from datetime import timedelta
 from functools import cached_property, partial
 from typing import TYPE_CHECKING
@@ -13,7 +15,12 @@ from redis.asyncio import Redis
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
-from registry_pkgs.core.egress import guarded_a2a_client, guarded_httpx2_client, guarded_httpx2_transport
+from registry_pkgs.core.egress import (
+    guarded_a2a_transport,
+    guarded_httpx2_transport,
+    per_call_a2a_client,
+    per_call_httpx2_client,
+)
 from registry_pkgs.core.oauth_state_store import DownstreamOAuthStateStore, OAuthClientStore, OAuthStateStore
 from registry_pkgs.database.mongodb import MongoDB
 from registry_pkgs.directory import (
@@ -94,6 +101,9 @@ if TYPE_CHECKING:
     from .core.config import Settings
 
 logger = logging.getLogger(__name__)
+
+_HTTPX2_LIMITS = httpx2.Limits(max_connections=100, max_keepalive_connections=20)
+_HTTPX2_TIMEOUT = httpx2.Timeout(30.0, read=60.0)
 
 
 class RegistryContainer:
@@ -347,7 +357,7 @@ class RegistryContainer:
 
     @cached_property
     def azure_foundry_client_cache(self) -> AzureFoundryClientCache:
-        """Process-wide, shared Azure Foundry credential/client cache.
+        """Process-wide Azure Foundry credential and transport cache.
 
         Single source of Azure Entra credentials for every consumer (A2A headers,
         federation sync, agent-card re-discovery, direct-proxy clients).
@@ -399,7 +409,7 @@ class RegistryContainer:
                 db_name=MongoDB.database_name,
                 jwt_config=self.settings.jwt_signing_config,
                 directive_queue=self.directive_queue,
-                a2a_httpx_client=self.a2a_httpx_client,
+                a2a_client_factory=self.new_a2a_client,
                 headers_provider=self.a2a_headers_provider,
                 mcp_headers_provider=self.mcp_headers_provider,
             )
@@ -446,12 +456,21 @@ class RegistryContainer:
         )
 
     @cached_property
-    def mcp_proxy_client(self) -> httpx2.AsyncClient:
-        """Shared httpx2 client for the direct-proxy `/proxy/{server}` routes and skill-sync's GitHub/OAuth calls."""
-        return guarded_httpx2_client(
-            timeout=httpx2.Timeout(30.0, read=60.0),
-            follow_redirects=True,
-            limits=httpx2.Limits(max_connections=100, max_keepalive_connections=20),
+    def mcp_proxy_transport(self) -> httpx2.AsyncHTTPTransport:
+        return guarded_httpx2_transport(limits=_HTTPX2_LIMITS)
+
+    def new_mcp_proxy_client(self) -> httpx2.AsyncClient:
+        return per_call_httpx2_client(self.mcp_proxy_transport, timeout=_HTTPX2_TIMEOUT)
+
+    @cached_property
+    def skill_sync_transport(self) -> httpx2.AsyncHTTPTransport:
+        """Keep GitHub downloads independent of long-lived MCP streams."""
+        return guarded_httpx2_transport(limits=_HTTPX2_LIMITS)
+
+    def new_skill_sync_client(self) -> httpx2.AsyncClient:
+        # Only fixed GitHub endpoints use this factory. Tarballs redirect to a different host.
+        return per_call_httpx2_client(
+            self.skill_sync_transport, timeout=_HTTPX2_TIMEOUT, allow_cross_origin_redirects=True
         )
 
     @cached_property
@@ -480,15 +499,18 @@ class RegistryContainer:
         return DownstreamEraCache(self.redis_client, self.settings.redis_key_prefix)
 
     @cached_property
-    def a2a_httpx_client(self) -> a2a_http.AsyncClient:
-        """Shared classic httpx client for A2A agent invocations (workflow executors + mcpgw)."""
-        return guarded_a2a_client(
-            timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0),
-            follow_redirects=False,
+    def a2a_transport(self) -> a2a_http.AsyncHTTPTransport:
+        """Connection pool for A2A steps in API-triggered workflows."""
+        return guarded_a2a_transport(
             limits=a2a_http.Limits(
                 max_connections=self.settings.a2a_max_connections,
                 max_keepalive_connections=self.settings.a2a_max_keepalive_connections,
             ),
+        )
+
+    def new_a2a_client(self) -> a2a_http.AsyncClient:
+        return per_call_a2a_client(
+            self.a2a_transport, timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
         )
 
     @cached_property
@@ -505,7 +527,7 @@ class RegistryContainer:
 
     @cached_property
     def skill_sync_github_service(self) -> SkillSyncGitHubService:
-        return SkillSyncGitHubService(self.mcp_proxy_client)
+        return SkillSyncGitHubService(self.new_skill_sync_client)
 
     @cached_property
     def skill_sync_discovery_service(self) -> SkillSyncDiscoveryService:
@@ -599,14 +621,14 @@ class RegistryContainer:
 
     @cached_property
     def skill_sync_token_service(self) -> SkillSyncTokenService:
-        return SkillSyncTokenService(self.mcp_proxy_client)
+        return SkillSyncTokenService(self.new_skill_sync_client)
 
     @cached_property
     def skill_sync_oauth_service(self) -> SkillSyncOAuthService:
         return SkillSyncOAuthService(
             flow_state_manager=self.flow_state_manager,
             token_service=self.skill_sync_token_service,
-            http_client=self.mcp_proxy_client,
+            client_factory=self.new_skill_sync_client,
             redis_client=self.redis_client,
             redis_key_prefix=self.settings.redis_key_prefix,
         )
@@ -657,6 +679,10 @@ class RegistryContainer:
         logger.info("Initializing MCP service (OAuth flow state storage)...")
         await self.mcp_service.initialize()
 
+        # Sync FastAPI dependencies run in parallel threads. Warm the pool before they can
+        # race on cached_property's first access, and load TLS certificates off the event loop.
+        await asyncio.to_thread(lambda: self.mcp_proxy_transport)
+
         logger.info("Initializing workflow runner...")
         workflow_runner = self.workflow_runner
         logger.info("Workflow runner initialized successfully: %s", type(workflow_runner).__name__)
@@ -686,21 +712,26 @@ class RegistryContainer:
         await self.lease_reaper.start()
 
     async def shutdown(self) -> None:
-        """Shutdown services that hold background tasks or external resources."""
-        # Stop the reaper first so it doesn't race the tracker's own finalization of in-flight runs.
-        await self.lease_reaper.shutdown()
-        await self.skill_sync_job_runner.shutdown()
-        await self.embedding_reindex_job_runner.shutdown()
-        await self.vector_sync_reconciler.shutdown()
-        await self.resource_recapture_reconciler.shutdown()
-        await self.vector_orphan_sweeper.shutdown()
-        await self.embedding_maintenance_watcher.shutdown()
-        # Cancel and finalize all tracked background runs (replaces the cluster-wide shutdown sweep).
-        await self.background_task_tracker.shutdown()
-        await self.mcp_proxy_client.aclose()
-        await self.mcpgw_downstream_transport.aclose()
-        await self.a2a_httpx_client.aclose()
-        await self.a2a_client_registry.close()
-        self.azure_model_credential.close()
-        await close_directory_clients(self.directory_clients)
-        await self.cloud_identity_client.aclose()
+        """Stop background work before releasing the resources it borrows, even on failure."""
+        async with AsyncExitStack() as cleanup:
+            # Callbacks run in reverse. Stop the reaper first so it cannot race run finalization.
+            cleanup.push_async_callback(self._close_clients)
+            cleanup.push_async_callback(self.background_task_tracker.shutdown)
+            cleanup.push_async_callback(self.embedding_maintenance_watcher.shutdown)
+            cleanup.push_async_callback(self.vector_orphan_sweeper.shutdown)
+            cleanup.push_async_callback(self.resource_recapture_reconciler.shutdown)
+            cleanup.push_async_callback(self.vector_sync_reconciler.shutdown)
+            cleanup.push_async_callback(self.embedding_reindex_job_runner.shutdown)
+            cleanup.push_async_callback(self.skill_sync_job_runner.shutdown)
+            cleanup.push_async_callback(self.lease_reaper.shutdown)
+
+    async def _close_clients(self) -> None:
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.cloud_identity_client.aclose)
+            cleanup.push_async_callback(close_directory_clients, self.directory_clients)
+            cleanup.callback(self.azure_model_credential.close)
+            cleanup.push_async_callback(self.a2a_client_registry.close)
+            # Inspect cached properties only after draining tasks. Never build an idle pool just to close it.
+            for name in ("a2a_transport", "mcpgw_downstream_transport", "skill_sync_transport", "mcp_proxy_transport"):
+                if (pool := vars(self).get(name)) is not None:
+                    cleanup.push_async_callback(pool.aclose)

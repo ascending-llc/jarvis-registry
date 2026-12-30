@@ -55,7 +55,7 @@ def container() -> RegistryContainer:
     container.search_service = Mock()
     container.a2a_agent_service = Mock()
     container.a2a_client_registry = Mock()
-    container.mcp_proxy_client = AsyncMock()
+    container.mcp_proxy_transport = AsyncMock()
     container.mcpgw_downstream_transport = AsyncMock()
     container.authorization_resolver = AsyncMock()
     container.authorization_resolver.resolve.return_value = CurrentAuthorization(
@@ -174,7 +174,7 @@ def test_revoked_client_requires_consent_on_both_mcp_paths(
             assert pending_state["client_id"] == CLIENT_ID
             assert pending_state["server_path"] == "/github"
         container.mcpgw_downstream_transport.handle_async_request.assert_not_awaited()
-        container.mcp_proxy_client.stream.assert_not_called()
+        container.mcp_proxy_transport.handle_async_request.assert_not_awaited()
         _assert_revoked_refresh(client, refresh_token)
 
         stale = client.post(APPROVE_URL, headers=browser, json={"nonce": stale_nonce})

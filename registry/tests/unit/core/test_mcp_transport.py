@@ -3,7 +3,8 @@
 import httpx2
 import pytest
 
-from registry.core.mcp_transport import MethodRoutedTransport, SharedTransport
+from registry.core.mcp_transport import MethodRoutedTransport
+from registry_pkgs.core.egress import SharedTransport
 
 
 class _Pool(httpx2.AsyncBaseTransport):

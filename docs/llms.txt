@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-28T06:43:51Z
+Last updated: 2026-12-30T04:38:13Z
 
 Use the guides below for deployment, developer clients, business chatbot integrations, identity, access control, and operations. Capabilities depend on deployment configuration and the connected platform. Private deployment does not itself confer compliance certification.
 

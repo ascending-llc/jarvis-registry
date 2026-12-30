@@ -1,14 +1,16 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from a2a.types import AgentCard
+from a2a.types import AgentCapabilities, AgentCard
 from agno.workflow import StepInput
 from beanie import PydanticObjectId
 from pydantic import HttpUrl
 
-from registry_pkgs.core import agentcore_jwt
+from registry_pkgs.core import a2a_http, agentcore_jwt
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.egress import per_call_a2a_client
 from registry_pkgs.models.a2a_agent import A2AAgent, AgentConfig
 from registry_pkgs.models.enums import AgentCoreRuntimeAccessMode, ModelSourceMode
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -59,7 +61,7 @@ def _a2a_agent(
             url="https://card.example.com/agent",
             version="1.0.0",
             protocol_version="0.3.0",
-            capabilities={},
+            capabilities=AgentCapabilities(),
             defaultInputModes=["text/plain"],
             defaultOutputModes=["text/plain"],
             skills=[],
@@ -292,7 +294,7 @@ class TestExecutorResolver:
         monkeypatch.setattr(executor_resolver.A2AAgent, "find_one", find_one)
         captured_agents: list = []
 
-        def fake_make_a2a_executor(agent, *, jwt_config, httpx_client=None, headers_provider=None):
+        def fake_make_a2a_executor(agent, *, jwt_config, client_factory=None, headers_provider=None):
             captured_agents.append(agent)
             return "a2a-executor"
 
@@ -313,6 +315,55 @@ class TestExecutorResolver:
         assert len(captured_agents) == 1
         assert captured_agents[0].path == "deep-intel"  # Path is now normalized (no slashes)
         find_one.assert_awaited_once_with(("path", "==", "deep-intel"), {"config.enabled": True})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["direct", f"{POOL_KEY_PREFIX}pool"])
+    async def test_a2a_cookie_is_kept_for_polling_but_not_the_next_execution(
+        self, monkeypatch: pytest.MonkeyPatch, key: str
+    ) -> None:
+        self._patch_beanie_filters(monkeypatch)
+        agent = _a2a_agent()
+        monkeypatch.setattr(ExtendedMCPServer, "find_one", AsyncMock(return_value=None))
+        monkeypatch.setattr(A2AAgent, "find_one", AsyncMock(return_value=agent))
+        monkeypatch.setattr(executor_resolver, "resolve_default_workflow_model", AsyncMock(return_value=object()))
+        monkeypatch.setattr(a2a_exec, "Agent", MagicMock())
+        monkeypatch.setattr(a2a_client.asyncio, "sleep", AsyncMock())
+        requests: list[tuple[str, str | None]] = []
+
+        def respond(request: a2a_http.Request) -> a2a_http.Response:
+            rpc = json.loads(request.content)
+            requests.append((rpc["method"], request.headers.get("cookie")))
+            task: dict[str, object] = {"id": "task", "contextId": "ctx", "kind": "task"}
+            headers = {}
+            if rpc["method"] == "message/send":
+                task["status"] = {"state": "submitted"}
+                headers["Set-Cookie"] = "session=step; Path=/"
+            else:
+                task["status"] = {"state": "completed"}
+                task["artifacts"] = [{"artifactId": "result", "parts": [{"kind": "text", "text": "done"}]}]
+            return a2a_http.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": task}, headers=headers)
+
+        transport = a2a_http.MockTransport(respond)
+        factory = MagicMock(side_effect=lambda: per_call_a2a_client(transport))
+        registry = await executor_resolver.build_executor_registry(
+            [WorkflowNode(id="direct", name="direct", executor_key=agent.path, step_objective="run")],
+            pool_nodes=[WorkflowNode(id="pool", name="pool", a2a_pool=[agent.path], step_objective="run")],
+            auth_context=None,
+            jwt_config=_jwt_config(),
+            encryption_key=b"key",
+            azure_ad_token_provider=None,
+            a2a_client_factory=factory,
+        )
+        factory.assert_not_called()
+
+        # A retry may reuse the chosen agent and executor, but must start a new HTTP session.
+        state = {"a2a_target_pool": agent.path}
+        for _ in range(2):
+            result = await registry[key](StepInput(input="hello"), state)
+            assert result.success, result.error
+
+        assert factory.call_count == 2
+        assert requests == [("message/send", None), ("tasks/get", "session=step")] * 2
 
     @pytest.mark.asyncio
     async def test_single_a2a_executor_ignores_model_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -422,38 +473,6 @@ class TestA2AExecutor:
         }
 
     @pytest.mark.asyncio
-    async def test_make_a2a_executor_passes_httpx_client_to_call_a2a(self):
-        """The closure returned by make_a2a_executor must forward its captured
-        httpx_client to call_a2a so the workflow step reuses the shared pool."""
-        from unittest.mock import patch
-
-        from registry_pkgs.core import a2a_http
-        from registry_pkgs.workflows.a2a_client import A2ACallResult
-        from registry_pkgs.workflows.a2a_executor import make_a2a_executor
-
-        agent = _a2a_agent()
-        shared = a2a_http.AsyncClient()
-        try:
-            executor = make_a2a_executor(
-                agent,
-                jwt_config=_jwt_config(),
-                httpx_client=shared,
-            )
-            captured_kwargs: dict = {}
-
-            async def fake_call_a2a(agent_obj, text, **kwargs):
-                captured_kwargs.update(kwargs)
-                return A2ACallResult(success=True)
-
-            step_input = StepInput(input="hello")
-            with patch("registry_pkgs.workflows.a2a_executor.call_a2a", side_effect=fake_call_a2a):
-                await executor(step_input)
-
-            assert captured_kwargs.get("httpx_client") is shared
-        finally:
-            await shared.aclose()
-
-    @pytest.mark.asyncio
     async def test_make_a2a_executor_preserves_message_files_and_data(self, monkeypatch: pytest.MonkeyPatch):
         from a2a.types import DataPart, FilePart, FileWithBytes, Message, Part, Role, TextPart
 
@@ -501,6 +520,7 @@ class TestA2AExecutor:
         )
 
         async def fake_call_a2a(*args, **kwargs):
+            assert kwargs["httpx_client"] is None
             return A2ACallResult(message=msg, success=True)
 
         monkeypatch.setattr(a2a_exec, "call_a2a", fake_call_a2a)
@@ -635,17 +655,20 @@ class TestA2APoolExecutorQueries:
         monkeypatch.setattr(a2a_exec, "Agent", lambda **kwargs: SimpleNamespace())
         monkeypatch.setattr(a2a_exec.A2AAgent, "find", FakeFind)
 
+        client_factory = MagicMock()
         executor = a2a_exec.make_a2a_pool_executor(
             node_name="test-pool",
             pool_keys=["agent-a", "agent-b"],
             selector_llm=SimpleNamespace(),
             executor_key=f"{POOL_KEY_PREFIX}test-pool",
             jwt_config=_jwt_config(),
+            client_factory=client_factory,
         )
 
         result = await executor(StepInput(input="hello"), {})
 
         assert result.success is False  # no agents found → pool resolution failed
+        client_factory.assert_not_called()
         assert len(captured_queries) == 1, "expected exactly one find() call"
         query = captured_queries[0]
         assert "status" not in query, f"status filter found in pool query: {query}"
@@ -721,6 +744,7 @@ class TestA2APoolSelectorUsage:
             usage, agent_type="a2a_pool", executor_key=f"{POOL_KEY_PREFIX}p1", model=selector_llm
         )
         assert call_a2a.await_args.args[0].path == "agent-b"
+        assert call_a2a.await_args.kwargs["httpx_client"] is None
 
     @pytest.mark.asyncio
     async def test_failed_usage_record_does_not_fail_the_step(self, monkeypatch: pytest.MonkeyPatch):

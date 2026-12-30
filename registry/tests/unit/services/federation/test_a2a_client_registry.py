@@ -120,3 +120,16 @@ async def test_close_closes_composed_registries():
 
     agentcore_registry.close.assert_awaited_once()
     azure_cache.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_releases_azure_cache_when_agentcore_close_fails() -> None:
+    agentcore_registry = MagicMock(close=AsyncMock(side_effect=OSError("agent registry close failed")))
+    azure_cache = MagicMock(close=AsyncMock())
+    registry = A2AClientRegistry(agentcore_registry=agentcore_registry, azure_client_cache=azure_cache)
+
+    with pytest.raises(OSError, match="agent registry close failed"):
+        await registry.close()
+
+    agentcore_registry.close.assert_awaited_once()
+    azure_cache.close.assert_awaited_once()

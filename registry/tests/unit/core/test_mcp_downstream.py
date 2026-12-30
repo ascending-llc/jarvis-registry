@@ -26,6 +26,7 @@ from registry.core.mcp_downstream import (
     ToolCall,
     call_downstream,
 )
+from registry_pkgs.core import egress
 from registry_pkgs.core.exceptions import DownstreamHttpFailureException, DownstreamUnauthorizedException
 
 
@@ -453,7 +454,6 @@ async def test_cancellation_during_tool_is_propagated_without_retry(operation):
 @pytest.mark.parametrize("era", ["legacy", "2026-07-28"])
 async def test_discovery_and_health_negotiate_and_write_era(monkeypatch, era):
     from registry.core.mcp_client import _get_from_streamable_http, perform_health_check
-    from registry.core.mcp_transport import SharedTransport
 
     original_client = httpx2.AsyncClient
     redis = FakeAsyncRedis(decode_responses=True)
@@ -461,7 +461,7 @@ async def test_discovery_and_health_negotiate_and_write_era(monkeypatch, era):
     async with sdk_endpoint(era=era) as transport:
 
         def client(**kwargs):
-            kwargs["transport"] = SharedTransport(transport)
+            kwargs["transport"] = egress.SharedTransport(transport)
             return original_client(**kwargs)
 
         monkeypatch.setattr(httpx2, "AsyncClient", client)
@@ -487,14 +487,13 @@ async def test_connection_route_reports_actual_modern_version(monkeypatch):
     from unittest.mock import AsyncMock
 
     from registry.api.v1.server.server_routes import check_server_connection
-    from registry.core.mcp_transport import SharedTransport
     from registry.schemas.server_api_schemas import ServerConnectionTestRequest
 
     original_client = httpx2.AsyncClient
     async with sdk_endpoint() as transport:
 
         def client(**kwargs):
-            kwargs["transport"] = SharedTransport(transport)
+            kwargs["transport"] = egress.SharedTransport(transport)
             return original_client(**kwargs)
 
         monkeypatch.setattr(httpx2, "AsyncClient", client)
@@ -781,14 +780,12 @@ async def test_legacy_sse_post_401_fails_fast_with_challenge():
 
 
 def _patch_sse_discovery_client(monkeypatch, transport):
-    from registry.core import mcp_transport
-
     def client(headers=None, timeout=None, auth=None):
         return httpx2.AsyncClient(
-            transport=mcp_transport.SharedTransport(transport), headers=headers, timeout=timeout, auth=auth
+            transport=egress.SharedTransport(transport), headers=headers, timeout=timeout, auth=auth
         )
 
-    monkeypatch.setattr(mcp_transport, "guarded_mcp_http_client_factory", client)
+    monkeypatch.setattr(egress, "guarded_mcp_http_client_factory", client)
 
 
 @pytest.mark.parametrize(

@@ -30,6 +30,7 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from registry_pkgs.core.egress import SharedTransport
 from registry_pkgs.core.exceptions import (
     DownstreamHttpFailureException,
     DownstreamUnauthorizedException,
@@ -41,7 +42,6 @@ from .mcp_config import MCPClientConfig, MCPTransport
 from .mcp_transport import (
     DownstreamPhase,
     ResponseRecorder,
-    SharedTransport,
     cancel_on_post_rejection,
     create_sse_client_factory,
 )

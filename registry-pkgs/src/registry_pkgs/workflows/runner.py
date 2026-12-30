@@ -57,7 +57,6 @@ from beanie import PydanticObjectId
 from beanie.exceptions import DocumentNotFound
 from beanie.operators import In
 
-from registry_pkgs.core import a2a_http
 from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.models.enums import NodeRunStatus, WorkflowRunStatus
 from registry_pkgs.models.workflow import (
@@ -71,6 +70,7 @@ from registry_pkgs.telemetry.workflow_metrics import record_workflow_run
 from registry_pkgs.telemetry.workflow_tracing import trace_workflow_continuation, trace_workflow_run
 from registry_pkgs.types import UserContextDict
 from registry_pkgs.workflows.a2a_client import HeadersProvider
+from registry_pkgs.workflows.a2a_executor import A2AClientFactory
 from registry_pkgs.workflows.compiler import StepExecutor, compile_workflow, flatten_workflow_nodes
 from registry_pkgs.workflows.control import DirectiveQueue, WorkflowCancelledError
 from registry_pkgs.workflows.executor_resolver import build_executor_registry
@@ -138,7 +138,7 @@ class WorkflowRunner:
         db_name:              MongoDB database name.
         jwt_config:           JWT signing config used by A2A executors and AgentCore MCP servers.
         directive_queue:      Optional in-process signal bus for pause/cancel/retry.
-        a2a_httpx_client:     Optional shared httpx client for A2A invocations.
+        a2a_client_factory:   Optional factory for a fresh HTTP client per A2A execution.
         headers_provider:     Optional shared headers provider for A2A executors.
         mcp_headers_provider: Optional headers provider for manually-registered MCP servers.
     """
@@ -152,7 +152,7 @@ class WorkflowRunner:
         db_name: str,
         jwt_config: JwtSigningConfig,
         directive_queue: DirectiveQueue | None = None,
-        a2a_httpx_client: a2a_http.AsyncClient | None = None,
+        a2a_client_factory: A2AClientFactory | None = None,
         headers_provider: HeadersProvider | None = None,
         mcp_headers_provider: McpHeadersProvider | None = None,
     ) -> None:
@@ -169,7 +169,7 @@ class WorkflowRunner:
         # Optional directive queue; when provided, every step executor is wrapped
         # with pause/cancel/retry-backoff logic via with_control().
         self._directive_queue = directive_queue
-        self._a2a_httpx_client = a2a_httpx_client
+        self._a2a_client_factory = a2a_client_factory
         self._headers_provider = headers_provider
         self._mcp_headers_provider = mcp_headers_provider
 
@@ -345,7 +345,7 @@ class WorkflowRunner:
             encryption_key=self._encryption_key,
             azure_ad_token_provider=self._azure_ad_token_provider,
             pool_nodes=pool_nodes,
-            a2a_httpx_client=self._a2a_httpx_client,
+            a2a_client_factory=self._a2a_client_factory,
             headers_provider=self._headers_provider,
             mcp_headers_provider=self._mcp_headers_provider,
         )

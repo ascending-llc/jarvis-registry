@@ -1,10 +1,13 @@
 import re
+from collections.abc import Generator
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.agentcore_jwt import mint_agentcore_runtime_jwt
 from registry_pkgs.core.config import JwtSigningConfig
-from registry_pkgs.core.egress import guarded_a2a_client
+from registry_pkgs.core.egress import guarded_a2a_transport, per_call_a2a_client
 from registry_pkgs.federation.provider_endpoints import require_agentcore_runtime_url
 from registry_pkgs.models.federation import AgentCoreRuntimeJwtConfig
 
@@ -55,7 +58,7 @@ class AuthServerJwtAuth(a2a_http.Auth):
         runtime_jwt_config: AgentCoreRuntimeJwtConfig | None,
         subject: str,
         expires_in_seconds: int,
-    ):
+    ) -> None:
         super().__init__()
 
         self._jwt_signing_config = jwt_signing_config
@@ -77,7 +80,7 @@ class AuthServerJwtAuth(a2a_http.Auth):
 
         self._jwt_expires_at = datetime.now(UTC) + timedelta(seconds=self._ttl_seconds - self._leeway)
 
-    def auth_flow(self, request):
+    def auth_flow(self, request: a2a_http.Request) -> Generator[a2a_http.Request, a2a_http.Response, None]:
         require_agentcore_runtime_url(str(request.url))
         if self._jwt_expires_at is None or datetime.now(UTC) >= self._jwt_expires_at:
             self._sign_jwt()
@@ -87,7 +90,16 @@ class AuthServerJwtAuth(a2a_http.Auth):
         yield request
 
 
+@dataclass(frozen=True)
+class _AgentEntry:
+    config: _ClientCacheConfig
+    transport: a2a_http.AsyncBaseTransport
+    auth: AuthServerJwtAuth | None
+
+
 class A2AProxyClientRegistry:
+    """Keep one pool and signing cache per agent. Each call gets its own cookie jar."""
+
     def __init__(
         self,
         *,
@@ -96,7 +108,7 @@ class A2AProxyClientRegistry:
         jwt_expires_in_seconds: int = 3600,
         max_connections: int = 100,
         max_keepalive_connections: int = 20,
-    ):
+    ) -> None:
         self._jwt_signing_config = jwt_signing_config
         self._jwt_subject = jwt_subject
         self._expires_in_seconds = jwt_expires_in_seconds
@@ -105,7 +117,7 @@ class A2AProxyClientRegistry:
             max_keepalive_connections=max_keepalive_connections,
         )
 
-        self._dict: dict[str, tuple[_ClientCacheConfig, a2a_http.AsyncClient]] = {}
+        self._entries: dict[str, _AgentEntry] = {}
 
     def _build_auth(
         self,
@@ -129,39 +141,18 @@ class A2AProxyClientRegistry:
         agentcore_jwt: bool = False,
         runtime_jwt_config: AgentCoreRuntimeJwtConfig | None = None,
     ) -> a2a_http.AsyncClient:
-        cache_config = (agentcore_jwt, runtime_jwt_config)
-        cached = self._dict.get(agent_slug)
-        if cached is not None:
-            cached_config, cached_client = cached
-            if cached_config == cache_config:
-                return cached_client
-            cached_client.auth = self._build_auth(  # type: ignore[assignment]
-                agentcore_jwt=agentcore_jwt,
-                runtime_jwt_config=runtime_jwt_config,
-            )
-            self._dict[agent_slug] = (cache_config, cached_client)
-            return cached_client
+        config = (agentcore_jwt, runtime_jwt_config)
+        entry = self._entries.get(agent_slug)
+        if entry is None or entry.config != config:
+            auth = self._build_auth(agentcore_jwt=agentcore_jwt, runtime_jwt_config=runtime_jwt_config)
+            transport = entry.transport if entry is not None else guarded_a2a_transport(limits=self._limits)
+            entry = _AgentEntry(config=config, transport=transport, auth=auth)
+            self._entries[agent_slug] = entry
 
-        auth = self._build_auth(
-            agentcore_jwt=agentcore_jwt,
-            runtime_jwt_config=runtime_jwt_config,
-        )
-
-        client = guarded_a2a_client(
-            timeout=a2a_http.Timeout(30.0, read=60.0),
-            follow_redirects=True,
-            limits=self._limits,
-            auth=auth,
-        )
-
-        self._dict[agent_slug] = (cache_config, client)
-
-        return client
+        return per_call_a2a_client(entry.transport, auth=entry.auth, timeout=a2a_http.Timeout(30.0, read=60.0))
 
     async def close(self) -> None:
-        clients = [client for _cache_config, client in self._dict.values()]
-
-        self._dict.clear()
-
-        for client in clients:
-            await client.aclose()
+        entries, self._entries = self._entries, {}
+        async with AsyncExitStack() as cleanup:
+            for entry in reversed(entries.values()):
+                cleanup.push_async_callback(entry.transport.aclose)

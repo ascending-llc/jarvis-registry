@@ -462,7 +462,7 @@ async def call_a2a(
         agent:            A2AAgent document from MongoDB.
         text:             User message string or pre-parsed A2A Message to send.
         jwt_config:       JWT signing config for service-to-agent auth (workflow path).
-        httpx_client:     Optional shared httpx client.
+        httpx_client:     Optional caller-owned client for this invocation, including polling.
         headers_provider: Optional callback that returns auth headers per-call.
 
     Returns:

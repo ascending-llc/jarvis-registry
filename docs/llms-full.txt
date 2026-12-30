@@ -2,7 +2,7 @@
 
 > Jarvis Registry is a self-hostable enterprise gateway and registry for governed access to MCP servers, A2A agents, and private AI skills.
 
-Last updated: 2026-12-28T06:43:51Z
+Last updated: 2026-12-30T04:38:13Z
 
 Documentation: https://jarvisregistry.com/
 Index: https://jarvisregistry.com/llms.txt
@@ -1861,6 +1861,10 @@ Before enabling the integration broadly, test with both an allowed and a restric
 
 The header's **Integration guide** connects to the Registry gateway and is the recommended starting point for access to the shared catalog. A server card's MCP configuration instead connects through the direct proxy to one registered server, using a URL shaped like `/gateway/proxy/server/{userId}/{serverPath}`. Copy that URL from the interface when a single-server connection is required; do not distribute a user-specific direct URL as the organization's shared gateway URL.
 
+The direct proxy discards downstream cookies between requests. If a load balancer uses a cookie to keep the MCP handshake and tool invocation on the same backend, use the gateway. It uses one HTTP client for the entire exchange and discards cookies when the call ends.
+
+Register the server's final MCP URL. The direct proxy refuses redirects to another origin, except for an HTTP-to-HTTPS upgrade on the same host using default ports. Redirects must preserve the HTTP method. For example, a same-origin `307` from `/mcp` to `/mcp/` preserves the POST and its body.
+
 ### Troubleshooting
 
 | Symptom | What to check |
@@ -2826,6 +2830,10 @@ That enables:
 - Easier debugging and targeted testing of a specific agent endpoint
 
 Direct routes still check the applicable server or agent resource permissions. Review the telemetry configured for that route rather than assuming it emits every field needed for an investigation.
+
+The direct A2A proxy discards downstream cookies between requests. If an agent requires the same cookie for the initial message and subsequent status checks, use the gateway's `execute_agent` tool. It keeps cookies for the duration of that call.
+
+Register the agent's final URL. The direct proxy refuses redirects to another origin, except for an HTTP-to-HTTPS upgrade on the same host using default ports. Redirects must preserve the HTTP method.
 
 The MCP direct-connect proxy refuses `tools/call` for any tool in the Registry's server-wide `disabledTools` list before forwarding, while its handshake `tools/list` still passes the downstream list through unfiltered. That list hides disabled tools from `discover_servers` and rejects them on both `execute_tool` and direct-proxy `tools/call`; it is not a per-user tool permission. See [MCP Tool Enablement API](../design/mcp-tool-enablement-api.md) for the full contract.
 

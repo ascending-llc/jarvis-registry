@@ -570,7 +570,7 @@ async def test_problem_4_stale_token_refresh_and_oauth_callback_store_no_tokens(
             expiresAt=datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1),
         ).insert()
 
-        token_service = SkillSyncTokenService(http_client=MagicMock())
+        token_service = SkillSyncTokenService(client_factory=MagicMock())
 
         async def refresh_while_credentials_rotate(**_kwargs) -> OAuthTokens:
             await database.skill_sync_sources.update_one({"_id": source.id}, {"$set": {"configRevision": 2}})
@@ -597,13 +597,14 @@ async def test_problem_4_stale_token_refresh_and_oauth_callback_store_no_tokens(
             return_value=SimpleNamespace(server_id=str(source.id), user_id=user_id, code_verifier="verifier")
         )
         http_client = MagicMock()
+        http_client.__aenter__.return_value = http_client
         http_client.post = AsyncMock(
             return_value=Response(200, json={"access_token": "oauth-access"}, request=MagicMock())
         )
         oauth_service = SkillSyncOAuthService(
             flow_state_manager=flow_manager,
             token_service=token_service,
-            http_client=http_client,
+            client_factory=lambda: http_client,
             redis_client=FakeAsyncRedis(decode_responses=True),
             redis_key_prefix="test",
         )

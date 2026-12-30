@@ -3,13 +3,14 @@ import logging
 import signal
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
+from functools import partial
 from uuid import uuid4
 
 from agno.run.cancel import set_cancellation_manager
 from redis.asyncio import Redis
 
 from registry_pkgs.core import a2a_http
-from registry_pkgs.core.egress import configure_egress_policy, guarded_a2a_client
+from registry_pkgs.core.egress import configure_egress_policy, guarded_a2a_transport, per_call_a2a_client
 from registry_pkgs.core.structured_logging import configure_structured_logging
 from registry_pkgs.database.leased_job import interruptible_sleep
 from registry_pkgs.database.mongodb import MongoDB, close_mongodb, init_mongodb
@@ -22,6 +23,7 @@ from registry_pkgs.oauth.token_service import TokenService
 from registry_pkgs.oauth.user_service import UserService
 from registry_pkgs.telemetry import setup_metrics, setup_tracing, shutdown_telemetry
 from registry_pkgs.telemetry.workflow_metrics import initialize_workflow_metrics
+from registry_pkgs.workflows.a2a_executor import A2AClientFactory
 from registry_pkgs.workflows.a2a_headers_provider import make_a2a_headers_provider
 from registry_pkgs.workflows.control import DirectiveQueue
 from registry_pkgs.workflows.hitl import MongoBackedCancellationManager
@@ -115,7 +117,7 @@ async def _wait_for_claim_capacity(
 async def _build_runner(
     directive_queue: DirectiveQueue,
     redis_client: Redis,
-    http_client: a2a_http.AsyncClient,
+    a2a_client_factory: A2AClientFactory,
     azure_client_cache: AzureFoundryClientCache,
     azure_model_credential: AzureModelCredential,
 ) -> WorkflowRunner:
@@ -131,7 +133,7 @@ async def _build_runner(
         db_name=MongoDB.database_name,
         jwt_config=settings.jwt_signing_config,
         directive_queue=directive_queue,
-        a2a_httpx_client=http_client,
+        a2a_client_factory=a2a_client_factory,
         headers_provider=headers_provider,
         mcp_headers_provider=await _build_mcp_headers_provider(redis_client),
     )
@@ -316,13 +318,16 @@ async def main() -> None:
         resources.callback(azure_model_credential.close)
         azure_client_cache = AzureFoundryClientCache(encryption_key=settings.encryption_key)
         resources.push_async_callback(azure_client_cache.close)
-        # read=None: workflow runs can be long-lived (LLM inference, external API calls)
-        http_client = guarded_a2a_client(timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0))
-        resources.push_async_callback(http_client.aclose)
+        a2a_transport = guarded_a2a_transport()
+        resources.push_async_callback(a2a_transport.aclose)
+        # Long-running steps share connections, but each execution needs an empty cookie jar.
+        a2a_client_factory = partial(
+            per_call_a2a_client, a2a_transport, timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+        )
         runner = await _build_runner(
             directive_queue,
             redis_client,
-            http_client,
+            a2a_client_factory,
             azure_client_cache,
             azure_model_credential,
         )

@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -16,7 +16,7 @@ from beanie import PydanticObjectId
 
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.crypto_utils import decrypt_value, is_encrypted
-from registry_pkgs.core.egress import guarded_a2a_client
+from registry_pkgs.core.egress import guarded_a2a_transport, per_call_a2a_client
 from registry_pkgs.models import A2AAgent
 from registry_pkgs.models.enums import FederationProviderType
 from registry_pkgs.models.federation import AzureAiFoundryProviderConfig, Federation
@@ -101,7 +101,7 @@ class AzureFoundryClientCache:
         self._encryption_key = encryption_key
         self._states: dict[PydanticObjectId, _CredentialState] = {}
         self._facades: dict[PydanticObjectId, AzureFoundryAuthService] = {}
-        self._clients: dict[PydanticObjectId, a2a_http.AsyncClient] = {}
+        self._transports: dict[PydanticObjectId, a2a_http.AsyncBaseTransport] = {}
         self._locks: dict[PydanticObjectId, asyncio.Lock] = {}
         self._lock_users: dict[PydanticObjectId, int] = {}
         self._last_auth_rebuild: dict[PydanticObjectId, float] = {}
@@ -131,6 +131,17 @@ class AzureFoundryClientCache:
                     self._locks.pop(federation_id, None)
                     self._last_auth_rebuild.pop(federation_id, None)
 
+    async def _evict_locked(self, federation_id: PydanticObjectId) -> None:
+        state = self._states.pop(federation_id, None)
+        self._facades.pop(federation_id, None)
+        transport = self._transports.pop(federation_id, None)
+        try:
+            if transport is not None:
+                await transport.aclose()
+        finally:
+            if state is not None and state.long_lived_credential is not None:
+                await state.long_lived_credential.close()
+
     async def _rebuild_state_locked(
         self, federation_id: PydanticObjectId, *, auth_failure: bool = False
     ) -> _CredentialState:
@@ -144,13 +155,7 @@ class AzureFoundryClientCache:
             self._last_auth_rebuild[federation_id] = now
         federation = await Federation.get(federation_id)
         if federation is None:
-            self._states.pop(federation_id, None)
-            self._facades.pop(federation_id, None)
-            client = self._clients.pop(federation_id, None)
-            if client is not None:
-                await client.aclose()
-            if state is not None and state.long_lived_credential is not None:
-                await state.long_lived_credential.close()
+            await self._evict_locked(federation_id)
             raise ValueError(f"Federation {federation_id} not found")
         if federation.providerType != FederationProviderType.AZURE_AI_FOUNDRY:
             raise ValueError("Federation providerType is not azure_ai_foundry")
@@ -177,6 +182,11 @@ class AzureFoundryClientCache:
                 await self._rebuild_state_locked(federation_id, auth_failure=auth_failure)
             ).provider_config.model_copy(deep=True)
 
+    def _get_or_create_facade_locked(self, federation_id: PydanticObjectId) -> AzureFoundryAuthService:
+        if federation_id not in self._facades:
+            self._facades[federation_id] = AzureFoundryAuthService(federation_id, self)
+        return self._facades[federation_id]
+
     async def get_auth_service(
         self, federation_id: PydanticObjectId, *, expected_config: AzureAiFoundryProviderConfig | None = None
     ) -> AzureFoundryAuthService:
@@ -184,7 +194,7 @@ class AzureFoundryClientCache:
             await self._get_state_locked(federation_id)
             if expected_config is not None:
                 return AzureFoundryAuthService(federation_id, self, expected_config=expected_config)
-            return self._facades.setdefault(federation_id, AzureFoundryAuthService(federation_id, self))
+            return self._get_or_create_facade_locked(federation_id)
 
     async def _token_locked(
         self,
@@ -262,33 +272,33 @@ class AzureFoundryClientCache:
             return headers
 
     async def get_client(self, agent: A2AAgent) -> a2a_http.AsyncClient:
+        """Borrow the federation's pool and credential facade for a single call."""
         federation_id = agent.federationRefId
         if federation_id is None:
             raise ValueError(f"Azure Foundry A2A agent {agent.path!r} has no federationRefId")
         async with self._lock(federation_id):
             await self._get_state_locked(federation_id)
-            if federation_id not in self._clients:
-                facade = self._facades.setdefault(federation_id, AzureFoundryAuthService(federation_id, self))
-                self._clients[federation_id] = guarded_a2a_client(
-                    auth=AzureEntraAuth(facade),
-                    timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0),
-                    limits=self._limits,
-                )
-            return self._clients[federation_id]
+            if federation_id not in self._transports:
+                self._transports[federation_id] = guarded_a2a_transport(limits=self._limits)
+            facade = self._get_or_create_facade_locked(federation_id)
+            return per_call_a2a_client(
+                self._transports[federation_id],
+                auth=AzureEntraAuth(facade),
+                timeout=a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0),
+            )
+
+    async def _close_federation(self, federation_id: PydanticObjectId, lock: asyncio.Lock) -> None:
+        async with lock:
+            await self._evict_locked(federation_id)
 
     async def close(self) -> None:
         self._closed = True
-        for federation_id, lock in list(self._locks.items()):
-            async with lock:
-                client = self._clients.pop(federation_id, None)
-                if client is not None:
-                    await client.aclose()
-                state = self._states.pop(federation_id, None)
-                if state is not None and state.long_lived_credential is not None:
-                    await state.long_lived_credential.close()
-        self._facades.clear()
-        self._locks.clear()
-        self._last_auth_rebuild.clear()
+        async with AsyncExitStack() as stack:
+            stack.callback(self._locks.clear)
+            stack.callback(self._last_auth_rebuild.clear)
+            # Register in reverse so every federation is closed in creation order, even on failure.
+            for federation_id, lock in reversed(self._locks.items()):
+                stack.push_async_callback(self._close_federation, federation_id, lock)
 
 
 __all__ = ["AzureEntraAuth", "AzureFoundryClientCache"]

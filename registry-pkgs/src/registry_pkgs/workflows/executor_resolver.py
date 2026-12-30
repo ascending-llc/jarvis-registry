@@ -21,7 +21,6 @@ from agno.models.base import Model
 from agno.workflow import StepInput, StepOutput
 from agno.workflow.step import StepExecutor
 
-from registry_pkgs.core import a2a_http
 from registry_pkgs.core.config import JwtSigningConfig
 from registry_pkgs.models.a2a_agent import A2AAgent
 from registry_pkgs.models.extended_mcp_server import ExtendedMCPServer
@@ -29,7 +28,7 @@ from registry_pkgs.models.workflow import WorkflowNode
 from registry_pkgs.telemetry.workflow_metrics import record_agent_invocation
 from registry_pkgs.types import UserContextDict
 from registry_pkgs.workflows.a2a_client import HeadersProvider
-from registry_pkgs.workflows.a2a_executor import make_a2a_executor, make_a2a_pool_executor
+from registry_pkgs.workflows.a2a_executor import A2AClientFactory, make_a2a_executor, make_a2a_pool_executor
 from registry_pkgs.workflows.mcp_executor import McpHeadersProvider, make_mcp_executor
 from registry_pkgs.workflows.model_resolution import (
     AzureAdTokenProvider,
@@ -143,7 +142,7 @@ async def build_executor_registry(
     encryption_key: bytes,
     azure_ad_token_provider: AzureAdTokenProvider | None,
     pool_nodes: list[WorkflowNode] | None = None,
-    a2a_httpx_client: a2a_http.AsyncClient | None = None,
+    a2a_client_factory: A2AClientFactory | None = None,
     headers_provider: HeadersProvider | None = None,
     mcp_headers_provider: McpHeadersProvider | None = None,
 ) -> dict[str, StepExecutor]:
@@ -163,7 +162,7 @@ async def build_executor_registry(
         encryption_key:   Key used to decrypt a ModelSource's stored credentials.
         azure_ad_token_provider: Shared Azure AD bearer-token provider for Workload-Identity models.
         pool_nodes:       STEP nodes that use ``a2a_pool`` instead of ``executor_key``.
-        a2a_httpx_client: Optional shared httpx client passed to A2A executors.
+        a2a_client_factory: Optional factory for a fresh HTTP client per A2A execution.
         headers_provider: Optional shared headers provider passed to A2A executors.
         mcp_headers_provider: Optional headers provider for manually-registered MCP servers.
 
@@ -201,7 +200,7 @@ async def build_executor_registry(
                 azure_ad_token_provider=azure_ad_token_provider,
                 auth_context=auth_context,
                 jwt_config=jwt_config,
-                a2a_httpx_client=a2a_httpx_client,
+                a2a_client_factory=a2a_client_factory,
                 headers_provider=headers_provider,
                 mcp_headers_provider=mcp_headers_provider,
             )
@@ -223,7 +222,7 @@ async def build_executor_registry(
             selector_llm=node_model,
             executor_key=synthetic_key,
             jwt_config=jwt_config,
-            httpx_client=a2a_httpx_client,
+            client_factory=a2a_client_factory,
             headers_provider=headers_provider,
         )
         registry[synthetic_key] = _instrumented_executor(raw, "a2a_pool", synthetic_key)
@@ -269,7 +268,7 @@ async def _resolve_executor(
     azure_ad_token_provider: AzureAdTokenProvider | None,
     auth_context: UserContextDict | None,
     jwt_config: JwtSigningConfig,
-    a2a_httpx_client: a2a_http.AsyncClient | None = None,
+    a2a_client_factory: A2AClientFactory | None = None,
     headers_provider: HeadersProvider | None = None,
     mcp_headers_provider: McpHeadersProvider | None = None,
 ) -> StepExecutor:
@@ -314,7 +313,7 @@ async def _resolve_executor(
         return make_a2a_executor(
             a2a_agent,
             jwt_config=jwt_config,
-            httpx_client=a2a_httpx_client,
+            client_factory=a2a_client_factory,
             headers_provider=headers_provider,
         )
 

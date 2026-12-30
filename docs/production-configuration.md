@@ -190,6 +190,10 @@ Before enabling the integration broadly, test with both an allowed and a restric
 
 The header's **Integration guide** connects to the Registry gateway and is the recommended starting point for access to the shared catalog. A server card's MCP configuration instead connects through the direct proxy to one registered server, using a URL shaped like `/gateway/proxy/server/{userId}/{serverPath}`. Copy that URL from the interface when a single-server connection is required; do not distribute a user-specific direct URL as the organization's shared gateway URL.
 
+The direct proxy discards downstream cookies between requests. If a load balancer uses a cookie to keep the MCP handshake and tool invocation on the same backend, use the gateway. It uses one HTTP client for the entire exchange and discards cookies when the call ends.
+
+Register the server's final MCP URL. The direct proxy refuses redirects to another origin, except for an HTTP-to-HTTPS upgrade on the same host using default ports. Redirects must preserve the HTTP method. For example, a same-origin `307` from `/mcp` to `/mcp/` preserves the POST and its body.
+
 ### Troubleshooting
 
 | Symptom | What to check |
