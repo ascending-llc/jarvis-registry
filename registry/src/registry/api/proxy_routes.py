@@ -192,8 +192,13 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 
 
-def _sanitize_hop_by_hop_headers(headers: httpx2.Headers | a2a_http.Headers) -> dict[str, str]:
-    return {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
+# Downstreams must not set cookies on the Registry domain. Inbound cookies are
+# already filtered, and headers.items() would fold multiple Set-Cookie values.
+_BLOCKED_RESPONSE_HEADERS = _HOP_BY_HOP_HEADERS | {"set-cookie"}
+
+
+def _sanitize_response_headers(headers: httpx2.Headers | a2a_http.Headers) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in _BLOCKED_RESPONSE_HEADERS}
 
 
 _MCP_FORWARDED_REQUEST_HEADERS = frozenset(
@@ -641,7 +646,7 @@ async def _forward_to_downstream(
                         loggable_upstream_body(content_bytes),
                     )
 
-                response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
+                response_headers = _sanitize_response_headers(backend_response.headers)
                 # Starlette recalculates Content-Length from the buffered body; the upstream's
                 # value may be stale or wrong (e.g. when upstream mis-reports under chunked encoding).
                 response_headers.pop("content-length", None)
@@ -662,7 +667,7 @@ async def _forward_to_downstream(
 
             logger.info("Streaming SSE from backend")
 
-            response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
+            response_headers = _sanitize_response_headers(backend_response.headers)
             # Content-Length cannot be set for a stream of indeterminate length.
             response_headers.pop("content-length", None)
             # `stream_sse()` below yields from `aiter_bytes()`, which decodes each chunk the same
@@ -898,7 +903,7 @@ async def _forward_a2a(
                             loggable_upstream_body(content_bytes),
                         )
 
-                    response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
+                    response_headers = _sanitize_response_headers(backend_response.headers)
                     # Starlette recalculates Content-Length from the buffered body; the upstream's
                     # value may be stale or wrong (e.g. AgentCore adds Transfer-Encoding: chunked
                     # to complete JSON responses, causing the reported Content-Length to be unreliable).
@@ -919,7 +924,7 @@ async def _forward_a2a(
 
                 logger.info(f"Streaming SSE from A2A agent [{agent_path}]")
 
-                response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
+                response_headers = _sanitize_response_headers(backend_response.headers)
                 # Content-Length cannot be set for a stream of indeterminate length.
                 response_headers.pop("content-length", None)
                 # `stream_sse()` below yields from `aiter_bytes()`, which decodes each chunk the same
@@ -1564,7 +1569,7 @@ async def dynamic_mcp_get_proxy(
                 else ProxyOutcome.FAILURE
             )
 
-            response_headers = _sanitize_hop_by_hop_headers(backend_response.headers)
+            response_headers = _sanitize_response_headers(backend_response.headers)
             # Content-Length cannot be set for a stream of indeterminate length.
             response_headers.pop("content-length", None)
             # `stream_sse()` below yields from `aiter_bytes()`, which decodes each chunk -- see

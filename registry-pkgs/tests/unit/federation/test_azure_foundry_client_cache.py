@@ -12,6 +12,7 @@ from azure.core.exceptions import ClientAuthenticationError
 from beanie import PydanticObjectId
 
 from registry_pkgs.core import a2a_http
+from registry_pkgs.core.egress import GuardedNetworkBackend
 from registry_pkgs.federation.azure_foundry_auth import AzureFoundryAuthService
 from registry_pkgs.federation.azure_foundry_client_cache import AzureEntraAuth, AzureFoundryClientCache
 from registry_pkgs.federation.provider_endpoints import FoundryHostNotAllowedError
@@ -21,6 +22,7 @@ _KEY = b"0" * 32
 _FED_GET = "registry_pkgs.federation.azure_foundry_client_cache.Federation.get"
 _CSC = "registry_pkgs.federation.azure_foundry_client_cache.ClientSecretCredential"
 _DAC = "registry_pkgs.federation.azure_foundry_client_cache.DefaultAzureCredential"
+_TRANSPORT = "registry_pkgs.federation.azure_foundry_client_cache.guarded_a2a_transport"
 
 _CS_CFG = {
     "projectEndpoint": "https://acc.services.ai.azure.com/api/projects/p",
@@ -435,21 +437,58 @@ async def test_rebuild_mode_switch_managed_to_client_secret_closes_credential():
 
 
 @pytest.mark.asyncio
-async def test_get_client_reuses_client_and_facade():
-    federation_id = PydanticObjectId()
+async def test_calls_share_federation_pool_and_facade_but_isolate_cookies() -> None:
     federation = _federation(_CS_CFG)
-    federation.id = federation_id
-    fed_get = AsyncMock(return_value=federation)
+    agent = _agent(federation_id=federation.id)
+    url = "https://acc.services.ai.azure.com/api/projects/p/agents/a/endpoint/protocols/a2a"
+    send = MagicMock(
+        side_effect=[
+            a2a_http.Response(307, headers={"Location": url + "/", "Set-Cookie": "session=first; Path=/"}),
+            a2a_http.Response(200),
+            a2a_http.Response(200),
+        ]
+    )
+    pool = a2a_http.MockTransport(send)
     cache = _cache()
 
-    with patch(_FED_GET, new=fed_get):
-        client = await cache.get_client(_agent(federation_id=federation_id))
-        same = await cache.get_client(_agent(federation_id=federation_id))
+    with (
+        patch(_FED_GET, new=AsyncMock(return_value=federation)) as fed_get,
+        patch(_CSC, return_value=_csc()) as credential,
+        patch(_TRANSPORT, return_value=pool) as build,
+    ):
+        facade = await cache.get_auth_service(federation.id)
+        first = await cache.get_client(agent)
+        await first.post(url, content=b"message")
+        second = await cache.get_client(agent)
+        await second.post(url + "/", content=b"another message")
 
-    assert same is client
-    assert isinstance(client.auth, AzureEntraAuth)
-    assert client.auth._auth_service is cache._facades[federation_id]
-    assert fed_get.await_count == 1
+    build.assert_called_once_with(limits=cache._limits)
+    fed_get.assert_awaited_once_with(federation.id)
+    credential.assert_called_once()
+    assert first is not second
+    assert first._transport.transport is second._transport.transport is pool
+    assert second.timeout == a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+    assert isinstance(first.auth, AzureEntraAuth)
+    assert first.auth is not second.auth
+    assert first.auth._auth_service is second.auth._auth_service is facade
+    requests = [call.args[0] for call in send.call_args_list]
+    assert [request.headers.get("cookie") for request in requests] == [None, "session=first", None]
+    assert all(request.headers["Authorization"] == "Bearer tok" for request in requests)
+    assert requests[1].method == "POST" and requests[1].content == b"message"
+    await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_different_federations_own_separate_guarded_pools() -> None:
+    cache = _cache()
+    first, second = _federation(_CS_CFG), _federation(_CS_CFG)
+    with patch(_FED_GET, new=AsyncMock(side_effect=[first, second])):
+        await cache.get_client(_agent(federation_id=first.id))
+        await cache.get_client(_agent(federation_id=second.id))
+
+    assert cache._transports[first.id] is not cache._transports[second.id]
+    for transport in cache._transports.values():
+        assert isinstance(transport._pool._network_backend, GuardedNetworkBackend)
     await cache.close()
 
 
@@ -461,15 +500,15 @@ async def test_azure_agent_without_federation_ref_raises():
 
 
 @pytest.mark.asyncio
-async def test_rebuild_cannot_interleave_get_client_build():
-    """Regression: get_client builds state + client under one lock; invalidate cannot slip between."""
+async def test_rebuild_cannot_interleave_get_client_build() -> None:
+    """State and pool are built under one lock. A credential rebuild preserves the pool."""
     federation_id = PydanticObjectId()
     federation = _federation(_CS_CFG)
     federation.id = federation_id
     build_started = asyncio.Event()
     release = asyncio.Event()
 
-    async def slow_get(_fid):
+    async def slow_get(_fid: PydanticObjectId) -> SimpleNamespace:
         build_started.set()
         await release.wait()
         return federation
@@ -485,8 +524,7 @@ async def test_rebuild_cannot_interleave_get_client_build():
         client = await get_task
         await inv_task
 
-    assert not client.is_closed
-    assert cache._clients[federation_id] is client
+    assert cache._transports[federation_id] is client._transport.transport
     # client_secret mode always gets a fresh state on invalidate() (not removed outright) —
     # the next access re-fetches a token rather than reusing a stale one.
     assert federation_id in cache._states
@@ -495,21 +533,92 @@ async def test_rebuild_cannot_interleave_get_client_build():
 
 
 @pytest.mark.asyncio
-async def test_close_closes_clients_and_managed_credentials():
+@pytest.mark.parametrize("delete_first", [False, True], ids=["shutdown", "deleted-federation"])
+async def test_federation_pool_and_managed_credential_are_released_once(delete_first: bool) -> None:
     federation_id = PydanticObjectId()
     managed = _dac("m")
+    pool = AsyncMock(spec=a2a_http.AsyncBaseTransport)
     cache = _cache()
 
     with (
-        patch(_FED_GET, new=AsyncMock(return_value=_federation(_MI_CFG))),
-        patch(_DAC, new=MagicMock(return_value=managed)),
+        patch(_FED_GET, new=AsyncMock(side_effect=[_federation(_MI_CFG), None])),
+        patch(_DAC, return_value=managed),
+        patch(_TRANSPORT, return_value=pool),
     ):
         await cache.get_access_token(federation_id)  # builds managed credential
         client = await cache.get_client(_agent(federation_id=federation_id))
+        await client.aclose()
+        pool.aclose.assert_not_awaited()
+        if delete_first:
+            with pytest.raises(ValueError, match="not found"):
+                await cache.force_rebuild(federation_id)
+            pool.aclose.assert_awaited_once()
+            managed.close.assert_awaited_once()
         await cache.close()
 
-    assert client.is_closed
+    assert federation_id not in cache._transports
+    assert federation_id not in cache._facades
+    pool.aclose.assert_awaited_once()
     managed.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["transport", "credential"])
+async def test_close_releases_all_federations_even_when_one_close_fails(failure: str) -> None:
+    cache = _cache()
+    federations = [_federation(_MI_CFG), _federation(_MI_CFG)]
+    pools = [AsyncMock(spec=a2a_http.AsyncBaseTransport) for _ in federations]
+    credentials = [_dac() for _ in federations]
+    failing_close = pools[0].aclose if failure == "transport" else credentials[0].close
+    failing_close.side_effect = OSError("close failed")
+
+    with (
+        patch(_FED_GET, new=AsyncMock(side_effect=federations)),
+        patch(_DAC, side_effect=credentials),
+        patch(_TRANSPORT, side_effect=pools),
+    ):
+        for federation in federations:
+            await cache.force_rebuild(federation.id, auth_failure=True)
+            await cache.get_access_token(federation.id)
+            await cache.get_client(_agent(federation_id=federation.id))
+
+    with pytest.raises(OSError, match="close failed"):
+        await cache.close()
+
+    assert not cache._states and not cache._facades and not cache._transports
+    assert not cache._locks and not cache._last_auth_rebuild
+    await cache.close()
+    for pool, credential in zip(pools, credentials, strict=True):
+        pool.aclose.assert_awaited_once()
+        credential.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_in_flight_token_request() -> None:
+    cache = _cache()
+    federation_id = PydanticObjectId()
+    managed = _dac()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch_token(scope: str) -> AccessToken:
+        started.set()
+        await release.wait()
+        return AccessToken("token", int(time.time()) + 3600)
+
+    managed.get_token.side_effect = fetch_token
+    with patch(_FED_GET, new=AsyncMock(return_value=_federation(_MI_CFG))), patch(_DAC, return_value=managed):
+        request = asyncio.create_task(cache.get_access_token(federation_id))
+        await started.wait()
+        closing = asyncio.create_task(cache.close())
+        await asyncio.sleep(0)
+        managed.close.assert_not_awaited()
+        release.set()
+        await asyncio.gather(request, closing)
+
+    managed.close.assert_awaited_once()
+    with pytest.raises(RuntimeError, match="cache is closed"):
+        await cache.get_access_token(federation_id)
 
 
 @pytest.mark.asyncio

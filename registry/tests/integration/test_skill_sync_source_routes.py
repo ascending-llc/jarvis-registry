@@ -494,8 +494,10 @@ class TestSkillSyncCallbackSession:
         container.skill_sync_service = MagicMock(spec=SkillSyncService)
         container.skill_sync_token_service = MagicMock(spec=SkillSyncTokenService)
         container.skill_sync_token_service.store_tokens.return_value = True
-        container.mcp_proxy_client = MagicMock(spec=AsyncClient)
-        container.mcp_proxy_client.post.return_value = Response(200, json={"access_token": "test"}, request=MagicMock())
+        github = MagicMock(spec=AsyncClient)
+        github.__aenter__.return_value = github
+        container.new_skill_sync_client = MagicMock(return_value=github)
+        github.post.return_value = Response(200, json={"access_token": "test"}, request=MagicMock())
 
         app = FastAPI()
         app.state.container = container
@@ -528,7 +530,7 @@ class TestSkillSyncCallbackSession:
             flow = await container.flow_state_manager.get_flow(flow_id)
             assert flow is not None and flow.status == OAuthFlowStatus.PENDING
             container.skill_sync_source_crud_service.get_source.assert_not_awaited()
-            container.mcp_proxy_client.post.assert_not_awaited()
+            github.post.assert_not_awaited()
             container.skill_sync_token_service.store_tokens.assert_not_awaited()
 
             sign_in(client, USER_ID, "skill-sync-write")
@@ -538,7 +540,7 @@ class TestSkillSyncCallbackSession:
             assert await container.flow_state_manager.get_flow(flow_id) is None
             replay = await client.get(callback, params=params)
             assert replay.headers["location"] == f"{sources_url}/{source.id}"
-            container.mcp_proxy_client.post.assert_awaited_once()
+            github.post.assert_awaited_once()
             store = container.skill_sync_token_service.store_tokens
             store.assert_awaited_once()
             assert store.await_args.kwargs["user_id"] == USER_ID

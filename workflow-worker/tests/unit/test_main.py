@@ -39,7 +39,7 @@ async def test_main_initializes_and_closes_shared_resources(
     redis_client = object()
     directive_queue = object()
     cancellation_manager = object()
-    http_client = SimpleNamespace(aclose=AsyncMock())
+    a2a_transport = SimpleNamespace(aclose=AsyncMock())
     azure_client_cache = SimpleNamespace(close=AsyncMock())
     azure_model_credential = SimpleNamespace(token_provider=object(), close=MagicMock())
     runner = object()
@@ -53,6 +53,20 @@ async def test_main_initializes_and_closes_shared_resources(
     initialize_telemetry = MagicMock()
     shutdown_telemetry_safe = MagicMock()
 
+    async def build_runner(
+        queue: object, redis: object, client_factory: main.A2AClientFactory, cache: object, credential: object
+    ) -> object:
+        assert queue is directive_queue and redis is redis_client
+        assert cache is azure_client_cache and credential is azure_model_credential
+        async with client_factory() as first, client_factory() as second:
+            assert first is not second
+            assert first._transport.transport is second._transport.transport is a2a_transport
+            assert first.timeout == main.a2a_http.Timeout(connect=30.0, read=None, write=60.0, pool=30.0)
+        a2a_transport.aclose.assert_not_awaited()
+        if runner_error is not None:
+            raise runner_error
+        return runner
+
     monkeypatch.setattr(main, "settings", mock_settings)
     monkeypatch.setattr(main, "_initialize_telemetry", initialize_telemetry)
     monkeypatch.setattr(main, "_shutdown_telemetry_safe", shutdown_telemetry_safe)
@@ -63,10 +77,9 @@ async def test_main_initializes_and_closes_shared_resources(
     monkeypatch.setattr(main, "DirectiveQueue", lambda: directive_queue)
     monkeypatch.setattr(main, "MongoBackedCancellationManager", lambda **_kwargs: cancellation_manager)
     monkeypatch.setattr(main, "set_cancellation_manager", MagicMock())
-    monkeypatch.setattr(main, "guarded_a2a_client", lambda **_kwargs: http_client)
+    monkeypatch.setattr(main, "guarded_a2a_transport", lambda: a2a_transport)
     monkeypatch.setattr(main, "AzureFoundryClientCache", lambda **_kwargs: azure_client_cache)
     monkeypatch.setattr(main, "AzureModelCredential", lambda: azure_model_credential)
-    build_runner = AsyncMock(return_value=runner, side_effect=runner_error)
     monkeypatch.setattr(main, "_build_runner", build_runner)
     monkeypatch.setattr(main.asyncio, "get_running_loop", lambda: loop)
     monkeypatch.setattr(main, "_run_scheduler_loop", run_scheduler_loop)
@@ -86,10 +99,7 @@ async def test_main_initializes_and_closes_shared_resources(
 
     init_mongodb.assert_awaited_once_with(mock_settings.mongo_config)
     create_redis.assert_awaited_once_with(mock_settings.redis_config)
-    build_runner.assert_awaited_once_with(
-        directive_queue, redis_client, http_client, azure_client_cache, azure_model_credential
-    )
-    http_client.aclose.assert_awaited_once_with()
+    a2a_transport.aclose.assert_awaited_once_with()
     azure_client_cache.close.assert_awaited_once_with()
     azure_model_credential.close.assert_called_once_with()
     close_redis.assert_awaited_once_with(redis_client)
@@ -211,7 +221,8 @@ async def test_main_closes_redis_and_telemetry_after_scheduler_drains(monkeypatc
     monkeypatch.setattr(main, "DirectiveQueue", object)
     monkeypatch.setattr(main, "MongoBackedCancellationManager", lambda **_kwargs: object())
     monkeypatch.setattr(main, "set_cancellation_manager", MagicMock())
-    monkeypatch.setattr(main, "guarded_a2a_client", lambda **_kwargs: SimpleNamespace(aclose=AsyncMock()))
+    transport = SimpleNamespace(aclose=AsyncMock(side_effect=lambda: call_order.append("transport")))
+    monkeypatch.setattr(main, "guarded_a2a_transport", lambda: transport)
     monkeypatch.setattr(main, "AzureFoundryClientCache", lambda **_kwargs: SimpleNamespace(close=AsyncMock()))
     monkeypatch.setattr(
         main,
@@ -228,7 +239,7 @@ async def test_main_closes_redis_and_telemetry_after_scheduler_drains(monkeypatc
 
     await main.main()
 
-    assert call_order == ["scheduler", "redis", "shutdown"]
+    assert call_order == ["scheduler", "transport", "redis", "shutdown"]
 
 
 @pytest.mark.asyncio
@@ -254,8 +265,11 @@ async def test_build_runner_supplies_a2a_headers_provider(monkeypatch: pytest.Mo
 
     azure_client_cache = object()
     azure_model_credential = SimpleNamespace(token_provider=object())
-    await main._build_runner(object(), object(), object(), azure_client_cache, azure_model_credential)
+    client_factory = MagicMock()
+    await main._build_runner(object(), object(), client_factory, azure_client_cache, azure_model_credential)
 
+    assert captured["a2a_client_factory"] is client_factory
+    client_factory.assert_not_called()
     assert captured["headers_provider"] is headers_provider
     assert "fallback_model" not in captured
     assert captured["encryption_key"] == b"test-key"

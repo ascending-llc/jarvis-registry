@@ -1,6 +1,7 @@
 import copy
 import logging
 import tarfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,8 +57,8 @@ class SkillSyncGitHubService:
     decompression safeguards. It does not interpret Skill metadata or write database state.
     """
 
-    def __init__(self, http_client: httpx2.AsyncClient) -> None:
-        self._http_client = http_client
+    def __init__(self, client_factory: Callable[[], httpx2.AsyncClient]) -> None:
+        self._client_factory = client_factory
 
     async def resolve_commit_sha(
         self,
@@ -82,7 +83,8 @@ class SkillSyncGitHubService:
         if timeout is not None:
             request_kwargs["timeout"] = timeout
         try:
-            response = await self._http_client.get(url, **request_kwargs)
+            async with self._client_factory() as client:
+                response = await client.get(url, **request_kwargs)
             _raise_for_github_status(response, owner, repo, ref)
             return response.json()["sha"]
         except GitHubDownloadError:
@@ -110,7 +112,10 @@ class SkillSyncGitHubService:
             "Accept": "application/vnd.github+json",
         }
         try:
-            async with self._http_client.stream("GET", url, headers=headers, follow_redirects=True) as response:
+            async with (
+                self._client_factory() as client,
+                client.stream("GET", url, headers=headers) as response,
+            ):
                 _raise_for_github_status(response, owner, repo, ref)
 
                 total_size = 0

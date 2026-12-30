@@ -41,6 +41,7 @@ from registry.core.proxy_call import ProxyCall
 from registry.services.generated_token_policy import INTERACTIVE_CLIENT_ID
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.consent_store import ConsentStore, PendingConsentStore
+from registry_pkgs.core.egress import per_call_a2a_client, per_call_httpx2_client
 from registry_pkgs.core.exceptions import (
     DownstreamAuthRejectedException,
     InternalServerException,
@@ -1409,13 +1410,23 @@ async def test_post_proxy_401_refresh_resends_once(monkeypatch, method):
         return "t2"
 
     oauth_service.recover_from_unauthorized = AsyncMock(side_effect=refreshed)
-    downstream = _FakeDownstream(401, 200)
+    sent: list[httpx2.Request] = []
 
-    resp = await _proxy(downstream, _make_server(auth_mode=McpAuthMode.OAUTH), oauth_service, method)
+    def downstream(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            return httpx2.Response(
+                401, headers={"WWW-Authenticate": _DOWNSTREAM_CHALLENGE, "Set-Cookie": "retry=1; Path=/"}
+            )
+        return httpx2.Response(200, json={"result": {}})
+
+    async with per_call_httpx2_client(httpx2.MockTransport(downstream)) as client:
+        resp = await _proxy(client, _make_server(auth_mode=McpAuthMode.OAUTH), oauth_service, method)
 
     assert resp.status_code == 200
     assert "www-authenticate" not in {k.lower() for k in resp.headers}
-    assert [h["Authorization"] for h in downstream.sent_headers] == ["Bearer t1", "Bearer t2"]
+    assert [req.headers["Authorization"] for req in sent] == ["Bearer t1", "Bearer t2"]
+    assert [req.headers.get("cookie") for req in sent] == [None, "retry=1"]
     assert oauth_service.recover_from_unauthorized.await_args.kwargs == {
         "rejected_access_token": "t1",
         "www_authenticate": _DOWNSTREAM_CHALLENGE,
@@ -2054,6 +2065,83 @@ async def test_direct_legacy_reauth_preserves_url_elicitation_id(monkeypatch: py
     parse.assert_called_once_with("https://login.example/auth")
 
 
+async def test_mcp_preserves_explicit_server_cookie() -> None:
+    server = _make_server()
+    server.config["headers"] = {"Cookie": "configured=1"}
+    downstream = Mock(return_value=httpx2.Response(200, json={"result": {}}))
+    async with per_call_httpx2_client(httpx2.MockTransport(downstream)) as client:
+        response = await _proxy(client, server, Mock())
+    assert response.status_code == 200
+    assert downstream.call_args.args[0].headers["cookie"] == "configured=1"
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_mcp_refused_redirect_returns_proxy_error(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    _token_header_builder(monkeypatch, ["token"])
+    target = "https://other.example/path"
+    downstream = Mock(return_value=httpx2.Response(307, headers={"Location": target}))
+    async with per_call_httpx2_client(httpx2.MockTransport(downstream)) as client:
+        if method == "GET":
+            response = await _get(client, _make_server(), Mock())
+            assert response.status_code == 500
+        else:
+            response = await _proxy(client, _make_server(), Mock())
+            assert response.status_code == 200
+            assert json.loads(response.body)["error"] == {"code": -32603, "message": "gateway internal error"}
+    downstream.assert_called_once()
+    assert "location" not in response.headers
+
+
+@pytest.mark.parametrize("is_jsonrpc", [True, False])
+async def test_a2a_refused_redirect_returns_proxy_error(is_jsonrpc: bool) -> None:
+    downstream = Mock(return_value=a2a_http.Response(307, headers={"Location": "https://other.example/path"}))
+    async with per_call_a2a_client(a2a_http.MockTransport(downstream)) as client:
+        response = await proxy_routes._forward_a2a(
+            _a2a_request(), "https://agent.example.com/a2a", client, "test-agent", is_jsonrpc=is_jsonrpc
+        )
+    downstream.assert_called_once()
+    assert "location" not in response.headers
+    assert response.status_code == (200 if is_jsonrpc else 502)
+    message = "Failed to communicate with agent"
+    assert json.loads(response.body)["error"] == ({"code": -32603, "message": message} if is_jsonrpc else message)
+
+
+@pytest.mark.parametrize("protocol", ["mcp", "a2a"])
+async def test_proxy_follows_same_origin_307_preserving_post_body(protocol: str) -> None:
+    url = "https://example.com/mcp"
+    message = _direct_message()
+    request = _direct_request(message)
+    body = await request.body()
+    http = httpx2 if protocol == "mcp" else a2a_http
+    sent: list[tuple[str, str, bytes]] = []
+
+    def downstream(req: httpx2.Request | a2a_http.Request) -> httpx2.Response | a2a_http.Response:
+        sent.append((req.method, str(req.url), req.content))
+        if len(sent) == 1:
+            return http.Response(307, headers={"Location": "/mcp/"})
+        return http.Response(200, content=b"done")
+
+    if protocol == "mcp":
+        async with per_call_httpx2_client(httpx2.MockTransport(downstream)) as client:
+            response = await proxy_routes._forward_to_downstream(
+                call=ProxyCall.from_message(1, "tools/call", message, body, _MODERN),
+                request=request,
+                target_url=url,
+                proxy_client=client,
+                headers={},
+                metrics=_recorder(),
+            )
+    else:
+        async with per_call_a2a_client(a2a_http.MockTransport(downstream)) as client:
+            response = await proxy_routes._forward_a2a(request, url, client, "test-agent")
+    assert response.status_code == 200
+    assert response.body == b"done"
+    assert sent == [("POST", url, body), ("POST", url + "/", body)]
+
+
+_DOWNSTREAM_COOKIES = [("Set-Cookie", "first=value"), ("set-cookie", "second=value")]
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_direct_downstream_input_result_passthrough_and_close(streaming: bool) -> None:
     payload = b'{ "jsonrpc":"2.0","id":1,"result":{"resultType":"input_required", "requestState":"opaque", "inputRequests":{"downstream":{"method":"elicitation/create","params":{"mode":"url","url":"https://example.com","message":"approve"}}}} }'
@@ -2073,7 +2161,9 @@ async def test_direct_downstream_input_result_passthrough_and_close(streaming: b
 
     def downstream(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
-            200, headers={"content-type": "text/event-stream" if streaming else "application/json"}, stream=stream
+            200,
+            headers=[("content-type", "text/event-stream" if streaming else "application/json"), *_DOWNSTREAM_COOKIES],
+            stream=stream,
         )
 
     message = _direct_message()
@@ -2094,6 +2184,7 @@ async def test_direct_downstream_input_result_passthrough_and_close(streaming: b
             assert "content-length" not in response.headers
         else:
             content = response.body
+        assert "set-cookie" not in response.headers
         assert content == wire
         assert stream.closed
 
@@ -2115,10 +2206,11 @@ async def test_forward_a2a_uses_own_decoder_set(monkeypatch: pytest.MonkeyPatch,
     assert coding in a2a_http.DECODABLE_CONTENT_ENCODINGS
     monkeypatch.setattr(proxy_routes, "_HTTPX_DECODABLE_CONTENT_ENCODINGS", frozenset())
     headers = a2a_http.Headers(
-        {
-            "content-type": "text/event-stream" if streaming else "application/json",
-            "content-encoding": coding,
-        }
+        [
+            ("content-type", "text/event-stream" if streaming else "application/json"),
+            ("content-encoding", coding),
+            *_DOWNSTREAM_COOKIES,
+        ]
     )
 
     async def chunks():
@@ -2137,7 +2229,9 @@ async def test_forward_a2a_uses_own_decoder_set(monkeypatch: pytest.MonkeyPatch,
 
     assert response.status_code == 200
     assert "content-encoding" not in response.headers
+    assert "set-cookie" not in response.headers
     if streaming:
+        context.__aexit__.assert_not_awaited()
         assert b"".join([chunk async for chunk in response.body_iterator]) == b"{}"
     else:
         assert response.body == b"{}"
@@ -2227,7 +2321,9 @@ async def test_get_proxy_strips_content_encoding_only_when_decoded(
         yield body
 
     backend = SimpleNamespace(
-        headers=httpx2.Headers({"content-type": "text/event-stream", "content-encoding": "gzip"}),
+        headers=httpx2.Headers(
+            [("content-type", "text/event-stream"), ("content-encoding", "gzip"), *_DOWNSTREAM_COOKIES]
+        ),
         status_code=200,
         aiter_bytes=chunks,
     )
@@ -2239,6 +2335,8 @@ async def test_get_proxy_strips_content_encoding_only_when_decoded(
     response = await _get(client, _make_server(), Mock())
 
     assert response.status_code == 200
+    assert "set-cookie" not in response.headers
+    context.__aexit__.assert_not_awaited()
     assert response.headers.get("content-encoding") == (None if can_decode else "gzip")
     assert b"".join([chunk async for chunk in response.body_iterator]) == body
     context.__aexit__.assert_awaited_once()

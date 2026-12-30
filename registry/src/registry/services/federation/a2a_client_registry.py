@@ -52,5 +52,7 @@ class A2AClientRegistry:
         )
 
     async def close(self) -> None:
-        await self._agentcore_registry.close()
-        await self._azure_client_cache.close()
+        try:
+            await self._agentcore_registry.close()
+        finally:
+            await self._azure_client_cache.close()

@@ -110,6 +110,10 @@ That enables:
 
 Direct routes still check the applicable server or agent resource permissions. Review the telemetry configured for that route rather than assuming it emits every field needed for an investigation.
 
+The direct A2A proxy discards downstream cookies between requests. If an agent requires the same cookie for the initial message and subsequent status checks, use the gateway's `execute_agent` tool. It keeps cookies for the duration of that call.
+
+Register the agent's final URL. The direct proxy refuses redirects to another origin, except for an HTTP-to-HTTPS upgrade on the same host using default ports. Redirects must preserve the HTTP method.
+
 The MCP direct-connect proxy refuses `tools/call` for any tool in the Registry's server-wide `disabledTools` list before forwarding, while its handshake `tools/list` still passes the downstream list through unfiltered. That list hides disabled tools from `discover_servers` and rejects them on both `execute_tool` and direct-proxy `tools/call`; it is not a per-user tool permission. See [MCP Tool Enablement API](../design/mcp-tool-enablement-api.md) for the full contract.
 
 ---

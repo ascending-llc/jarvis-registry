@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import socket
+from collections.abc import AsyncIterator, Callable
+from types import ModuleType
 from typing import Any
+from unittest.mock import AsyncMock
 
 import anyio
 import httpcore
@@ -21,6 +24,8 @@ from registry_pkgs.core.egress import (
     guarded_httpx2_client,
     guarded_httpx2_transport,
     guarded_mcp_http_client_factory,
+    per_call_a2a_client,
+    per_call_httpx2_client,
     validate_egress_url,
 )
 
@@ -464,3 +469,165 @@ class TestGuardedNetworkBackend:
             "Direct AsyncClient() calls are disallowed outside egress.py factories; "
             f"use guarded_*_client or internal_*_client instead: {violations}"
         )
+
+
+type _Request = httpx2.Request | a2a_http.Request
+type _Response = httpx2.Response | a2a_http.Response
+type _ClientFactory = Callable[..., httpx2.AsyncClient | a2a_http.AsyncClient]
+
+
+async def _body() -> AsyncIterator[bytes]:
+    yield b"payload"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("http", "new_client"),
+    [(httpx2, per_call_httpx2_client), (a2a_http, per_call_a2a_client)],
+    ids=["httpx2", "a2a"],
+)
+class TestPerCallClients:
+    async def test_isolated_cookies_over_one_borrowed_pool(self, http: ModuleType, new_client: _ClientFactory) -> None:
+        cookies: list[str | None] = []
+
+        def respond(request: _Request) -> _Response:
+            cookies.append(request.headers.get("cookie"))
+            return http.Response(200, headers={"Set-Cookie": f"session={len(cookies)}; Path=/"})
+
+        url = "https://service.test/mcp"
+        async with http.MockTransport(respond) as pool:
+            pool.aclose = AsyncMock()
+            async with new_client(pool, trust_env=True) as first:
+                assert not first.trust_env
+                await first.get(url)
+                async with new_client(pool) as second:
+                    await second.get(url)
+                    await second.get(url)
+                await first.get(url)
+            async with new_client(pool) as third:
+                await third.get(url)
+            assert cookies == [None, None, "session=2", "session=1", None]
+            pool.aclose.assert_not_awaited()
+        pool.aclose.assert_awaited_once()
+
+    async def test_pool_cannot_be_replaced_by_proxy_or_mounts(
+        self, http: ModuleType, new_client: _ClientFactory
+    ) -> None:
+        async with http.MockTransport(lambda _: http.Response(200)) as pool:
+            with pytest.raises(ValueError, match="Outbound proxy"):
+                new_client(pool, proxy="https://proxy.test")
+            with pytest.raises(ValueError, match="mounts"):
+                new_client(pool, mounts={"all://": pool})
+
+    @pytest.mark.parametrize("status", [307, 308])
+    async def test_post_redirect_keeps_body_and_cookie_and_streams_final_response(
+        self, http: ModuleType, new_client: _ClientFactory, status: int
+    ) -> None:
+        sent: list[_Request] = []
+        redirect = http.Response(
+            status, headers={"Location": "/mcp/", "Set-Cookie": "sid=one; Path=/"}, content=_body()
+        )
+
+        def respond(request: _Request) -> _Response:
+            sent.append(request)
+            if len(sent) == 1:
+                return redirect
+            assert redirect.is_closed and redirect.content == b"payload"
+            return http.Response(200, content=_body())
+
+        async with new_client(http.MockTransport(respond), max_redirects=1) as client:
+            async with client.stream("POST", "https://service.test/mcp", content=b"message") as response:
+                assert not response.is_closed
+                assert await response.aread() == b"payload"
+        assert [(r.method, r.url.path, r.content, r.headers.get("cookie")) for r in sent] == [
+            ("POST", "/mcp", b"message", None),
+            ("POST", "/mcp/", b"message", "sid=one"),
+        ]
+
+    async def test_failed_redirect_read_closes_response_without_following(
+        self, http: ModuleType, new_client: _ClientFactory
+    ) -> None:
+        async def broken_body() -> AsyncIterator[bytes]:
+            yield b"partial"
+            raise OSError("stream failed")
+
+        redirect = http.Response(307, headers={"Location": "/next"}, content=broken_body())
+        respond = AsyncMock(return_value=redirect)
+        async with new_client(http.MockTransport(respond)) as client:
+            with pytest.raises(OSError, match="stream failed"):
+                await client.send(http.Request("GET", "https://service.test/"), stream=True)
+        respond.assert_awaited_once()
+        assert redirect.is_closed
+
+    @pytest.mark.parametrize(
+        ("source", "location"),
+        [
+            ("https://service.test/old", "https://service.test/new"),
+            ("http://service.test:80/old", "https://service.test:443/new"),
+            ("https://service.test:8000/old", "https://service.test:8000/new"),
+        ],
+    )
+    async def test_get_follows_same_origin_and_default_port_upgrade(
+        self, http: ModuleType, new_client: _ClientFactory, source: str, location: str
+    ) -> None:
+        def respond(request: _Request) -> _Response:
+            if request.url.path == "/old":
+                return http.Response(301, headers={"Location": location})
+            return http.Response(200)
+
+        async with new_client(http.MockTransport(respond)) as client:
+            response = await client.get(source)
+        assert response.status_code == 200
+        assert response.request.method == "GET"
+        assert response.request.url == http.URL(location)
+
+    @pytest.mark.parametrize(
+        ("source", "status", "location"),
+        [
+            ("https://service.test", 301, "/new"),
+            ("https://service.test", 302, "/new"),
+            ("https://service.test", 303, "/new"),
+            ("https://service.test", 307, "https://other.test"),
+            ("https://service.test", 307, "https://service.test:8443"),
+            ("https://service.test", 307, "http://service.test"),
+            ("http://service.test:8080", 307, "https://service.test"),
+            ("https://service.test", 307, "https://userinfo@service.test"),
+        ],
+    )
+    async def test_refuses_before_sending_next_request_and_closes_response(
+        self, http: ModuleType, new_client: _ClientFactory, source: str, status: int, location: str
+    ) -> None:
+        redirect = http.Response(status, headers={"Location": location + "/private?query=value"}, content=_body())
+        sent: list[_Request] = []
+
+        def respond(request: _Request) -> _Response:
+            sent.append(request)
+            return redirect if len(sent) == 1 else http.Response(200)
+
+        async with new_client(http.MockTransport(respond), follow_redirects=True) as client:
+            request = http.Request("POST", source, content=b"message")
+            with pytest.raises(http.RequestError) as exc:
+                await client.send(request, stream=True, follow_redirects=True)
+        assert sent == [request]
+        assert exc.value.request is request
+        assert str(exc.value) == "Downstream redirect refused"
+        assert redirect.is_closed
+
+    @pytest.mark.parametrize("max_redirects", [0, 2])
+    async def test_loop_stops_at_budget_and_releases_every_response(
+        self, http: ModuleType, new_client: _ClientFactory, max_redirects: int
+    ) -> None:
+        responses: list[_Response] = []
+
+        def respond(request: _Request) -> _Response:
+            assert len(responses) <= max_redirects
+            response = http.Response(307, headers={"Location": "/loop"}, content=_body())
+            responses.append(response)
+            return response
+
+        async with new_client(http.MockTransport(respond), max_redirects=max_redirects) as client:
+            with pytest.raises(http.TooManyRedirects):
+                await client.send(http.Request("GET", "https://service.test/loop"), stream=True)
+        assert len(responses) == max_redirects + 1
+        assert all(response.is_closed for response in responses)

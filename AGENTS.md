@@ -65,6 +65,7 @@ After each stage, stop and wait for the developer's answers before starting the 
 ### Python
 - **Tooling**: `uv` (never `pip`), FastAPI, Pydantic models for request/response and config (`BaseSettings` for env-loaded config), ruff for lint and format.
 - **Async**: use `async`/`await` for all I/O. Never block the event loop. For Redis, use the `redis.asyncio` client from `registry_pkgs.database.redis_client` and await commands (for pipelines, queue commands and await `execute()`). Ruff `TID251` bans the sync client. Never offload Redis calls with `asyncio.to_thread` or `run_in_threadpool`.
+- **Never cache or share HTTP clients across calls made on behalf of users.** A shared cookie jar can send one user's cookies with another user's request. Cache the transport and create a client per call with `per_call_httpx2_client` or `per_call_a2a_client` from `registry_pkgs.core.egress`.
 - **Type hints** on all functions and methods. Annotate nullable values as `type | None`.
 - **Constants**: name non-obvious literals as module-level constants. Put constants shared across modules in `registry/src/registry/constants.py`.
 - **Logging**: use a module-level `logger = logging.getLogger(__name__)`; logging is already configured centrally. Never log passwords, tokens or PII.

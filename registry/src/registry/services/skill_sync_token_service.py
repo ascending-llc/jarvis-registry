@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -41,8 +42,8 @@ def build_skill_sync_token_identifier(source_id: str | PydanticObjectId) -> str:
 
 
 class SkillSyncTokenService:
-    def __init__(self, http_client: httpx2.AsyncClient) -> None:
-        self._http_client = http_client
+    def __init__(self, client_factory: Callable[[], httpx2.AsyncClient]) -> None:
+        self._client_factory = client_factory
 
     async def resolve_access_token(
         self,
@@ -125,16 +126,17 @@ class SkillSyncTokenService:
         client_secret: str,
         refresh_token: str,
     ) -> OAuthTokens:
-        response = await self._http_client.post(
-            _GITHUB_TOKEN_URL,
-            headers={"Accept": "application/json"},
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
-        )
+        async with self._client_factory() as client:
+            response = await client.post(
+                _GITHUB_TOKEN_URL,
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            )
         response.raise_for_status()
         payload = response.json()
         if payload.get("error") or not payload.get("access_token"):

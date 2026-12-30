@@ -1,18 +1,19 @@
 import io
 import tarfile
-from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from pathlib import Path
+from unittest.mock import Mock
 
 import httpx2
 import pytest
 
+from registry.container import RegistryContainer
 from registry.services.skill_sync_github_service import (
-    MAX_TARBALL_SIZE,
     GitHubDownloadError,
     SkillSyncGitHubService,
     _match_prefix,
     _strip_top_dir,
 )
+from registry_pkgs.core.egress import per_call_httpx2_client
 from registry_pkgs.models.enums import SkillSyncJobErrorCode
 
 
@@ -33,219 +34,106 @@ def _make_tarball(
     return buf.getvalue()
 
 
-class _FakeResponse:
-    def __init__(
-        self,
-        status_code: int = 200,
-        content: bytes = b"",
-        headers: dict | None = None,
-        json_data: dict | None = None,
-    ):
-        self.status_code = status_code
-        self.content = content
-        self.headers = headers or {}
-        self._json_data = json_data
-
-    def json(self):
-        return self._json_data
-
-    async def aiter_bytes(self):
-        yield self.content
-
-
-def _make_client(*, get_response: _FakeResponse, stream_response: _FakeResponse | None = None) -> AsyncMock:
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=get_response)
-
-    if stream_response is not None:
-
-        @asynccontextmanager
-        async def _stream(*args, **kwargs):
-            yield stream_response
-
-        client.stream = _stream
-
-    return client
-
-
-def _make_streaming_error_client(*, get_response: _FakeResponse, stream_exc: Exception) -> AsyncMock:
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=get_response)
-
-    @asynccontextmanager
-    async def _stream(*args, **kwargs):
-        raise stream_exc
-        yield  # noqa: RUF027  # pragma: no cover
-
-    client.stream = _stream
-    return client
-
-
-def _sha_response(sha: str = "a" * 40) -> _FakeResponse:
-    return _FakeResponse(json_data={"sha": sha})
-
-
-# ── resolve_commit_sha ───────────────────────────────────────
+def _service(*responses: httpx2.Response | httpx2.HTTPError) -> SkillSyncGitHubService:
+    pool = httpx2.MockTransport(Mock(side_effect=responses))
+    return SkillSyncGitHubService(lambda: per_call_httpx2_client(pool))
 
 
 @pytest.mark.asyncio
-async def test_resolve_commit_sha_success():
+async def test_resolve_commit_sha_success() -> None:
     sha = "a" * 40
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(json_data={"sha": sha}))
-    service = SkillSyncGitHubService(client)
-    result = await service.resolve_commit_sha(owner="org", repo="repo", ref="main", access_token="tok")
-    assert result == sha
+    service = _service(httpx2.Response(200, json={"sha": sha}))
+    assert await service.resolve_commit_sha(owner="org", repo="repo", ref="main", access_token="tok") == sha
 
 
-@pytest.mark.asyncio
-async def test_resolve_commit_sha_auth_failed():
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=401))
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.resolve_commit_sha(owner="o", repo="r", ref="main", access_token="bad")
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_AUTH_FAILED
-
-
-@pytest.mark.asyncio
-async def test_resolve_commit_sha_not_found():
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=404))
-    service = SkillSyncGitHubService(client)
+@pytest.mark.parametrize(
+    "status, error",
+    [
+        (401, SkillSyncJobErrorCode.GITHUB_AUTH_FAILED),
+        (404, SkillSyncJobErrorCode.GITHUB_NOT_FOUND),
+    ],
+)
+async def test_resolve_commit_sha_failure(status: int, error: SkillSyncJobErrorCode) -> None:
+    service = _service(httpx2.Response(status))
     with pytest.raises(GitHubDownloadError) as exc_info:
         await service.resolve_commit_sha(owner="o", repo="r", ref="main", access_token="tok")
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_NOT_FOUND
-
-
-# ── download_tarball ──────────────────────────────────────────
+    assert exc_info.value.error_code == error
 
 
 @pytest.mark.asyncio
-async def test_download_tarball_success(tmp_path):
+async def test_download_tarball_isolates_commit_and_download_cookies_across_redirects(tmp_path: Path) -> None:
     tarball = _make_tarball({"skills/hello/SKILL.md": b"# Hello"})
     sha = "a" * 40
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_sha_response(sha))
-    streamed_urls: list[str] = []
+    commit_url = "https://api.github.com/repos/org/repo/commits/main"
+    archive_url = f"https://api.github.com/repos/org/repo/tarball/{sha}"
+    download_url = f"https://codeload.github.com/org/repo/tar.gz/{sha}"
+    requests: list[httpx2.Request] = []
 
-    @asynccontextmanager
-    async def _stream(method, url, **kwargs):
-        streamed_urls.append(url)
-        yield _FakeResponse(content=tarball)
+    def github(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if str(request.url) == commit_url:
+            return httpx2.Response(200, json={"sha": sha}, headers={"Set-Cookie": "commit=1; Path=/"})
+        if str(request.url) == archive_url:
+            return httpx2.Response(302, headers={"Location": download_url})
+        assert str(request.url) == download_url
+        return httpx2.Response(200, content=tarball, headers={"Set-Cookie": "archive=1; Path=/"})
 
-    client.stream = _stream
-    service = SkillSyncGitHubService(client)
-    dest = tmp_path / "tarball.tar.gz"
-    commit_sha = await service.download_tarball(
-        owner="org", repo="repo", ref="main", access_token="tok", dest_path=dest
-    )
-    assert commit_sha == sha
-    assert streamed_urls == [f"https://api.github.com/repos/org/repo/tarball/{sha}"]
-    assert dest.exists()
-    assert dest.stat().st_size == len(tarball)
-
-
-@pytest.mark.asyncio
-async def test_download_tarball_auth_failed(tmp_path):
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=401))
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.download_tarball(
-            owner="o", repo="r", ref="main", access_token="bad", dest_path=tmp_path / "t.tar.gz"
+    container = RegistryContainer(Mock(), db_client=Mock(), redis_client=Mock())
+    container.skill_sync_transport = httpx2.MockTransport(github)
+    service = container.skill_sync_github_service
+    for token in ("first", "second"):
+        dest = tmp_path / f"{token}.tar.gz"
+        result = await service.download_tarball(
+            owner="org", repo="repo", ref="main", access_token=token, dest_path=dest
         )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_AUTH_FAILED
+        assert result == sha
+        assert dest.read_bytes() == tarball
+        assert [str(req.url) for req in requests] == [commit_url, archive_url, download_url]
+        assert [req.headers.get("Authorization") for req in requests] == [f"token {token}", f"token {token}", None]
+        assert all("Cookie" not in req.headers for req in requests)
+        requests.clear()
 
 
-@pytest.mark.asyncio
-async def test_download_tarball_forbidden(tmp_path):
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=403))
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.download_tarball(
-            owner="o", repo="r", ref="main", access_token="bad", dest_path=tmp_path / "t.tar.gz"
-        )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_AUTH_FAILED
-
-
-@pytest.mark.asyncio
-async def test_download_tarball_rate_limited(tmp_path):
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=429))
-    service = SkillSyncGitHubService(client)
+@pytest.mark.parametrize(
+    "status, error",
+    [
+        (401, SkillSyncJobErrorCode.GITHUB_AUTH_FAILED),
+        (403, SkillSyncJobErrorCode.GITHUB_AUTH_FAILED),
+        (429, SkillSyncJobErrorCode.GITHUB_RATE_LIMITED),
+        (404, SkillSyncJobErrorCode.GITHUB_NOT_FOUND),
+        (500, SkillSyncJobErrorCode.DOWNLOAD_FAILED),
+    ],
+)
+async def test_download_tarball_commit_failure(tmp_path: Path, status: int, error: SkillSyncJobErrorCode) -> None:
+    service = _service(httpx2.Response(status))
     with pytest.raises(GitHubDownloadError) as exc_info:
         await service.download_tarball(
             owner="o", repo="r", ref="main", access_token="tok", dest_path=tmp_path / "t.tar.gz"
         )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_RATE_LIMITED
+    assert exc_info.value.error_code == error
 
 
-@pytest.mark.asyncio
-async def test_download_tarball_not_found(tmp_path):
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=404))
-    service = SkillSyncGitHubService(client)
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (httpx2.Response(200, content=b"oversized"), SkillSyncJobErrorCode.DOWNLOAD_TOO_LARGE),
+        (httpx2.ConnectError("connection refused"), SkillSyncJobErrorCode.DOWNLOAD_FAILED),
+        (httpx2.Response(401), SkillSyncJobErrorCode.GITHUB_AUTH_FAILED),
+    ],
+)
+async def test_download_tarball_stream_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response: httpx2.Response | httpx2.HTTPError,
+    error: SkillSyncJobErrorCode,
+) -> None:
+    monkeypatch.setattr("registry.services.skill_sync_github_service.MAX_TARBALL_SIZE", 8)
+    service = _service(httpx2.Response(200, json={"sha": "a" * 40}), response)
     with pytest.raises(GitHubDownloadError) as exc_info:
         await service.download_tarball(
             owner="o", repo="r", ref="main", access_token="tok", dest_path=tmp_path / "t.tar.gz"
         )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_NOT_FOUND
-
-
-@pytest.mark.asyncio
-async def test_download_tarball_server_error(tmp_path):
-    client = AsyncMock(spec=httpx2.AsyncClient)
-    client.get = AsyncMock(return_value=_FakeResponse(status_code=500))
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.download_tarball(
-            owner="o", repo="r", ref="main", access_token="tok", dest_path=tmp_path / "t.tar.gz"
-        )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.DOWNLOAD_FAILED
-
-
-@pytest.mark.asyncio
-async def test_download_tarball_too_large(tmp_path):
-    client = _make_client(
-        get_response=_sha_response(),
-        stream_response=_FakeResponse(content=b"x" * (MAX_TARBALL_SIZE + 1)),
-    )
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.download_tarball(
-            owner="o", repo="r", ref="main", access_token="tok", dest_path=tmp_path / "t.tar.gz"
-        )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.DOWNLOAD_TOO_LARGE
-
-
-@pytest.mark.asyncio
-async def test_download_tarball_network_error(tmp_path):
-    client = _make_streaming_error_client(
-        get_response=_sha_response(),
-        stream_exc=httpx2.ConnectError("connection refused"),
-    )
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.download_tarball(
-            owner="o", repo="r", ref="main", access_token="tok", dest_path=tmp_path / "t.tar.gz"
-        )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.DOWNLOAD_FAILED
-
-
-@pytest.mark.asyncio
-async def test_download_tarball_stream_auth_failed(tmp_path):
-    client = _make_client(
-        get_response=_sha_response(),
-        stream_response=_FakeResponse(status_code=401),
-    )
-    service = SkillSyncGitHubService(client)
-    with pytest.raises(GitHubDownloadError) as exc_info:
-        await service.download_tarball(
-            owner="o", repo="r", ref="main", access_token="tok", dest_path=tmp_path / "t.tar.gz"
-        )
-    assert exc_info.value.error_code == SkillSyncJobErrorCode.GITHUB_AUTH_FAILED
+    assert exc_info.value.error_code == error
 
 
 # ── extract_skill_folders ─────────────────────────────────────
@@ -264,7 +152,7 @@ def test_extract_basic_skill_folder(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 1
     folder = result.skill_folders[0]
@@ -291,7 +179,7 @@ def test_extract_preserves_executable_bit(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     aux_by_path = {aux.relative_path: aux for aux in result.skill_folders[0].aux_files}
     assert aux_by_path["run.sh"].is_executable is True
@@ -310,7 +198,7 @@ def test_extract_multiple_skill_folders(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 2
     names = {f.root_relative_path for f in result.skill_folders}
@@ -329,7 +217,7 @@ def test_extract_skips_folder_without_skill_md(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 1
     assert result.skill_folders[0].root_relative_path == "skills/valid"
@@ -348,7 +236,7 @@ def test_extract_bare_files_under_path_skipped(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 1
     assert "skills/bare-file.md" in result.skipped_paths
@@ -369,7 +257,7 @@ def test_extract_configured_path_root_skill_md_is_skipped(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["my-skill"], extraction_dir=extraction_dir)
     assert result.skill_folders == []
     assert "my-skill/SKILL.md" in result.skipped_paths
@@ -391,7 +279,7 @@ def test_extract_root_skill_md_does_not_swallow_sibling_skill_folders(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     names = {f.root_relative_path for f in result.skill_folders}
     assert names == {"skills/alpha", "skills/beta"}
@@ -413,7 +301,7 @@ def test_extract_whole_repo_path_root_skill_md_does_not_swallow_folders(tmp_path
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["."], extraction_dir=extraction_dir)
     names = {f.root_relative_path for f in result.skill_folders}
     assert names == {"alpha", "beta"}
@@ -432,7 +320,7 @@ def test_extract_case_sensitive_skill_md(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 1
     assert result.skill_folders[0].root_relative_path == "skills/upper"
@@ -453,7 +341,7 @@ def test_extract_recursive_aux_files(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 1
     assert len(result.skill_folders[0].aux_files) == 3
@@ -478,7 +366,7 @@ def test_extract_aux_paths_are_relative_to_the_skill_folder(tmp_path, configured
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=[configured_path], extraction_dir=extraction_dir)
     folder = result.skill_folders[0]
     assert folder.root_relative_path == skill_root
@@ -500,7 +388,7 @@ def test_extract_oversized_file_rejects_whole_folder(tmp_path, monkeypatch):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert len(result.skill_folders) == 1
     assert result.skill_folders[0].root_relative_path == "skills/small"
@@ -520,7 +408,7 @@ def test_extract_decompression_bomb(tmp_path, monkeypatch):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     with pytest.raises(GitHubDownloadError) as exc_info:
         service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert exc_info.value.error_code == SkillSyncJobErrorCode.DECOMPRESSION_BOMB
@@ -531,7 +419,7 @@ def test_extract_invalid_tarball(tmp_path):
     tarball_path.write_bytes(b"not a tarball")
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     with pytest.raises(GitHubDownloadError) as exc_info:
         service.extract_skill_folders(tarball_path, paths=["skills"], extraction_dir=extraction_dir)
     assert exc_info.value.error_code == SkillSyncJobErrorCode.EXTRACTION_FAILED
@@ -550,7 +438,7 @@ def test_extract_multiple_paths(tmp_path):
     )
     extraction_dir = tmp_path / "extracted"
     extraction_dir.mkdir()
-    service = SkillSyncGitHubService(AsyncMock())
+    service = SkillSyncGitHubService(Mock())
     result = service.extract_skill_folders(tarball_path, paths=["skills", "docs"], extraction_dir=extraction_dir)
     names = {f.root_relative_path for f in result.skill_folders}
     assert names == {"skills/a", "docs/b"}

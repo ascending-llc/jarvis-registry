@@ -1,5 +1,6 @@
 import itertools
-from unittest.mock import MagicMock, patch
+from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -9,6 +10,7 @@ from registry.core.a2a_proxy import A2AProxyClientRegistry, A2AProxyPathError, b
 from registry_pkgs.core import a2a_http
 from registry_pkgs.core.a2a_http import AsyncClient, MockTransport, Request, Response
 from registry_pkgs.core.config import JwtSigningConfig
+from registry_pkgs.core.egress import A2ARedirectRefusedError
 from registry_pkgs.core.jwt_utils import decode_jwt_unverified
 from registry_pkgs.federation.provider_endpoints import AgentCoreHostNotAllowedError
 from registry_pkgs.models.federation import AgentCoreRuntimeJwtConfig
@@ -49,116 +51,121 @@ def _signed_claims(client: AsyncClient) -> dict:
     return decode_jwt_unverified(token)
 
 
-async def _close_registry(registry: A2AProxyClientRegistry) -> None:
-    await registry.close()
-
-
-async def test_agentcore_auth_checks_each_target_and_only_signs_on_demand():
+@pytest.fixture
+async def registry() -> AsyncIterator[A2AProxyClientRegistry]:
     registry = A2AProxyClientRegistry(jwt_signing_config=_jwt_signing_config(), jwt_subject="jarvis-registry")
-    other_url = "https://other.example.com/runtime"
-    send = MagicMock(return_value=Response(200))
     try:
-        with patch("registry.core.a2a_proxy.mint_agentcore_runtime_jwt", return_value="runtime-token") as sign:
-            auth = registry.get("agent-one", agentcore_jwt=True).auth
-            async with AsyncClient(auth=auth, transport=MockTransport(send)) as client:
-                with pytest.raises(AgentCoreHostNotAllowedError, match="other.example.com"):
-                    await client.get(other_url)
-                sign.assert_not_called()
-                send.assert_not_called()
-
-                await client.get(_RUNTIME_URL)
-                await client.get(_RUNTIME_URL)
-                with pytest.raises(AgentCoreHostNotAllowedError):
-                    await client.get(other_url)
-                sign.assert_called_once()
-                assert send.call_count == 2
-                assert send.call_args.args[0].headers["Authorization"] == "Bearer runtime-token"
+        yield registry
     finally:
         await registry.close()
 
 
-async def test_agentcore_redirect_keeps_authorization_on_provider_origin():
-    registry = A2AProxyClientRegistry(jwt_signing_config=_jwt_signing_config(), jwt_subject="jarvis-registry")
+async def test_agentcore_auth_checks_each_target_and_only_signs_on_demand(registry: A2AProxyClientRegistry) -> None:
     other_url = "https://other.example.com/runtime"
-    path = []
+    send = MagicMock(side_effect=[Response(200), Response(200)])
+    with (
+        patch("registry.core.a2a_proxy.guarded_a2a_transport", return_value=MockTransport(send)),
+        patch("registry.core.a2a_proxy.mint_agentcore_runtime_jwt", return_value="runtime-token") as sign,
+    ):
+        first = registry.get("agent-one", agentcore_jwt=True)
+        with pytest.raises(AgentCoreHostNotAllowedError, match="other.example.com"):
+            await first.get(other_url)
+        sign.assert_not_called()
+        send.assert_not_called()
 
-    def respond(request):
-        path.append((str(request.url), "Authorization" in request.headers))
-        return Response(307, headers={"Location": other_url}) if len(path) == 1 else Response(200)
+        await first.get(_RUNTIME_URL)
+        second = registry.get("agent-one", agentcore_jwt=True)
+        await second.get(_RUNTIME_URL)
+        with pytest.raises(AgentCoreHostNotAllowedError):
+            await second.get(other_url)
+        sign.assert_called_once()
+        assert send.call_count == 2
+        assert send.call_args.args[0].headers["Authorization"] == "Bearer runtime-token"
 
-    try:
-        cached = registry.get("agent-one", agentcore_jwt=True)
-        async with AsyncClient(
-            auth=cached.auth, follow_redirects=cached.follow_redirects, transport=MockTransport(respond)
-        ) as client:
+
+async def test_agentcore_refuses_redirect_off_provider_origin(registry: A2AProxyClientRegistry) -> None:
+    send = MagicMock(return_value=Response(307, headers={"Location": "https://other.example.com/runtime"}))
+    with patch("registry.core.a2a_proxy.guarded_a2a_transport", return_value=MockTransport(send)):
+        client = registry.get("agent-one", agentcore_jwt=True)
+        with pytest.raises(A2ARedirectRefusedError):
             await client.get(_RUNTIME_URL)
-        assert path == [(_RUNTIME_URL, True), (other_url, False)]
-    finally:
-        await registry.close()
+
+    send.assert_called_once()
+    assert str(send.call_args.args[0].url) == _RUNTIME_URL
+    assert "Authorization" in send.call_args.args[0].headers
 
 
-async def test_get_with_unchanged_config_reuses_cached_client_and_auth():
-    registry = A2AProxyClientRegistry(
-        jwt_signing_config=_jwt_signing_config(),
-        jwt_subject="jarvis-registry",
-        jwt_expires_in_seconds=300,
-    )
-    runtime_jwt_config = _runtime_jwt_config()
+@pytest.mark.parametrize("agentcore_jwt", [False, True], ids=["plain", "agentcore"])
+async def test_calls_share_pool_and_auth_but_isolate_cookies(
+    registry: A2AProxyClientRegistry, agentcore_jwt: bool
+) -> None:
+    url = _RUNTIME_URL if agentcore_jwt else "https://agent.example.com/a2a"
+    config = _runtime_jwt_config() if agentcore_jwt else None
+    send = MagicMock(side_effect=[Response(200, headers={"Set-Cookie": "session=first; Path=/"}), Response(200)])
+    pool = MockTransport(send)
+    with patch("registry.core.a2a_proxy.guarded_a2a_transport", return_value=pool) as build:
+        first = registry.get("agent-one", agentcore_jwt=agentcore_jwt, runtime_jwt_config=config)
+        await first.post(url)
+        second = registry.get("agent-one", agentcore_jwt=agentcore_jwt, runtime_jwt_config=config)
+        await second.post(url)
 
-    try:
-        client = registry.get("agent-one", agentcore_jwt=True, runtime_jwt_config=runtime_jwt_config)
-        auth = client.auth
-
-        same_client = registry.get("agent-one", agentcore_jwt=True, runtime_jwt_config=runtime_jwt_config)
-
-        assert same_client is client
-        assert same_client.auth is auth
-    finally:
-        await _close_registry(registry)
+    build.assert_called_once_with(limits=registry._limits)
+    assert first is not second
+    assert first._transport.transport is second._transport.transport is pool
+    assert second.timeout == a2a_http.Timeout(30.0, read=60.0)
+    assert first.auth is second.auth
+    assert (first.auth is not None) is agentcore_jwt
+    assert first.cookies["session"] == "first"
+    assert [call.args[0].headers.get("cookie") for call in send.call_args_list] == [None, None]
 
 
-async def test_get_with_changed_runtime_jwt_config_swaps_auth_on_same_client():
-    registry = A2AProxyClientRegistry(
-        jwt_signing_config=_jwt_signing_config(),
-        jwt_subject="jarvis-registry",
-        jwt_expires_in_seconds=300,
-    )
+async def test_changed_runtime_config_replaces_auth_only_for_new_calls(registry: A2AProxyClientRegistry) -> None:
     first_config = _runtime_jwt_config(issuer_host="issuer-one.example.com", audience="audience-one")
     second_config = _runtime_jwt_config(issuer_host="issuer-two.example.com", audience="audience-two")
 
-    try:
-        client = registry.get("agent-one", agentcore_jwt=True, runtime_jwt_config=first_config)
-        first_auth = client.auth
-        first_claims = _signed_claims(client)
+    first = registry.get("agent-one", agentcore_jwt=True, runtime_jwt_config=first_config)
+    second = registry.get("agent-one", agentcore_jwt=True, runtime_jwt_config=second_config)
+    assert second is not first
+    assert second.auth is not first.auth
+    assert second._transport.transport is first._transport.transport
 
-        same_client = registry.get("agent-one", agentcore_jwt=True, runtime_jwt_config=second_config)
-        second_claims = _signed_claims(same_client)
-
-        assert same_client is client
-        assert same_client.auth is not first_auth
-        assert first_claims["iss"] == "https://issuer-one.example.com"
-        assert first_claims["aud"] == "audience-one"
-        assert second_claims["iss"] == "https://issuer-two.example.com"
-        assert second_claims["aud"] == "audience-two"
-    finally:
-        await _close_registry(registry)
+    first_claims = _signed_claims(first)
+    second_claims = _signed_claims(second)
+    assert first_claims["iss"] == "https://issuer-one.example.com"
+    assert first_claims["aud"] == "audience-one"
+    assert second_claims["iss"] == "https://issuer-two.example.com"
+    assert second_claims["aud"] == "audience-two"
 
 
-async def test_get_for_non_agentcore_agent_has_no_auth_and_reuses_client():
-    registry = A2AProxyClientRegistry(
-        jwt_signing_config=_jwt_signing_config(),
-        jwt_subject="jarvis-registry",
-        jwt_expires_in_seconds=300,
-    )
+async def test_close_closes_each_agent_pool_once(registry: A2AProxyClientRegistry) -> None:
+    first_pool, second_pool = AsyncMock(spec=a2a_http.AsyncBaseTransport), AsyncMock(spec=a2a_http.AsyncBaseTransport)
+    with patch("registry.core.a2a_proxy.guarded_a2a_transport", side_effect=[first_pool, second_pool]):
+        await registry.get("one").aclose()
+        registry.get("one", agentcore_jwt=True)
+        registry.get("two")
 
-    try:
-        client = registry.get("agent-one", agentcore_jwt=False)
-        same_client = registry.get("agent-one", agentcore_jwt=False)
+    first_pool.aclose.assert_not_awaited()
+    await registry.close()
+    await registry.close()
+    first_pool.aclose.assert_awaited_once()
+    second_pool.aclose.assert_awaited_once()
 
-        assert same_client is client
-        assert client.auth is None
-    finally:
-        await _close_registry(registry)
+
+async def test_close_releases_other_agent_pools_before_propagating_failure(registry: A2AProxyClientRegistry) -> None:
+    first = AsyncMock(spec=a2a_http.AsyncBaseTransport)
+    second = AsyncMock(spec=a2a_http.AsyncBaseTransport)
+    first.aclose.side_effect = OSError("agent pool close failed")
+    with patch("registry.core.a2a_proxy.guarded_a2a_transport", side_effect=[first, second]):
+        registry.get("one")
+        registry.get("two")
+
+    with pytest.raises(OSError, match="agent pool close failed"):
+        await registry.close()
+
+    second.aclose.assert_awaited_once()
+    await registry.close()
+    first.aclose.assert_awaited_once()
+    second.aclose.assert_awaited_once()
 
 
 _FOUNDRY_BASE_URL = "https://acct.services.ai.azure.com/api/projects/p1/agents/a1/endpoint/protocols/a2a"

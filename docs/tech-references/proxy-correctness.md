@@ -51,6 +51,8 @@ te, trailers, transfer-encoding, upgrade
 
 Stripping `transfer-encoding` is the direct fix: the proxy has already de-chunked the body (via `httpx`'s `aread()`), so the encoding described by that header has been fully consumed at the proxy boundary.
 
+As a separate safeguard, `_sanitize_response_headers()` also drops `Set-Cookie` from buffered and streaming MCP and A2A responses. Forwarding it would let a downstream service set cookies on the Registry's domain. The request allowlists already exclude caller-supplied `Cookie` headers, and `headers.items()` would incorrectly merge multiple `Set-Cookie` values. A fresh HTTP client for each call keeps downstream cookies isolated between users.
+
 ### Per-branch `Content-Length` handling
 
 `Content-Length` is not in the hop-by-hop frozenset because the correct treatment differs by response type:
@@ -104,5 +106,5 @@ These are orthogonal to the header correctness fix but are equally necessary for
 
 - RFC 2616 §13.5.1 — Hop-by-hop headers that proxies MUST strip
 - RFC 7230 §3.3 / §3.3.2 — Message body framing; prohibition on `Content-Length` + `Transfer-Encoding` coexistence
-- `registry/src/registry/api/proxy_routes.py` — `_HOP_BY_HOP_HEADERS`, `_sanitize_hop_by_hop_headers()`, all five forward branches
+- `registry/src/registry/api/proxy_routes.py` — `_HOP_BY_HOP_HEADERS`, `_BLOCKED_RESPONSE_HEADERS`, `_sanitize_response_headers()`, all five forward branches
 - `frontend/nginx_http_only.conf` — `/proxy/` location block

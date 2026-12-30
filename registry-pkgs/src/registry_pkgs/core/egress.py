@@ -1,6 +1,6 @@
 """Configurable outbound network policy for user-steerable HTTP requests.
 
-Enforces two layers of defence:
+Enforces three layers of defence:
 1. Connect-time enforcement via ``GuardedNetworkBackend`` wrapped around the
    httpcore/httpcore2 network backend. Every TCP connection (including every
    redirect hop) resolves the destination host, validates every returned IP
@@ -8,6 +8,8 @@ Enforces two layers of defence:
    literal so DNS rebinding cannot bypass the check.
 2. Save-time / probe-time validation via ``validate_egress_url`` so API routes
    can return a clear 400 error without leaking resolved IP addresses.
+3. Per-call clients isolate downstream cookies and constrain redirects to the
+   configured origin for user-registered endpoints.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import ipaddress
 import logging
 import socket
 import time
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any
@@ -70,6 +72,8 @@ _MSG_NO_HOST = "URL is not allowed: it has no host"
 _MSG_USERINFO = "URL is not allowed: credentials in the URL are not supported"
 _MSG_UNRESOLVED = "URL is not allowed: its host could not be resolved"
 _MSG_BLOCKED_ADDRESS = "URL is not allowed: its host resolves to a blocked network address"
+_MSG_REDIRECT_REFUSED = "Downstream redirect refused"
+_MSG_TOO_MANY_REDIRECTS = "Exceeded maximum allowed redirects."
 
 # Upper bound on the DNS lookup in ``validate_egress_url``, which runs before API
 # requests (server create, probes, OAuth discovery) start their own HTTP timeouts.
@@ -329,6 +333,137 @@ def guarded_a2a_transport(**transport_kwargs: Any) -> a2a_http.AsyncHTTPTranspor
         connect_timeout_cls=httpcore.ConnectTimeout,
     )
     return transport
+
+
+class SharedTransport(httpx2.AsyncBaseTransport):
+    """A borrowed transport: per-call clients close themselves, the container owns the pool."""
+
+    def __init__(self, transport: httpx2.AsyncBaseTransport) -> None:
+        self.transport = transport
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return await self.transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        pass
+
+
+class SharedA2ATransport(a2a_http.AsyncBaseTransport):
+    """Classic httpx counterpart of SharedTransport for A2A calls."""
+
+    def __init__(self, transport: a2a_http.AsyncBaseTransport) -> None:
+        self.transport = transport
+
+    async def handle_async_request(self, request: a2a_http.Request) -> a2a_http.Response:
+        return await self.transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        pass
+
+
+class RedirectRefusedError(httpx2.RequestError):
+    """A downstream redirect would change the method, origin or credentials."""
+
+
+class A2ARedirectRefusedError(a2a_http.RequestError):
+    """Classic httpx counterpart of RedirectRefusedError for the A2A SDK."""
+
+
+type _Request = httpx2.Request | a2a_http.Request
+type _ErrorFactory = Callable[..., httpx2.RequestError | a2a_http.RequestError]
+
+
+def _is_same_origin_redirect(sent: _Request, target: _Request) -> bool:
+    """Match the MCP SDK's redirect policy using the requests built by either HTTP library."""
+    source, dest = sent.url, target.url
+    if sent.method != target.method or source.host != dest.host:
+        return False
+    if dest.userinfo and dest.userinfo != source.userinfo:
+        return False
+    if source.scheme == dest.scheme:
+        return source.port == dest.port
+    # Both libraries normalize the scheme's default port to None.
+    return source.scheme == "http" and dest.scheme == "https" and source.port is None and dest.port is None
+
+
+async def _send_within_origin[R: httpx2.Response | a2a_http.Response](
+    send: Callable[..., Awaitable[R]],
+    request: _Request,
+    options: dict[str, Any],
+    *,
+    max_redirects: int,
+    refused: _ErrorFactory,
+    too_many: _ErrorFactory,
+) -> R:
+    """Drive redirects one hop at a time, leaving the final response to its caller."""
+    options["follow_redirects"] = False
+    followed = 0
+    while True:
+        response = await send(request, **options)
+        target = response.next_request
+        if target is None:
+            return response
+        try:
+            if not _is_same_origin_redirect(response.request, target):
+                # Proxies log the exception, so never include the redirect URL.
+                raise refused(_MSG_REDIRECT_REFUSED, request=response.request)
+            if followed >= max_redirects:
+                raise too_many(_MSG_TOO_MANY_REDIRECTS, request=response.request)
+            await response.aread()  # Return the connection to the pool before the next hop.
+        finally:
+            await response.aclose()
+        request = target
+        followed += 1
+
+
+class _SameOriginClient(httpx2.AsyncClient):
+    async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:
+        return await _send_within_origin(
+            super().send,
+            request,
+            kwargs,
+            max_redirects=self.max_redirects,
+            refused=RedirectRefusedError,
+            too_many=httpx2.TooManyRedirects,
+        )
+
+
+class _SameOriginA2AClient(a2a_http.AsyncClient):
+    async def send(self, request: a2a_http.Request, **kwargs: Any) -> a2a_http.Response:
+        return await _send_within_origin(
+            super().send,
+            request,
+            kwargs,
+            max_redirects=self.max_redirects,
+            refused=A2ARedirectRefusedError,
+            too_many=a2a_http.TooManyRedirects,
+        )
+
+
+def _configure_borrowed_pool(client_kwargs: dict[str, Any]) -> None:
+    _reject_proxy_kwarg(client_kwargs)
+    if client_kwargs.pop("mounts", None):
+        raise ValueError("Custom mounts cannot replace the borrowed transport")
+    client_kwargs["trust_env"] = False
+
+
+def per_call_httpx2_client(
+    transport: httpx2.AsyncBaseTransport, *, allow_cross_origin_redirects: bool = False, **client_kwargs: Any
+) -> httpx2.AsyncClient:
+    """Borrow a pool for one call. Never cache or share the client, which stores cookies."""
+    _configure_borrowed_pool(client_kwargs)
+    client_kwargs["transport"] = SharedTransport(transport)
+    if allow_cross_origin_redirects:
+        # Only Skill Sync's fixed GitHub endpoints need cross-host archive redirects.
+        client_kwargs["follow_redirects"] = True
+        return httpx2.AsyncClient(**client_kwargs)
+    return _SameOriginClient(**client_kwargs)
+
+
+def per_call_a2a_client(transport: a2a_http.AsyncBaseTransport, **client_kwargs: Any) -> a2a_http.AsyncClient:
+    """Borrow a pool for one A2A call. Never cache or share the client, which stores cookies."""
+    _configure_borrowed_pool(client_kwargs)
+    return _SameOriginA2AClient(transport=SharedA2ATransport(transport), **client_kwargs)
 
 
 def _extract_transport_kwargs(

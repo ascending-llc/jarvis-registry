@@ -6,6 +6,7 @@ import json
 import logging
 import mimetypes
 import re
+from collections.abc import Callable
 from typing import Any
 
 from a2a.types import FileWithBytes, FileWithUri, Message, Task
@@ -29,6 +30,8 @@ from registry_pkgs.workflows.a2a_client import (
 from registry_pkgs.workflows.helpers import build_prompt
 
 logger = logging.getLogger(__name__)
+
+A2AClientFactory = Callable[[], a2a_http.AsyncClient]
 
 # data: URIs embedded in agent text (the only media channel that survives the
 # Azure Foundry responses→A2A bridge, which strips all non-text content).
@@ -294,16 +297,15 @@ def make_a2a_executor(
     agent: A2AAgent,
     *,
     jwt_config: JwtSigningConfig,
-    httpx_client: a2a_http.AsyncClient | None = None,
+    client_factory: A2AClientFactory | None = None,
     headers_provider: HeadersProvider | None = None,
 ) -> StepExecutor:
     """Wrap an A2A agent as a workflow StepExecutor via a direct A2A call.
 
     Args:
-        agent:        Beanie A2AAgent document.
-        jwt_config:   JWT signing config for service-to-agent auth.
-        httpx_client: Optional shared httpx pool. When None, call_a2a creates
-                      one per call (suitable for tests / one-off scripts).
+        agent:            Beanie A2AAgent document.
+        jwt_config:       JWT signing config for service-to-agent auth.
+        client_factory:   Creates a fresh client per execution. If omitted, call_a2a owns the client.
         headers_provider: Optional shared headers provider.
     """
 
@@ -313,7 +315,7 @@ def make_a2a_executor(
             agent,
             build_prompt(step_input),
             jwt_config=jwt_config,
-            httpx_client=httpx_client,
+            httpx_client=client_factory() if client_factory is not None else None,
             headers_provider=headers_provider,
         )
         return _a2a_result_to_step_output(result)
@@ -329,7 +331,7 @@ def make_a2a_pool_executor(
     selector_llm: Model,
     executor_key: str,
     jwt_config: JwtSigningConfig,
-    httpx_client: a2a_http.AsyncClient | None = None,
+    client_factory: A2AClientFactory | None = None,
     headers_provider: HeadersProvider | None = None,
 ) -> StepExecutor:
     """Build a StepExecutor that picks the best A2A agent from a pool at runtime.
@@ -345,9 +347,7 @@ def make_a2a_pool_executor(
         selector_llm:         Model used for LLM-based agent selection.
         executor_key:         Key the pool is registered under, used as the label of its metrics.
         jwt_config:           JWT signing config (private key, issuer, kid, audience).
-        httpx_client:         Optional shared httpx pool forwarded to ``call_a2a``.
-                              When ``None``, ``call_a2a`` builds a fresh pool per
-                              invocation (slower but isolated; fine for tests).
+        client_factory:       Creates a fresh client on every execution, including retries.
         headers_provider:     Optional shared headers provider.
 
     Returns:
@@ -412,7 +412,7 @@ def make_a2a_pool_executor(
             selected_agent,
             task,
             jwt_config=jwt_config,
-            httpx_client=httpx_client,
+            httpx_client=client_factory() if client_factory is not None else None,
             headers_provider=headers_provider,
         )
         return _a2a_result_to_step_output(result)

@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import secrets
+from collections.abc import Callable
 from typing import NamedTuple
 from urllib.parse import urlencode
 
@@ -39,13 +40,13 @@ class SkillSyncOAuthService:
         *,
         flow_state_manager: FlowStateManager,
         token_service: SkillSyncTokenService,
-        http_client: httpx2.AsyncClient,
+        client_factory: Callable[[], httpx2.AsyncClient],
         redis_client: Redis,
         redis_key_prefix: str,
     ) -> None:
         self._flow_state_manager = flow_state_manager
         self._token_service = token_service
-        self._http_client = http_client
+        self._client_factory = client_factory
         self._redis_client = redis_client
         self._redis_key_prefix = redis_key_prefix
 
@@ -138,17 +139,18 @@ class SkillSyncOAuthService:
         if flow.user_id != user_id:
             raise ValueError("OAuth flow belongs to a different user")
 
-        response = await self._http_client.post(
-            _GITHUB_TOKEN_URL,
-            headers={"Accept": "application/json"},
-            data={
-                "client_id": source.githubAppClientId,
-                "client_secret": decrypt_value(source.githubAppClientSecretEncrypted),
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": flow.code_verifier,
-            },
-        )
+        async with self._client_factory() as client:
+            response = await client.post(
+                _GITHUB_TOKEN_URL,
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": source.githubAppClientId,
+                    "client_secret": decrypt_value(source.githubAppClientSecretEncrypted),
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": flow.code_verifier,
+                },
+            )
         response.raise_for_status()
         payload = response.json()
         if payload.get("error") or not payload.get("access_token"):

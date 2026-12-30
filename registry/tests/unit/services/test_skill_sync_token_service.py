@@ -2,10 +2,12 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx2
 import pytest
 from beanie import PydanticObjectId
 
 from registry.services.skill_sync_token_service import SkillSyncTokenService, build_skill_sync_token_identifier
+from registry_pkgs.core.egress import per_call_httpx2_client
 from registry_pkgs.models.token_type import TokenType
 from registry_pkgs.oauth.schemas import OAuthTokens
 
@@ -28,7 +30,31 @@ def _make_naive_token(token: str = "encrypted-value", expires_in_seconds: int = 
 
 @pytest.fixture
 def service():
-    return SkillSyncTokenService(http_client=MagicMock())
+    return SkillSyncTokenService(client_factory=MagicMock())
+
+
+async def test_refresh_tokens_uses_a_fresh_client_and_closes_it_for_each_user() -> None:
+    cookies: list[str | None] = []
+    clients: list[httpx2.AsyncClient] = []
+
+    def github(request: httpx2.Request) -> httpx2.Response:
+        cookies.append(request.headers.get("cookie"))
+        return httpx2.Response(200, json={"access_token": "new"}, headers={"Set-Cookie": "session=first; Path=/"})
+
+    pool = httpx2.MockTransport(github)
+
+    def new_client() -> httpx2.AsyncClient:
+        client = per_call_httpx2_client(pool)
+        clients.append(client)
+        return client
+
+    tokens = SkillSyncTokenService(client_factory=new_client)
+    for refresh_token in ("first", "second"):
+        result = await tokens.refresh_tokens(client_id="id", client_secret="secret", refresh_token=refresh_token)
+        assert result.access_token == "new"
+        assert clients[-1].is_closed
+    assert len(clients) == 2
+    assert cookies == [None, None]
 
 
 @pytest.mark.asyncio

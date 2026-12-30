@@ -11,7 +11,7 @@ import anyio
 import httpx2
 from mcp.shared._httpx_utils import McpHttpClientFactory
 
-from registry_pkgs.core.egress import guarded_mcp_http_client_factory
+from registry_pkgs.core import egress
 
 from .mcp_config import MCPClientConfig
 
@@ -25,19 +25,6 @@ class DownstreamPhase(StrEnum):
     CALLING = "calling"
     RESULT_VALIDATION = "result_validation"
     CLOSING = "closing"
-
-
-class SharedTransport(httpx2.AsyncBaseTransport):
-    """A borrowed transport: per-call clients close themselves, the container owns the pool."""
-
-    def __init__(self, transport: httpx2.AsyncBaseTransport) -> None:
-        self.transport = transport
-
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        return await self.transport.handle_async_request(request)
-
-    async def aclose(self) -> None:
-        pass
 
 
 class MethodRoutedTransport(httpx2.AsyncBaseTransport):
@@ -204,14 +191,14 @@ def create_sse_client_factory(
     ) -> httpx2.AsyncClient:
         client = (
             httpx2.AsyncClient(
-                transport=SharedTransport(transport),
+                transport=egress.SharedTransport(transport),
                 headers=headers,
                 auth=auth,
                 timeout=timeout or httpx2.Timeout(30.0, read=60.0),
                 follow_redirects=True,
             )
             if transport is not None
-            else guarded_mcp_http_client_factory(headers=headers, auth=auth, timeout=timeout)
+            else egress.guarded_mcp_http_client_factory(headers=headers, auth=auth, timeout=timeout)
         )
         client.event_hooks["request"].append(rewrite_sse_request_url)
         if recorder is not None:

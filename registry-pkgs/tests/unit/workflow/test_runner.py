@@ -272,38 +272,25 @@ class TestBuildRegistry:
             ],
         )
 
-        captured = {}
         auth_context = {"user_id": "user-1"}
-
-        async def fake_build(
-            nodes,
-            *,
-            auth_context,
-            jwt_config,
-            encryption_key,
-            azure_ad_token_provider,
-            pool_nodes,
-            a2a_httpx_client=None,
-            headers_provider=None,
-            mcp_headers_provider=None,
-        ):
-            captured["nodes"] = nodes
-            captured["pool_nodes"] = [n.name for n in pool_nodes]
-            captured["auth_context"] = auth_context
-            captured["mcp_headers_provider"] = mcp_headers_provider
-            return {}
-
+        client_factory = Mock()
+        build_registry = AsyncMock(return_value={})
         monkeypatch.setattr(runner, "check_run_principal_access", AsyncMock())
-        monkeypatch.setattr(runner, "build_executor_registry", fake_build)
+        monkeypatch.setattr(runner, "build_executor_registry", build_registry)
 
         r = _make_runner(
+            a2a_client_factory=client_factory,
             mcp_headers_provider=lambda *args, **kwargs: {},
         )
         await r._build_registry(definition, auth_context)
 
-        assert [node.executor_key for node in captured["nodes"]] == ["mcp-tool"]
-        assert captured["pool_nodes"] == ["pool-step"]
+        build_registry.assert_awaited_once()
+        captured = build_registry.await_args.kwargs
+        assert [node.executor_key for node in build_registry.await_args.args[0]] == ["mcp-tool"]
+        assert [node.name for node in captured["pool_nodes"]] == ["pool-step"]
         assert captured["auth_context"] is auth_context
+        assert captured["a2a_client_factory"] is client_factory
+        client_factory.assert_not_called()
         assert captured["mcp_headers_provider"] is r._mcp_headers_provider
 
     @pytest.mark.asyncio

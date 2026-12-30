@@ -104,7 +104,12 @@ def get_embedding_maintenance_watcher(
 
 
 def get_mcp_proxy_client(container: RegistryContainer = Depends(get_container)) -> httpx2.AsyncClient:
-    return container.mcp_proxy_client
+    """One client per request, including a possible 401 retry.
+
+    A stream can outlive the handler. The client borrows the container's pool and needs
+    no teardown here. The proxy closes the response when the body or stream finishes.
+    """
+    return container.new_mcp_proxy_client()
 
 
 def get_federation_crud_service(container: RegistryContainer = Depends(get_container)) -> FederationCrudService:

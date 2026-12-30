@@ -32,7 +32,7 @@ async def test_authorization_url_uses_pkce_and_persists_flow() -> None:
         redis_client=FakeAsyncRedis(decode_responses=True),
         redis_key_prefix="test",
         token_service=MagicMock(),
-        http_client=MagicMock(),
+        client_factory=MagicMock(),
     )
 
     url = await service.create_authorization_url(
@@ -58,7 +58,7 @@ async def test_resolve_flow_returns_source_and_user_without_consuming() -> None:
         redis_client=FakeAsyncRedis(decode_responses=True),
         redis_key_prefix="test",
         token_service=MagicMock(),
-        http_client=MagicMock(),
+        client_factory=MagicMock(),
     )
 
     assert await service.resolve_flow("state") == SkillSyncFlow(source_id="source-123", user_id="user-1")
@@ -76,7 +76,7 @@ async def test_resolve_flow_raises_when_flow_missing() -> None:
         redis_client=FakeAsyncRedis(decode_responses=True),
         redis_key_prefix="test",
         token_service=MagicMock(),
-        http_client=MagicMock(),
+        client_factory=MagicMock(),
     )
 
     with pytest.raises(ValueError):
@@ -93,7 +93,7 @@ async def test_resolve_flow_raises_when_state_does_not_match_flow() -> None:
         redis_client=FakeAsyncRedis(decode_responses=True),
         redis_key_prefix="test",
         token_service=MagicMock(),
-        http_client=MagicMock(),
+        client_factory=MagicMock(),
     )
 
     with pytest.raises(ValueError):
@@ -109,7 +109,7 @@ async def test_resolve_flow_propagates_malformed_state() -> None:
         redis_client=FakeAsyncRedis(decode_responses=True),
         redis_key_prefix="test",
         token_service=MagicMock(),
-        http_client=MagicMock(),
+        client_factory=MagicMock(),
     )
 
     with pytest.raises(ValueError):
@@ -132,6 +132,7 @@ async def test_callback_consumes_state_and_stores_tokens() -> None:
         request=MagicMock(),
     )
     http_client = MagicMock()
+    http_client.__aenter__.return_value = http_client
     http_client.post = AsyncMock(return_value=response)
     token_service = MagicMock()
     token_service.store_tokens = AsyncMock(return_value=True)
@@ -140,7 +141,7 @@ async def test_callback_consumes_state_and_stores_tokens() -> None:
         redis_client=FakeAsyncRedis(decode_responses=True),
         redis_key_prefix="test",
         token_service=token_service,
-        http_client=http_client,
+        client_factory=lambda: http_client,
     )
 
     user_id = await service.exchange_callback(
@@ -152,6 +153,7 @@ async def test_callback_consumes_state_and_stores_tokens() -> None:
     )
 
     assert user_id == "000000000000000000000001"
+    http_client.__aexit__.assert_awaited_once()
     token_service.store_tokens.assert_awaited_once()
     assert token_service.store_tokens.await_args.kwargs["tokens"].access_token == "access"
     assert token_service.store_tokens.await_args.kwargs["expected_config_revision"] == source.configRevision
@@ -170,11 +172,12 @@ def callback_context() -> SimpleNamespace:
     token_service = MagicMock()
     token_service.store_tokens = AsyncMock(return_value=True)
     http_client = MagicMock()
+    http_client.__aenter__.return_value = http_client
     http_client.post = AsyncMock(return_value=Response(200, json={"access_token": "access"}, request=MagicMock()))
     service = SkillSyncOAuthService(
         flow_state_manager=flow_manager,
         token_service=token_service,
-        http_client=http_client,
+        client_factory=lambda: http_client,
         redis_client=redis_client,
         redis_key_prefix="test",
     )
@@ -207,6 +210,7 @@ async def test_callback_rechecks_owner_after_consume_before_exchange(callback_co
         await _exchange(ctx, user_id="user-2")
 
     ctx.flow_manager.consume_flow.assert_awaited_once_with("flow", ctx.state)
+    ctx.http_client.__aenter__.assert_not_awaited()
     ctx.http_client.post.assert_not_awaited()
     ctx.token_service.store_tokens.assert_not_awaited()
     assert await ctx.redis_client.get(ctx.marker_key) is None
