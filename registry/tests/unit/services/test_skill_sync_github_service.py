@@ -1,5 +1,6 @@
 import io
 import tarfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -92,6 +93,50 @@ async def test_download_tarball_isolates_commit_and_download_cookies_across_redi
         assert [req.headers.get("Authorization") for req in requests] == [f"token {token}", f"token {token}", None]
         assert all("Cookie" not in req.headers for req in requests)
         requests.clear()
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["complete", "read-error"])
+async def test_download_tarball_stream_lifecycle(tmp_path: Path, interrupted: bool) -> None:
+    sha = "a" * 40
+    tarball = _make_tarball({"skills/hello/SKILL.md": b"# Hello"})
+    dest = tmp_path / "archive.tar.gz"
+
+    class ArchiveStream(httpx2.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            midpoint = len(tarball) // 2
+            assert not download_client.is_closed
+            yield tarball[:midpoint]
+            assert not download_client.is_closed
+            if interrupted:
+                raise httpx2.ReadError("Download interrupted")
+            yield tarball[midpoint:]
+
+        async def aclose(self) -> None:
+            assert not download_client.is_closed
+            self.closed = True
+
+    stream = ArchiveStream()
+    responses = [httpx2.Response(200, json={"sha": sha}), httpx2.Response(200, stream=stream)]
+    pool = httpx2.MockTransport(Mock(side_effect=responses))
+    commit_client = per_call_httpx2_client(pool)
+    download_client = per_call_httpx2_client(pool)
+    service = SkillSyncGitHubService(Mock(side_effect=[commit_client, download_client]))
+
+    download = service.download_tarball(owner="org", repo="repo", ref="main", access_token="tok", dest_path=dest)
+    if interrupted:
+        with pytest.raises(GitHubDownloadError) as exc_info:
+            await download
+        assert exc_info.value.error_code == SkillSyncJobErrorCode.DOWNLOAD_FAILED
+        assert isinstance(exc_info.value.__cause__, httpx2.ReadError)
+    else:
+        assert await download == sha
+        assert dest.read_bytes() == tarball
+
+    assert stream.closed
+    assert commit_client.is_closed
+    assert download_client.is_closed
 
 
 @pytest.mark.parametrize(

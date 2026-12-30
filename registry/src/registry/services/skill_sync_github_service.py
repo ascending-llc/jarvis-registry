@@ -71,8 +71,8 @@ class SkillSyncGitHubService:
     ) -> str:
         """Resolve a mutable branch or tag to the immutable commit used by this job.
 
-        `timeout` overrides the shared client's default (sized for tarball downloads) for
-        callers on a request/response path, such as the dry-run test-connect check.
+        Interactive callers such as the dry-run connection check can use `timeout`
+        to override the default GitHub request timeout used for tarball downloads.
         """
         url = f"{_GITHUB_API_BASE}/repos/{owner}/{repo}/commits/{ref}"
         headers = {
