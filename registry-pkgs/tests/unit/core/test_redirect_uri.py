@@ -172,8 +172,17 @@ class TestValidateRegistrationRedirectUri:
             "http://127.0.0.1/cb",
             "http://[::1]:5000/cb",
             "https://example.com:8443/cb",
+            "https://8.8.8.8/cb",
+            "https://[2606:4700::1111]/cb",
+            "https://localhost/cb",
+            "https://a1.de/cb",
+            "https://3.be/cb",
+            "https://example.com./cb",
+            "https://xn--bcher-kva.example/cb",
+            "https://example.com/caf\u00e9",
             # Native-app private-use schemes (RFC 8252 §7.1) — e.g. Cline / VS Code extensions.
             "vscode://saoudrizwan.claude-dev/oauth",
+            "vscode://127.1/cb",
             "cline://oauth/callback",
             "com.example.app:/oauth2redirect",
         ],
@@ -194,6 +203,27 @@ class TestValidateRegistrationRedirectUri:
             "https://169.254.1.1/cb",  # link-local
             "https://127.0.0.1/cb",  # loopback IP over https
             "https://0.0.0.0/cb",  # unspecified
+            # Hosts that trigger IPv4 parsing in browsers but lack canonical form.
+            "https://127.1/cb",
+            "https://0177.0.0.1/cb",
+            "https://0x7f.0.0.1/cb",
+            "https://0X7F.0.0.1/cb",
+            "https://2130706433/cb",
+            "https://0/cb",
+            "https://0x/cb",
+            "https://127.0.0x1/cb",
+            "https://8.8.8.0xa/cb",
+            "https://8.8.8.0XAF/cb",
+            "https://127.0.0.1./cb",
+            "https://foo.1/cb",
+            "https://1.2.3.4.5/cb",
+            "https://256.1.1.1/cb",
+            # Non-ASCII hosts can change during URL parsing.
+            "https://127\u30020\u30020\u30021/cb",  # ideographic dots
+            "https://\uff11\uff12\uff17.0.0.1/cb",  # full-width digits
+            "https://\u00ad127.0.0.1/cb",  # soft hyphen
+            "https://b\u00fccher.example/cb",
+            "https://\u212aelvin.example/cb",  # Kelvin sign lowercases to ASCII k
             # Dangerous browser-executing schemes are always rejected.
             "javascript:alert(1)",
             "data:text/html;base64,PHNjcmlwdD4=",
@@ -227,6 +257,10 @@ class TestRedirectUriMatches:
     def test_non_loopback_exact_match(self) -> None:
         uri = "https://app.example.com/callback"
         assert redirect_uri_matches(uri, uri) is True
+
+    @pytest.mark.parametrize("uri", ["https://127.1/cb", "https://b\u00fccher.example/cb", "http://127.1/cb"])
+    def test_ambiguous_registered_uri_never_matches_itself(self, uri: str) -> None:
+        assert redirect_uri_matches(uri, uri) is False
 
     def test_non_loopback_port_mismatch_fails(self) -> None:
         assert redirect_uri_matches("https://app.example.com:9000/cb", "https://app.example.com:8000/cb") is False

@@ -5,7 +5,8 @@ direct-connect flow) accept client-supplied ``redirect_uri`` values that later b
 sinks. The same anti-open-redirect / anti-SSRF rules must apply in both places, so the single source
 of truth lives here in ``registry-pkgs`` where both workspaces can import it.
 
-Two validation phases with different rules:
+Both phases reject non-ASCII hosts and non-canonical IPv4 addresses in HTTP(S) URIs because
+browsers may interpret them as different addresses. Each phase also applies its own rules:
 
 * **Registration** (``validate_registration_redirect_uri``): structural allow/deny applied once when a
   client registers a ``redirect_uri``. Rejects dangerous schemes (``javascript:``, ``data:`` …),
@@ -17,6 +18,7 @@ Two validation phases with different rules:
 """
 
 import ipaddress
+import re
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -48,6 +50,25 @@ BLOCKED_REDIRECT_SCHEMES = frozenset(
     }
 )
 
+# WHATWG URL parsers attempt IPv4 parsing when the last host label matches.
+_IPV4_NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+
+
+def _is_noncanonical_ipv4(host: str) -> bool:
+    """Return whether a lowercase hostname triggers IPv4 parsing but lacks canonical form."""
+    if ":" in host:  # IPv6 literal
+        return False
+
+    last_label = host.removesuffix(".").rpartition(".")[2]
+    if not _IPV4_NUMBER_LABEL.fullmatch(last_label):
+        return False
+
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return True
+    return False
+
 
 def _parse_unambiguous_redirect_uri(redirect_uri: str) -> SplitResult:
     """Parse a redirect URI after rejecting syntax browsers may interpret differently."""
@@ -73,6 +94,11 @@ def _parse_unambiguous_redirect_uri(redirect_uri: str) -> SplitResult:
         return parts
     if "%" in parts.netloc:
         raise ValueError("http(s) redirect_uri host must not use percent encoding")
+    # Lowercasing in parts.hostname can hide non-ASCII characters such as the Kelvin sign.
+    if not parts.netloc.isascii():
+        raise ValueError("http(s) redirect_uri host must be ASCII")
+    if _is_noncanonical_ipv4(hostname):
+        raise ValueError("http(s) redirect_uri has an invalid or non-canonical IPv4 host")
 
     canonical_host = f"[{hostname}]" if ":" in hostname else hostname
     canonical_authority = f"{canonical_host}:{port}" if port is not None else canonical_host
@@ -144,7 +170,8 @@ def _is_blocked_https_ip(host: str) -> bool:
     """True if ``host`` is a literal IP in a range that must never be an https redirect target.
 
     Blocks RFC-1918 private ranges, 169.254.0.0/16 link-local, 127.0.0.0/8 loopback, and 0.0.0.0.
-    Non-IP hostnames are not blocked here (they cannot be range-checked at registration time).
+    ``_parse_unambiguous_redirect_uri`` already rejected non-canonical IPv4, so a parse failure
+    here is treated as a DNS name, which cannot be range-checked at registration time.
     """
     try:
         ip = ipaddress.ip_address(host)
